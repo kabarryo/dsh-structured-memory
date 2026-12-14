@@ -63,3 +63,25 @@
 - 旧 v2 面板仅保留给 `v3Enabled:false` 或未设置 `v3Enabled` 且无 v3 存储的回退状态。
 - 依赖较新的 Chromium 特性 `color-mix()`（DSH 0.3.0-rc.2 的 Electron/Chromium 支持）；
   不支持时以设置的背景/边框 fallback 呈现。
+
+## 开发注意：可写设置字段必须 `.volatile()`
+
+DSH 的 `ctx.get('settings').mutate(name, [{op:'set', path:[field], value}])` 只允许写入
+插件 Config schema 中声明为 `.volatile()` 的字段；否则报
+`config write refused: Config field "<field>" is not volatile`。因此：
+
+- 面板可写的全部字段（`inject*Bytes`、`autoMode`、`autoDream`、`idleMinutes`、
+  `cooldownMinutes`、`maxCyclesPerDay`、`batchSize`、`retainGenerations`、
+  `backupRetainDays`、`memoryModelProvider`/`memoryModel`/`memoryModelReasoningEffort`、
+  `captureModel*`、`captureEnabled`、`maxShadowedMessages`、`maxInputChars`、
+  `maxDaily*`、`minL2Sources`、`maxActiveTotal`、`maxActivePerLayer`、`maxRecordChars`）
+  在 `src/plugin.js` 的 `Config` 里都带 `.volatile()`；
+- 这些字段在 apply 时是 cosmokit cell（`{get()}`），`unwrapConfigCells()` 读取其值；
+  `settings.save` 成功后会调用 `runtime.applyConfigField(field, value)` 就地更新运行中的
+  规范化配置（不依赖宿主重挂插件）；
+- `memoryModelProvider` 与 `memoryModel` 是分开保存的两个字段，`applyConfigField` 用
+  `_memoryModelDraft`/`_captureModelDraft` 保留半对选择，两个都非空时才物化
+  `memoryModel`/`captureModel`，清空 provider 时同时清掉 model；
+- 新增可写设置项时，必须同时：加进 `bridge.js` 的 `ALLOWED_SETTINGS`、在 `Config` 里
+  标 `.volatile()`、在 `applyConfigField` 里处理、并更新 `tests/v3-plugin.test.mjs`
+  的两条守卫测试（其一会扫描 `ALLOWED_SETTINGS` 并断言每个字段在 Config 中 volatile）。

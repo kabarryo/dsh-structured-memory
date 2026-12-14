@@ -249,6 +249,30 @@ export function applyConfigField(config, field, value) {
     return n !== null && Number.isInteger(n) && n >= min ? n : null
   }
   const setIf = (fn) => { const v = fn(); if (v !== null) return v; return null }
+  // Provider/model are a pair saved as two independent volatile fields. Keep a
+  // draft so saving "provider" before "model" (or model before provider) does
+  // not discard the other half: config.memoryModel is only materialised when
+  // both halves are non-empty.
+  const modelDraft = (which, existing, defaultEffort) => {
+    const key = which === 'memory' ? '_memoryModelDraft' : '_captureModelDraft'
+    if (config[key] === undefined) {
+      config[key] = existing !== null && existing !== undefined
+        ? { provider: existing.provider ?? '', model: existing.model ?? '', reasoningEffort: existing.reasoningEffort || defaultEffort }
+        : { provider: '', model: '', reasoningEffort: defaultEffort }
+    }
+    return config[key]
+  }
+  const syncModelDraft = (which, draft) => {
+    if (which === 'memory') {
+      config.memoryModel = draft.provider.length > 0 && draft.model.length > 0
+        ? { provider: draft.provider, model: draft.model, reasoningEffort: draft.reasoningEffort || 'high' }
+        : null
+      return
+    }
+    config.captureModel = draft.provider.length > 0 && draft.model.length > 0
+      ? { provider: draft.provider, model: draft.model, reasoningEffort: draft.reasoningEffort || (config.memoryModel?.reasoningEffort || 'high') }
+      : null
+  }
   switch (field) {
     case 'autoMode': {
       if (AUTO_MODES.includes(value)) config.autoMode = value
@@ -271,40 +295,46 @@ export function applyConfigField(config, field, value) {
     case 'injectKeyFloorBytes': { const v = setIf(() => int(0)); if (v !== null) config.budgets.floors.key = Math.min(v, config.budgets.caps.key); break }
     case 'memoryModelProvider': {
       const provider = String(value ?? '').trim()
-      const model = config.memoryModel?.model ?? ''
-      const effort = config.memoryModel?.reasoningEffort || 'high'
-      config.memoryModel = provider.length > 0 && model.length > 0 ? { provider, model, reasoningEffort: effort } : null
+      const draft = modelDraft('memory', config.memoryModel, 'high')
+      draft.provider = provider
+      if (provider.length === 0) draft.model = ''
+      syncModelDraft('memory', draft)
       break
     }
     case 'memoryModel': {
       const model = String(value ?? '').trim()
-      const provider = config.memoryModel?.provider ?? ''
-      const effort = config.memoryModel?.reasoningEffort || 'high'
-      config.memoryModel = provider.length > 0 && model.length > 0 ? { provider, model, reasoningEffort: effort } : null
+      const draft = modelDraft('memory', config.memoryModel, 'high')
+      draft.model = model
+      syncModelDraft('memory', draft)
       break
     }
     case 'memoryModelReasoningEffort': {
       const effort = String(value ?? '').trim() || 'high'
-      if (config.memoryModel !== null) config.memoryModel = { ...config.memoryModel, reasoningEffort: effort }
+      const draft = modelDraft('memory', config.memoryModel, 'high')
+      draft.reasoningEffort = effort
+      syncModelDraft('memory', draft)
       break
     }
     case 'captureModelProvider': {
       const provider = String(value ?? '').trim()
-      const model = config.captureModel?.model ?? ''
-      const effort = config.captureModel?.reasoningEffort || config.memoryModel?.reasoningEffort || 'high'
-      config.captureModel = provider.length > 0 && model.length > 0 ? { provider, model, reasoningEffort: effort } : null
+      const draft = modelDraft('capture', config.captureModel, config.memoryModel?.reasoningEffort || 'high')
+      draft.provider = provider
+      if (provider.length === 0) draft.model = ''
+      syncModelDraft('capture', draft)
       break
     }
     case 'captureModel': {
       const model = String(value ?? '').trim()
-      const provider = config.captureModel?.provider ?? ''
-      const effort = config.captureModel?.reasoningEffort || config.memoryModel?.reasoningEffort || 'high'
-      config.captureModel = provider.length > 0 && model.length > 0 ? { provider, model, reasoningEffort: effort } : null
+      const draft = modelDraft('capture', config.captureModel, config.memoryModel?.reasoningEffort || 'high')
+      draft.model = model
+      syncModelDraft('capture', draft)
       break
     }
     case 'captureModelReasoningEffort': {
       const effort = String(value ?? '').trim() || 'high'
-      if (config.captureModel !== null) config.captureModel = { ...config.captureModel, reasoningEffort: effort }
+      const draft = modelDraft('capture', config.captureModel, config.memoryModel?.reasoningEffort || 'high')
+      draft.reasoningEffort = effort
+      syncModelDraft('capture', draft)
       break
     }
     case 'captureEnabled': config.capture.enabled = Boolean(value); break

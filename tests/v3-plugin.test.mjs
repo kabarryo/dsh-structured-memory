@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, shouldUseV3, v3StorePresent, v2DataPresent } from '../index.js'
 import { apply as applyV3 } from '../src/plugin.js'
-import { normalizeConfig } from '../src/config.js'
+import { normalizeConfig, applyConfigField } from '../src/config.js'
 import { openRepository } from '../src/store/repository.js'
 import { makeDetail } from '../src/schema/layers.js'
 
@@ -262,5 +262,53 @@ test('v3 plugin: unset v3Enabled falls back to v2 for an unmigrated store, expos
     try { fakeAfter.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
     await new Promise((resolve) => setTimeout(resolve, 50))
     await tmp.dispose()
+  }
+})
+
+test('v3 config: applyConfigField handles flat volatile writes and a provider/model pair saved one field at a time', () => {
+  const config = normalizeConfig({ memoryDir: '/tmp/dsm-config-test' })
+  assertEqual(config.memoryModel, null)
+  // provider saved before model (the page saves each field separately) must not be lost
+  applyConfigField(config, 'memoryModelProvider', 'prov-1')
+  assertEqual(config.memoryModel, null, 'half pair is not materialised')
+  assertEqual(config._memoryModelDraft.provider, 'prov-1')
+  applyConfigField(config, 'memoryModel', 'model-a')
+  assertEqual(config.memoryModel, { provider: 'prov-1', model: 'model-a', reasoningEffort: 'high' })
+  applyConfigField(config, 'memoryModelReasoningEffort', 'max')
+  assertEqual(config.memoryModel.reasoningEffort, 'max')
+  // capture model override behaves the same and inherits the memory effort by default
+  applyConfigField(config, 'captureModelProvider', 'prov-c')
+  applyConfigField(config, 'captureModel', 'model-c')
+  assertEqual(config.captureModel, { provider: 'prov-c', model: 'model-c', reasoningEffort: 'max' })
+  // ordinary flat fields
+  applyConfigField(config, 'autoMode', 'conservative'); assertEqual(config.autoMode, 'conservative')
+  applyConfigField(config, 'autoDream', false); assertEqual(config.autoDream, false)
+  applyConfigField(config, 'captureEnabled', false); assertEqual(config.capture.enabled, false)
+  applyConfigField(config, 'injectTotalBytes', 14336); assertEqual(config.budgets.totalBytes, 14336)
+  applyConfigField(config, 'injectCapabilityFloorBytes', 99999); assertEqual(config.budgets.floors.capability, config.budgets.caps.capability, 'floor is clamped to cap')
+  applyConfigField(config, 'maxActivePerLayer', 12); assertEqual(config.validation.maxActivePerLayer, 12)
+  applyConfigField(config, 'maxDailyOutputTokens', 12345); assertEqual(config.budget.maxDailyOutputTokens, 12345)
+  // clearing a provider clears both the pair and the draft half (no stale model)
+  applyConfigField(config, 'memoryModelProvider', '')
+  assertEqual(config.memoryModel, null)
+  assertEqual(config._memoryModelDraft.provider, '')
+  assertEqual(config._memoryModelDraft.model, '')
+  applyConfigField(config, 'captureModel', '')
+  assertEqual(config.captureModel, null)
+})
+
+test('v3 config: every page-writable setting is declared volatile in the plugin Config schema', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const bridgeSource = await readFile(new URL('../src/adapters/bridge.js', import.meta.url), 'utf8')
+  const pluginSource = await readFile(new URL('../src/plugin.js', import.meta.url), 'utf8')
+  const start = bridgeSource.indexOf('const ALLOWED_SETTINGS = Object.freeze({')
+  const end = bridgeSource.indexOf('\n})', start)
+  assert(start >= 0 && end > start, 'ALLOWED_SETTINGS block not found')
+  const block = bridgeSource.slice(start, end)
+  const fields = [...block.matchAll(/^\s{2}([A-Za-z0-9_]+):\s*\{/gm)].map((match) => match[1])
+  assert(fields.length >= 20, `expected >=20 writable settings, got ${fields.length}`)
+  for (const field of fields) {
+    const pattern = new RegExp(`${field}:\\s*z\\.[^\\n,]*\\.volatile\\(\\)`)
+    assert(pattern.test(pluginSource), `Config field "${field}" must be .volatile() or DSH settings.mutate will reject it ("is not volatile")`)
   }
 })

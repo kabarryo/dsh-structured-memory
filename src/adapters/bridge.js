@@ -525,12 +525,14 @@ function publicConfig(config) {
     injectExperienceFloorBytes: floors.experience ?? null,
     injectKeyFloorBytes: floors.key ?? null,
     // ---- flat model fields (explicit user choice; '' when unselected) ----
-    memoryModelProvider: memoryModel?.provider ?? '',
-    memoryModel: memoryModel?.model ?? '',
-    memoryModelReasoningEffort: memoryModel?.reasoningEffort ?? '',
-    captureModelProvider: captureModel?.provider ?? '',
-    captureModel: captureModel?.model ?? '',
-    captureModelReasoningEffort: captureModel?.reasoningEffort ?? '',
+    // Drafts hold a half-saved provider/model pair (one field saved before the
+    // other); expose them so the form keeps the user's selection between saves.
+    memoryModelProvider: memoryModel?.provider ?? config._memoryModelDraft?.provider ?? '',
+    memoryModel: memoryModel?.model ?? config._memoryModelDraft?.model ?? '',
+    memoryModelReasoningEffort: memoryModel?.reasoningEffort ?? config._memoryModelDraft?.reasoningEffort ?? '',
+    captureModelProvider: captureModel?.provider ?? config._captureModelDraft?.provider ?? '',
+    captureModel: captureModel?.model ?? config._captureModelDraft?.model ?? '',
+    captureModelReasoningEffort: captureModel?.reasoningEffort ?? config._captureModelDraft?.reasoningEffort ?? '',
     // ---- flat capture/budget/threshold fields ----
     captureEnabled: capture.enabled !== false,
     maxShadowedMessages: capture.maxShadowedMessages ?? null,
