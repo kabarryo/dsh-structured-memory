@@ -773,7 +773,7 @@ test('runner: full integrate→distill→generalize chain auto-applies in balanc
     assertEqual(calls[0].reasoningEffort, 'high')
     assert(typeof calls[0].system === 'string' && calls[0].system.length > 100)
     assert(Array.isArray(calls[0].messages) && calls[0].messages.length === 1)
-    assertEqual(calls[0].maxTokens, 8000)
+    assertEqual(calls[0].maxTokens, 24000)
     assertEqual(calls[0].stage, 'integrate')
     assertEqual(calls[1].stage, 'distill')
     assertEqual(calls[2].stage, 'generalize')
@@ -1578,5 +1578,141 @@ test('suppression: mixed L1 sends only the normal detail; all-suppressed ops com
     assertEqual(calls.length, 1)
   } finally {
     await ctx2.dispose()
+  }
+})
+
+test('runner: output-aware split bounds the new items in one integrate call when the output budget is tight', async () => {
+  const ctx = await tempRepo({
+    memoryModelProvider: 'test-provider', memoryModelName: 'test-model',
+    batchSize: 50, maxOutputTokensPerCall: 24000,
+  })
+  try {
+    const { makeDetail } = await import('../src/schema/layers.js')
+    const { runDreamCycle } = await runnerModule()
+    const now = 1_700_000_000_000
+    const details = []
+    for (let i = 0; i < 25; i += 1) {
+      const content = `detail-${i} ` + '证据材料'.repeat(700)
+      details.push(makeDetail({
+        title: `large detail ${i}`, kind: 'observation', content, quote: content, evidenceGrade: 'primary',
+        source: { actor: 'user', sessionId: `s-${i}`, at: iso(now), seq: 1 },
+      }, { revision: 1, now }))
+    }
+    const current = await ctx.repo.currentRevision()
+    await ctx.repo.commit((draft) => { draft.details.push(...details) }, {
+      baseRevision: current, reason: 'test:many-large-details', createdBy: 'operator', now,
+    })
+
+    const calls = []
+    const client = {
+      async complete(options) {
+        calls.push({ ...options })
+        const rev = await ctx.repo.currentRevision()
+        return {
+          text: patchText('integrate', rev, [], 'nothing new'),
+          usage: { inputTokens: 500, outputTokens: 20, cacheTokens: 0 },
+          provider: options.provider, model: options.model, finish: { kind: 'stop' },
+        }
+      },
+    }
+    const result = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, stages: ['integrate'], now: () => now })
+    assertEqual(result.ok, true, `cycle failed: ${JSON.stringify(result)}`)
+    assertEqual(calls.length, 1, 'one model call handles the split batch')
+    const artifact = await readDreamArtifacts(ctx.root, result.stages[0].dreamId)
+    const dispatched = artifact.base.newDetailIds
+    assert(dispatched.length >= 2 && dispatched.length < details.length, `expected a split batch, got ${dispatched.length}/${details.length}`)
+    assert(dispatched.length <= 18, `estimate should hold the batch near the 14.4k target, got ${dispatched.length} items`)
+
+    // prompt and cursor agree with the split batch exactly (not the full 25)
+    const sent = JSON.stringify(calls[0].messages)
+    for (const detail of details) {
+      assertEqual(sent.includes(detail.id), dispatched.includes(detail.id), `prompt/split mismatch for ${detail.id}`)
+    }
+    const cursor = ctx.repo.coordination.getDreamCursor()
+    assertEqual(cursor.processedDetailIds, dispatched)
+    assertEqual((await ctx.repo.readCurrent()).revision, 1, 'a no-op patch must not commit a revision')
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('runner: max-tokens truncation retries with half the new items and applies the retry', async () => {
+  const ctx = await tempRepo({
+    memoryModelProvider: 'test-provider', memoryModelName: 'test-model', autoMode: 'balanced', maxOutputTokensPerCall: 1000,
+  })
+  try {
+    const { runDreamCycle } = await runnerModule()
+    const now = 1_700_000_000_000
+    const { a, b } = await seedTwoDetails(ctx.repo, now)
+    const calls = []
+    const client = {
+      async complete(options) {
+        calls.push({ ...options })
+        if (calls.length === 1) {
+          return {
+            text: 'Let me analyze. First detail... (reasoning cut off before JSON)',
+            usage: { inputTokens: 500, outputTokens: 1000, cacheTokens: 0 },
+            provider: options.provider, model: options.model, finish: { kind: 'max-tokens' },
+          }
+        }
+        const rev = await ctx.repo.currentRevision()
+        return {
+          text: patchText('integrate', rev, [], 'retry with half the batch'),
+          usage: { inputTokens: 200, outputTokens: 15, cacheTokens: 0 },
+          provider: options.provider, model: options.model, finish: { kind: 'stop' },
+        }
+      },
+    }
+    const result = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, stages: ['integrate'], now: () => now })
+    assertEqual(result.ok, true, `cycle failed: ${JSON.stringify(result)}`)
+    assertEqual(calls.length, 2, 'one max-tokens attempt + one halved retry')
+    const artifact = await readDreamArtifacts(ctx.root, result.stages[0].dreamId)
+    assertEqual(artifact.base.newDetailIds, [a.id], 'retry keeps half of the two new details')
+    assertEqual(calls[1].maxTokens, 1000)
+    assertEqual(result.usage.inputTokens, 700, 'usage of both attempts is accounted')
+    assertEqual(result.usage.outputTokens, 1015)
+    assertEqual(ctx.repo.coordination.getDreamCursor().processedDetailIds, [a.id], 'cursor advances only the retried batch')
+    const secondPrompt = JSON.stringify(calls[1].messages)
+    assert(secondPrompt.includes(a.id) && !secondPrompt.includes(b.id), 'retry prompt should contain only the kept detail')
+    assertEqual(artifact.job.status, 'applied')
+    assertEqual(artifact.job.error ?? null, null)
+    assertEqual(artifact.validation.ok, true)
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('runner: persistent max-tokens truncation fails with output-truncated guidance after halving to one item', async () => {
+  const ctx = await tempRepo({
+    memoryModelProvider: 'test-provider', memoryModelName: 'test-model', autoMode: 'balanced', maxOutputTokensPerCall: 1000,
+  })
+  try {
+    const { runDreamCycle } = await runnerModule()
+    const now = 1_700_000_000_000
+    await seedTwoDetails(ctx.repo, now)
+    const calls = []
+    const client = {
+      async complete(options) {
+        calls.push({ ...options })
+        return {
+          text: 'Let me analyze. Still reasoning when the cap hit.',
+          usage: { inputTokens: 100, outputTokens: 1000, cacheTokens: 0 },
+          provider: options.provider, model: options.model, finish: { kind: 'max-tokens' },
+        }
+      },
+    }
+    const result = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, stages: ['integrate'], now: () => now })
+    assertEqual(result.ok, false)
+    assertEqual(result.status, 'error')
+    assertEqual(result.stages[0].error, 'parse-failed')
+    assertEqual(calls.length, 2, 'two attempts: 2 items, then 1 item (cannot halve further)')
+    assert(result.stages[0].errors.includes('output-truncated'), `expected output-truncated in ${JSON.stringify(result.stages[0].errors)}`)
+    const artifact = await readDreamArtifacts(ctx.root, result.stages[0].dreamId)
+    assert(artifact.validation.errors.some((error) => error.code === 'output-truncated'), 'validation artifact should explain the truncation')
+    assert(String(artifact.job.rawOutputSummary).includes('Let me analyze'), 'raw summary is kept for diagnosis')
+    assertEqual((await ctx.repo.readCurrent()).revision, 1, 'truncated parse must not commit')
+    assertEqual(ctx.repo.coordination.getDreamCursor().processedDetailIds.length, 0, 'failed attempts keep the cursor')
+  } finally {
+    await ctx.dispose()
   }
 })

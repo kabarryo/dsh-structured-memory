@@ -56,9 +56,13 @@ export const DEFAULT_CONFIG = Object.freeze({
 
   // ---- per-call / per-day token budgets ----
   maxInputTokensPerCall: 80000,
-  maxOutputTokensPerCall: 8000,
+  // Measured on deepseek-official/deepseek-flash (reasoning: high) integrating
+  // 50 legacy details: 8000 output tokens were consumed by reasoning before any
+  // JSON was emitted (parse-failed). 24k gives the JSON patch room; the runner
+  // also splits batches by estimated output need and retries with half items.
+  maxOutputTokensPerCall: 24000,
   maxDailyInputTokens: 400000,
-  maxDailyOutputTokens: 40000,
+  maxDailyOutputTokens: 160000,
 
   // ---- validation / store bounds ----
   minL2Sources: 2,

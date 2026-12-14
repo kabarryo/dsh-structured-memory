@@ -686,6 +686,32 @@ test('v3 bridge: dream.run and review.accept/reject forward to the runtime runne
     assertEqual(r.status, 400); assertEqual(r.json.code, 'invalid-stage')
     assertEqual(env.calls.runCycle.length, 2)
 
+    // failed cycle: keep the result fields and explain which stage/errors failed
+    const originalRunCycle = env.runtime.runCycle
+    env.runtime.runCycle = async (args) => {
+      env.calls.runCycle.push(args)
+      return {
+        ok: false, status: 'error', trigger: 'manual', appliedRevisions: [], pending: [],
+        usage: { inputTokens: 100, outputTokens: 8000, cacheTokens: 0 },
+        error: 'parse-failed',
+        stages: [{
+          stage: 'integrate', status: 'failed', error: 'parse-failed',
+          errors: [
+            { code: 'invalid-json', message: 'model output did not contain a valid JSON object' },
+            { code: 'output-truncated', message: 'model output hit maxOutputTokensPerCall before a valid JSON patch' },
+          ],
+        }],
+      }
+    }
+    r = await env.call({ method: 'POST', action: 'dream.run', body: {} })
+    assertEqual(r.status, 200)
+    assertEqual(r.json.ok, false)
+    assertEqual(r.json.error, 'parse-failed')
+    assertEqual(r.json.code, 'parse-failed')
+    assert(r.json.message.includes('integrate') && r.json.message.includes('parse-failed') && r.json.message.includes('output-truncated'), `unexpected message: ${r.json.message}`)
+    assertEqual(r.json.errors.map((item) => item.code), ['invalid-json', 'output-truncated'])
+    env.runtime.runCycle = originalRunCycle
+
     // accept with opIndexes subset
     r = await env.call({ method: 'POST', action: 'review.accept', body: { id: 'dr_abc', opIndexes: [0, 2] } })
     assertEqual(r.status, 200)
@@ -753,9 +779,9 @@ test('v3 bridge: refresh re-pins the session and returns a snapshot; settings vi
     assertEqual(r.json.config.maxShadowedMessages, 80)
     assertEqual(r.json.config.maxInputChars, 160000)
     assertEqual(r.json.config.maxInputTokensPerCall, 80000)
-    assertEqual(r.json.config.maxOutputTokensPerCall, 8000)
+    assertEqual(r.json.config.maxOutputTokensPerCall, 24000)
     assertEqual(r.json.config.maxDailyInputTokens, 400000)
-    assertEqual(r.json.config.maxDailyOutputTokens, 40000)
+    assertEqual(r.json.config.maxDailyOutputTokens, 160000)
     assertEqual(r.json.config.minL2Sources, 2)
     assertEqual(r.json.config.maxActiveTotal, 500)
     assertEqual(r.json.config.maxActivePerLayer, 300)

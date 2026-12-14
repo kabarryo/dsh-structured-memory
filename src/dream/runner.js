@@ -248,6 +248,78 @@ function shrinkSelection(selection) {
   return next
 }
 
+/** Rough output-token need for one new item (JSON answer + its share of reasoning). */
+function estimateItemOutputTokens(layer, record) {
+  const chars = (value) => (typeof value === 'string' ? value.length : 0)
+  if (layer === 'detail') return 220 + Math.ceil(chars(record?.content) * 0.22)
+  if (layer === 'key') return 220 + Math.ceil(chars(record?.statement) * 0.18)
+  if (layer === 'experience') {
+    return 260 + Math.ceil((
+      chars(record?.situation) + chars(record?.insight) + chars(record?.action) +
+      chars(record?.outcome) + chars(record?.limits)
+    ) * 0.15)
+  }
+  return 300
+}
+
+/**
+ * Reasoning models can spend most of maxOutputTokensPerCall on thinking before
+ * writing the JSON patch. `batchSize` stays the hard cap; this token-aware split
+ * caps the *new* items per call by a content-size estimate so one call's
+ * reasoning + answer fit. Existing context is left to the input-token shrink
+ * loop, and a provider-reported truncation retries with half the new items.
+ */
+function limitSelectionForOutput(selection, stage, config) {
+  const maxOut = Number(config?.budget?.maxOutputTokensPerCall) || 0
+  if (maxOut <= 0) return selection
+  const target = Math.max(1200, Math.floor(maxOut * 0.6))
+  const take = (items, layer) => {
+    const list = Array.isArray(items) ? items : []
+    if (list.length <= 1) return list
+    const picked = []
+    let cost = 0
+    for (const item of list) {
+      const itemCost = estimateItemOutputTokens(layer, item)
+      if (picked.length > 0 && cost + itemCost > target) break
+      picked.push(item)
+      cost += itemCost
+      if (cost >= target) break
+    }
+    return picked
+  }
+  const newDetails = stage === 'integrate' ? take(selection.newDetails, 'detail') : []
+  const newKeys = stage === 'distill' ? take(selection.newKeys, 'key') : []
+  const newExperiences = stage === 'generalize' ? take(selection.newExperiences, 'experience') : []
+  const unchanged = newDetails.length === (selection.newDetails?.length ?? 0) &&
+    newKeys.length === (selection.newKeys?.length ?? 0) &&
+    newExperiences.length === (selection.newExperiences?.length ?? 0)
+  if (unchanged) return selection
+  return {
+    ...selection, newDetails, newKeys, newExperiences,
+    counts: { details: newDetails.length, keys: newKeys.length, experiences: newExperiences.length },
+  }
+}
+
+/** Halve only the stage's new items for one truncation retry (null when nothing to shrink). */
+function halveNewSelection(selection) {
+  const half = (items) => {
+    const list = Array.isArray(items) ? items : []
+    if (list.length <= 1) return list
+    return list.slice(0, Math.max(1, Math.ceil(list.length / 2)))
+  }
+  const newDetails = half(selection.newDetails)
+  const newKeys = half(selection.newKeys)
+  const newExperiences = half(selection.newExperiences)
+  const changed = newDetails.length !== (selection.newDetails?.length ?? 0) ||
+    newKeys.length !== (selection.newKeys?.length ?? 0) ||
+    newExperiences.length !== (selection.newExperiences?.length ?? 0)
+  if (!changed) return null
+  return {
+    ...selection, newDetails, newKeys, newExperiences,
+    counts: { details: newDetails.length, keys: newKeys.length, experiences: newExperiences.length },
+  }
+}
+
 function makeBaseArtifact({ dreamId, stage, baseRevision, at, selection, stageInput }) {
   let input = {}
   if (stageInput !== null && typeof stageInput === 'object' && !Array.isArray(stageInput)) {
@@ -619,114 +691,170 @@ export async function runDreamCycle({
       }
 
       try {
-        /* ---- prompt (shrink to the per-call input budget if needed) ---- */
         const maxPromptTokens = Number(config.budget?.maxInputTokensPerCall) || 0
-        let promptArgs = buildPromptArgs({ stage, store, config, baseRevision: baseRev, selection })
-        let stageInput = buildStageInput(promptArgs)
-        let prompt = buildDreamPrompt(promptArgs)
-        if (maxPromptTokens > 0) {
-          let guard = 0
-          while (estimatePromptTokens(prompt) > maxPromptTokens && guard < MAX_PROMPT_SHRINK_STEPS) {
-            const smaller = shrinkSelection(selection)
-            if (smaller === null) break
-            selection = smaller
-            promptArgs = buildPromptArgs({ stage, store, config, baseRevision: baseRev, selection })
-            stageInput = buildStageInput(promptArgs)
-            prompt = buildDreamPrompt(promptArgs)
-            guard += 1
+        const maxOutputTokens = Number(config.budget?.maxOutputTokensPerCall) || 0
+        const MAX_PARSE_RETRIES = 2
+
+        // Reasoning models may spend most of the output budget on thinking
+        // before emitting the JSON patch. `batchSize` remains the hard cap; this
+        // content-size estimate splits it further so reasoning + answer fit in
+        // maxOutputTokensPerCall. A provider-reported max-tokens truncation
+        // retries below with half the new items.
+        if (maxOutputTokens > 0) {
+          const fitted = limitSelectionForOutput(selection, stage, config)
+          if (fitted !== selection) {
+            selection = fitted
+            baseArtifact = {
+              ...baseArtifact,
+              counts: selection.counts,
+              newDetailIds: selection.newDetails.map((detail) => detail.id),
+              newKeyIds: selection.newKeys.map((key) => key.id),
+              newExperienceIds: selection.newExperiences.map((experience) => experience.id),
+            }
           }
-          if (estimatePromptTokens(prompt) > maxPromptTokens) {
+        }
+
+        let parsed = null
+        let stageUsage = { ...ZERO_USAGE }
+        let rawText = ''
+        let lastParseErrors = null
+        for (let attempt = 0; attempt <= MAX_PARSE_RETRIES; attempt += 1) {
+          /* ---- prompt (shrink to the per-call input budget if needed) ---- */
+          let promptArgs = buildPromptArgs({ stage, store, config, baseRevision: baseRev, selection })
+          let stageInput = buildStageInput(promptArgs)
+          let prompt = buildDreamPrompt(promptArgs)
+          if (maxPromptTokens > 0) {
+            let guard = 0
+            while (estimatePromptTokens(prompt) > maxPromptTokens && guard < MAX_PROMPT_SHRINK_STEPS) {
+              const smaller = shrinkSelection(selection)
+              if (smaller === null) break
+              selection = smaller
+              promptArgs = buildPromptArgs({ stage, store, config, baseRevision: baseRev, selection })
+              stageInput = buildStageInput(promptArgs)
+              prompt = buildDreamPrompt(promptArgs)
+              guard += 1
+            }
+            if (estimatePromptTokens(prompt) > maxPromptTokens) {
+              return await fail({
+                error: 'input-too-large',
+                errors: [{
+                  code: 'input-too-large',
+                  message: `estimated prompt ~${estimatePromptTokens(prompt)} tokens exceeds maxInputTokensPerCall ${maxPromptTokens}`,
+                }],
+                baseOverride: makeBaseArtifact({ dreamId, stage, baseRevision: baseRev, at: initialAt, selection, stageInput }),
+              })
+            }
+          }
+          baseArtifact = makeBaseArtifact({ dreamId, stage, baseRevision: baseRev, at: initialAt, selection, stageInput })
+
+          // Make the running job visible before the (long) model call.
+          try {
+            await writeDreamArtifacts({
+              root, id: dreamId,
+              job: jobArtifactOf(jobRow, {
+                trigger: effectiveTrigger,
+                fields: {
+                  cycleId, status: 'running',
+                  model: model.model, provider: model.provider, reasoningEffort: model.reasoningEffort ?? null,
+                  inputCounts: selection.counts,
+                },
+              }),
+              base: baseArtifact,
+            })
+          } catch { /* best effort */ }
+
+          /* ----------------------------- model call ----------------------------- */
+          renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
+          let completion
+          try {
+            completion = await client.complete({
+              provider: model.provider,
+              model: model.model,
+              reasoningEffort: model.reasoningEffort ?? undefined,
+              system: prompt.system,
+              messages: prompt.messages,
+              maxTokens: config.budget?.maxOutputTokensPerCall,
+              sessionId: sessionId ?? null,
+              stage,
+            })
+          } catch (error) {
             return await fail({
-              error: 'input-too-large',
-              errors: [{
-                code: 'input-too-large',
-                message: `estimated prompt ~${estimatePromptTokens(prompt)} tokens exceeds maxInputTokensPerCall ${maxPromptTokens}`,
-              }],
-              baseOverride: makeBaseArtifact({ dreamId, stage, baseRevision: baseRev, at: initialAt, selection, stageInput }),
+              error: 'llm-failed',
+              errors: [{ code: error?.code ?? 'llm-failed', message: scrubText(error?.message ?? String(error)) }],
+              usage: stageUsage, baseOverride: baseArtifact,
             })
           }
-        }
-        baseArtifact = makeBaseArtifact({ dreamId, stage, baseRevision: baseRev, at: initialAt, selection, stageInput })
+          renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
 
-        // Make the running job visible before the (long) model call.
-        try {
-          await writeDreamArtifacts({
-            root, id: dreamId,
-            job: jobArtifactOf(jobRow, {
-              trigger: effectiveTrigger,
-              fields: {
-                cycleId, status: 'running',
-                model: model.model, provider: model.provider, reasoningEffort: model.reasoningEffort ?? null,
-                inputCounts: selection.counts,
-              },
-            }),
-            base: baseArtifact,
-          })
-        } catch { /* best effort */ }
+          const attemptUsage = normalizeUsage(completion?.usage)
+          addUsage(totalUsage, attemptUsage)
+          addUsage(stageUsage, attemptUsage)
+          try {
+            coordination.addUsage({
+              at: clock(), stage,
+              provider: completion?.provider ?? model.provider,
+              model: completion?.model ?? model.model,
+              inputTokens: attemptUsage.inputTokens,
+              outputTokens: attemptUsage.outputTokens,
+              cacheTokens: attemptUsage.cacheTokens,
+              dreamId,
+            })
+          } catch { /* usage accounting best effort */ }
 
-        /* ----------------------------- model call ----------------------------- */
-        renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
-        let completion
-        try {
-          completion = await client.complete({
-            provider: model.provider,
-            model: model.model,
-            reasoningEffort: model.reasoningEffort ?? undefined,
-            system: prompt.system,
-            messages: prompt.messages,
-            maxTokens: config.budget?.maxOutputTokensPerCall,
-            sessionId: sessionId ?? null,
-            stage,
-          })
-        } catch (error) {
-          return await fail({
-            error: 'llm-failed',
-            errors: [{ code: error?.code ?? 'llm-failed', message: scrubText(error?.message ?? String(error)) }],
-            baseOverride: baseArtifact,
-          })
-        }
-        renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
+          rawText = typeof completion?.text === 'string' ? completion.text : ''
 
-        const stageUsage = normalizeUsage(completion?.usage)
-        addUsage(totalUsage, stageUsage)
-        try {
-          coordination.addUsage({
-            at: clock(), stage,
-            provider: completion?.provider ?? model.provider,
-            model: completion?.model ?? model.model,
-            inputTokens: stageUsage.inputTokens,
-            outputTokens: stageUsage.outputTokens,
-            cacheTokens: stageUsage.cacheTokens,
-            dreamId,
-          })
-        } catch { /* usage accounting best effort */ }
+          // The store must not have moved while the model was thinking; if it did
+          // our snapshot is stale and we must not validate/apply against it.
+          const after = await repo.readCurrent()
+          if (Number(after.revision) !== Number(baseRev)) {
+            return await fail({
+              error: 'stale-revision',
+              errors: [{ code: 'stale-revision', message: `store advanced from ${baseRev} to ${after.revision} during ${stage}` }],
+              usage: stageUsage, baseOverride: baseArtifact, rawOutputSummary: scrubRawOutput(rawText),
+            })
+          }
 
-        const rawText = typeof completion?.text === 'string' ? completion.text : ''
+          /* -------------------------- parse + validate -------------------------- */
+          try {
+            parsed = parseDreamPatch(rawText, { stage, baseRevision: baseRev })
+          } catch (error) {
+            parsed = { ok: false, patch: null, errors: [{ code: 'parse-failed', message: scrubText(error?.message ?? String(error)) }] }
+          }
+          if (parsed !== null && parsed !== undefined && parsed.ok === true && parsed.patch !== null && parsed.patch !== undefined) break
 
-        // The store must not have moved while the model was thinking; if it did
-        // our snapshot is stale and we must not validate/apply against it.
-        const after = await repo.readCurrent()
-        if (Number(after.revision) !== Number(baseRev)) {
-          return await fail({
-            error: 'stale-revision',
-            errors: [{ code: 'stale-revision', message: `store advanced from ${baseRev} to ${after.revision} during ${stage}` }],
-            usage: stageUsage, baseOverride: baseArtifact, rawOutputSummary: scrubRawOutput(rawText),
-          })
+          lastParseErrors = Array.isArray(parsed?.errors) && parsed.errors.length > 0
+            ? parsed.errors
+            : [{ code: 'parse-failed', message: 'model output is not a valid dream patch' }]
+          const truncated = completion?.finish?.kind === 'max-tokens' ||
+            (maxOutputTokens > 0 && Number(attemptUsage.outputTokens) >= maxOutputTokens)
+          const smaller = truncated && attempt < MAX_PARSE_RETRIES ? halveNewSelection(selection) : null
+          if (smaller === null) {
+            return await fail({
+              error: 'parse-failed',
+              errors: truncated
+                ? [...lastParseErrors, {
+                    code: 'output-truncated',
+                    message: `model output hit maxOutputTokensPerCall (${maxOutputTokens}) before a valid JSON patch; raise maxOutputTokensPerCall or lower batchSize`,
+                  }]
+                : lastParseErrors,
+              usage: stageUsage, baseOverride: baseArtifact, rawOutputSummary: scrubRawOutput(rawText),
+            })
+          }
+          // Reasoning-heavy answers that run out of output tokens usually mean
+          // the batch was too large for one call: halve the new items and retry.
+          selection = smaller
+          try {
+            coordination.updateJob(dreamId, {
+              payload: { ...jobPayloadBase, counts: selection.counts },
+              updatedAt: clock(),
+            })
+          } catch { /* best effort */ }
         }
 
-        /* -------------------------- parse + validate -------------------------- */
-        let parsed
-        try {
-          parsed = parseDreamPatch(rawText, { stage, baseRevision: baseRev })
-        } catch (error) {
-          parsed = { ok: false, patch: null, errors: [{ code: 'parse-failed', message: scrubText(error?.message ?? String(error)) }] }
-        }
         if (parsed === null || parsed === undefined || parsed.ok !== true || parsed.patch === null || parsed.patch === undefined) {
           return await fail({
             error: 'parse-failed',
-            errors: Array.isArray(parsed?.errors) && parsed.errors.length > 0
-              ? parsed.errors
-              : [{ code: 'parse-failed', message: 'model output is not a valid dream patch' }],
+            errors: lastParseErrors ?? [{ code: 'parse-failed', message: 'model output is not a valid dream patch' }],
             usage: stageUsage, baseOverride: baseArtifact, rawOutputSummary: scrubRawOutput(rawText),
           })
         }

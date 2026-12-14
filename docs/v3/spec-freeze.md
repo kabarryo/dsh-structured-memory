@@ -81,8 +81,8 @@ L1:
 | 模型 | `memoryModelProvider` + `memoryModel` + `memoryModelReasoningEffort` | 空 + 空 + `high` | 必须用户选择；未选 → `blocked_no_model` |
 | | `captureModelProvider` + `captureModel` + `captureModelReasoningEffort` | 空 | 可选；空则复用 memoryModel |
 | 捕获 | `captureEnabled` / `maxShadowedMessages` / `maxInputChars` | true / 80 / 160000 | 只由成功压缩或显式 remember 触发 |
-| 预算 | `maxInputTokensPerCall` / `maxOutputTokensPerCall` | 80000 / 8000 | 单次 |
-| | `maxDailyInputTokens` / `maxDailyOutputTokens` | 400000 / 40000 | 超限 → `paused_budget` |
+| 预算 | `maxInputTokensPerCall` / `maxOutputTokensPerCall` | 80000 / 24000 | 单次；输出上限按真实推理模型（high）首轮 integrate 的实测调高（8000 全被 reasoning 用完 → parse-failed）；runner 另按内容量拆批并在 max-tokens 截断时减半重试 |
+| | `maxDailyInputTokens` / `maxDailyOutputTokens` | 400000 / 160000 | 超限 → `paused_budget` |
 | 校验 | `minL2Sources` / `maxActiveTotal` / `maxActivePerLayer` / `maxRecordChars` | 2 / 500 / 300 / 8000 | `validateStore` / validator 共用 |
 
 ## 5. 自主模式边界（`src/dream/policy.js`）

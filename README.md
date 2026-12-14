@@ -88,11 +88,12 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 | `injectCapabilityBytes` / `injectExperienceBytes` / `injectKeyBytes` | 2048 / 2048 / 7168 | L4/L3/L2 上限（另有 1024/1024/2048 底线与空层出借） |
 | `autoMode` | `balanced` | `conservative` / `balanced` / `autonomous` |
 | `autoDream` | `true` | 空闲自动 dream 开关（仍需用户选模型） |
-| `idleMinutes` / `cooldownMinutes` / `maxCyclesPerDay` / `batchSize` | 10 / 60 / 4 / 50 | 空闲门槛、冷却、每日上限、每批 L1 数 |
+| `idleMinutes` / `cooldownMinutes` / `maxCyclesPerDay` / `batchSize` | 10 / 60 / 4 / 50 | 空闲门槛、冷却、每日上限、每批 L1 硬上限。runner 还会按 `maxOutputTokensPerCall` 做内容量拆批（推理模型的 reasoning 也计入输出），并在 `max-tokens` 截断时自动减半重试 |
 | `memoryModelProvider` / `memoryModel` / `memoryModelReasoningEffort` | 空 / 空 / `high` | 用户选择的记忆模型；未选择不运行模型调用 |
 | `captureModelProvider` / `captureModel` | 空 | 可选，单独覆盖压缩捕获模型（默认复用 memoryModel） |
 | `captureEnabled` | `true` | 是否在压缩成功后运行 capture-extract |
-| `maxDailyInputTokens` / `maxDailyOutputTokens` | 400000 / 40000 | 超限暂停为 `paused_budget` |
+| `maxInputTokensPerCall` / `maxOutputTokensPerCall` | 80000 / 24000 | 单次模型调用上限；输出默认值按真实推理模型（high）首轮 integrate 的实测从 8000 调高（8000 全被 reasoning 用完 → parse-failed） |
+| `maxDailyInputTokens` / `maxDailyOutputTokens` | 400000 / 160000 | 超限暂停为 `paused_budget`；输出默认值按真实推理模型（high）首轮所需从 40000 调高 |
 | `retainGenerations` / `backupRetainDays` | 20 / 7 | 修订代保留窗口与备份保留 |
 | `minL2Sources` / `maxActiveTotal` / `maxActivePerLayer` | 2 / 500 / 300 | 晋升与数量门槛 |
 | `subagentMemoryReadOnly` | `true` | 子 agent 记忆只读 |

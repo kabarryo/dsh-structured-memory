@@ -1380,6 +1380,27 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     }
     const result = await runtime.runCycle({ trigger: 'manual', stages })
     if (result === null || result === undefined) throw httpError(500, 'dream-no-result', 'dream cycle returned no result')
+    // A failed cycle is still a 200 JSON result ({ok:false, status, error,
+    // stages:[{error, errors}]}); surface the failing stage and its error codes
+    // in `message`/`errors` so the page shows why dream.run failed instead of a
+    // generic "dream.run failed".
+    if (result.ok === false) {
+      const failedStage = Array.isArray(result.stages)
+        ? (result.stages.find((stage) => stage?.status === 'failed') ?? result.stages[0] ?? null)
+        : null
+      const raw = Array.isArray(failedStage?.errors) ? failedStage.errors : (Array.isArray(result.errors) ? result.errors : [])
+      const errors = raw.map((item) => (item !== null && typeof item === 'object'
+        ? { code: item.code ?? 'error', message: item.message ?? item.code ?? '' }
+        : { code: String(item), message: String(item) }))
+      const codes = [...new Set(errors.map((item) => item.code).filter(Boolean))]
+      const where = failedStage?.stage ? ` ${failedStage.stage}` : ''
+      return {
+        ...result,
+        code: result.code ?? result.error ?? 'dream-failed',
+        message: `dream${where} failed: ${result.error ?? 'error'}${codes.length > 0 ? ' (' + codes.join(', ') + ')' : ''}`,
+        ...(errors.length > 0 ? { errors } : {}),
+      }
+    }
     return result
   }
 

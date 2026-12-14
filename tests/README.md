@@ -56,4 +56,4 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-skill.test.mjs` | v3 skill 覆盖四层/工具/令牌闸门/数据边界/无 dream 工具；注册与降级 |
 | `v3-ui.test.mjs` | 面板重设计（Node vm 加载 client.js + 最小 hooks 渲染 + mock bridge）：概览 KPI/注入配额/迁移向导/时间线、分层浏览/证据链/反馈/归档、复核结构化 ops + accept、设置脏字段保存、主题 token/响应式/focus CSS |
 
-合计 312 条（109 条 v2 兼容 + 203 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 315 条（109 条 v2 兼容 + 206 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

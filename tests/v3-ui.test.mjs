@@ -158,8 +158,8 @@ function buildFixtures() {
       injectCapabilityFloorBytes: 1024, injectExperienceFloorBytes: 1024, injectKeyFloorBytes: 2048,
       memoryModelProvider: 'opencode-go', memoryModel: 'deepseek-v4.1-flash', memoryModelReasoningEffort: 'high',
       captureModelProvider: '', captureModel: '', captureModelReasoningEffort: '', captureEnabled: true,
-      maxShadowedMessages: 80, maxInputChars: 160000, maxInputTokensPerCall: 80000, maxOutputTokensPerCall: 8000,
-      maxDailyInputTokens: 400000, maxDailyOutputTokens: 40000, minL2Sources: 2, maxActiveTotal: 500, maxActivePerLayer: 300, maxRecordChars: 8000,
+      maxShadowedMessages: 80, maxInputChars: 160000, maxInputTokensPerCall: 80000, maxOutputTokensPerCall: 24000,
+      maxDailyInputTokens: 400000, maxDailyOutputTokens: 160000, minL2Sources: 2, maxActiveTotal: 500, maxActivePerLayer: 300, maxRecordChars: 8000,
     },
     catalog: {
       ok: true,
