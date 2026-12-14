@@ -940,6 +940,16 @@ export class DreamScheduler {
       freshIdleSignal = activityFresh || materialFresh
     }
     const lockHeld = inspectDreamLock(root, { now: at }).held
+    // A new auto cycle commits a new revision, which would make every currently
+    // actionable (baseRevision === current) pending proposal stale. Leave those
+    // for the user instead of silently invalidating their review queue.
+    let actionablePending = 0
+    try {
+      const currentRevision = Number(coordination.getCurrent().revision)
+      actionablePending = listPendingReviews(root)
+        .filter((review) => Number(review.baseRevision) === currentRevision)
+        .length
+    } catch { actionablePending = 0 }
 
     let reason = 'ready'
     if (config.autoDream !== true) reason = 'auto-disabled'
@@ -951,6 +961,7 @@ export class DreamScheduler {
     else if (cooldownUntil !== null && at < cooldownUntil) reason = 'cooldown'
     else if (cyclesToday >= maxCyclesPerDay) reason = 'daily-cap'
     else if (material.total === 0) reason = 'no-new-input'
+    else if (actionablePending > 0) reason = 'pending-review'
     else if (!freshIdleSignal) reason = 'idle-period-used'
     else if (lockHeld) reason = 'locked'
 
@@ -971,6 +982,7 @@ export class DreamScheduler {
       activeJobs,
       material,
       materialError,
+      actionablePending,
       lastAuto,
       lockHeld,
     }

@@ -39,6 +39,21 @@
 - **设置保存**：`form` 与 `baseline` 比较产生 dirty 字段；`保存设置`按字段顺序调用
   `settings.save`（数字/布尔/字符串转换），保存后重载 settings+overview；服务端同时
   `runtime.applyConfigField` 就地更新运行中配置。模型 provider 改变时按需请求模型目录。
+- **复核选择集（只有 pending 可勾选）**：一次 integrate 的 ops 可能一部分已被 policy
+  自动应用（如 18 条 `update_key`/`merge_key`），另一部分 `decision: 'review'` 待人工
+  确认。UI 只为 `pendingOpIndexes` 渲染复选框（已应用/已拒绝的只显示「已自动应用」/
+  「已拒绝」标签）；「全部接受」发 `opIndexes: null`（后端默认全部 pending），
+  「接受所选（N）」只发勾选的 pending 索引——**绝不把已应用索引发回
+  `review.accept`**（否则后端返回 `op-index-not-pending:0,1,...`）。部分接受（`partial`）
+  后自动重新打开剩余项并刷新计数；「全部接受」不再把已应用项算进选择集。
+- **stale 复核**：`dreams`/`review` 视图返回 `currentRevision` 与每条 pending 的
+  `stale`（`baseRevision !== currentRevision`）。过期提案在列表标「已过期 · base N」、
+  详情显示黄色告警，**隐藏/禁用接受按钮**，只保留「拒绝并关闭」（`review.reject`
+  不要求 base 匹配）；`review.accept` 的 stale 失败也会被桥接层翻译成可读的
+  「复核已过期：提案基于修订 X，当前已是修订 Y…」而不是裸 `base-revision-mismatch`。
+- **防叠加**：有可处理的（非 stale）待复核提案时，点「立即运行梦境」先进入内联确认
+  （提示新修订会使这些提案过期）；空闲自动梦境在 `actionablePending > 0` 时让位
+  （gate reason `pending-review`），避免后台 auto cycle 悄悄刷 stale 待复核。
 - **危险动作**：隐私硬擦除、回滚、迁移/重新导入都需要显式确认或二次点击；说明影响范围
   （隐私擦除不删 DSH 会话日志）。
 - **可访问性**：`role=tablist/tab` + `aria-selected`、`role=switch` + `aria-checked`、

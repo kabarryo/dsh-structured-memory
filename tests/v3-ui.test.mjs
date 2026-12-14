@@ -124,11 +124,11 @@ function buildFixtures() {
     pinnedRevision: 4, newerThanPin: false,
   })
   const reviewArtifact = {
-    ok: true, id: 'dream_gen_1', artifact: {
+    ok: true, id: 'dream_gen_1', currentRevision: 4, stale: false, pendingOpIndexes: [0], artifact: {
       job: { id: 'dream_gen_1', stage: 'generalize', status: 'awaiting_review', createdAt: NOW - 60000 },
-      base: { baseRevision: 3 },
+      base: { baseRevision: 4 },
       patch: {
-        schema: 'dsm.dream.patch/1', stage: 'generalize', baseRevision: 3, summary: '跨情境原则', model: 'deepseek-v4.1-flash',
+        schema: 'dsm.dream.patch/1', stage: 'generalize', baseRevision: 4, summary: '跨情境原则', model: 'deepseek-v4.1-flash',
         usage: { inputTokens: 400, outputTokens: 200 },
         ops: [{
           op: 'create_capability', tmpId: 'c1', principle: '本地服务启动前同时核对端口与日志目录', trigger: '部署本地服务时',
@@ -136,16 +136,17 @@ function buildFixtures() {
         }],
       },
       validation: { ok: true, errors: [], warnings: [], ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }] },
-      review: { status: 'pending', baseRevision: 3, createdAt: NOW - 60000 },
+      review: { status: 'pending', baseRevision: 4, createdAt: NOW - 60000, pendingOpIndexes: [0], ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }] },
     },
   }
   const dreams = {
     ok: true,
+    currentRevision: 4,
     jobs: [
       { id: 'dream_gen_1', kind: 'dream', stage: 'generalize', status: 'awaiting_review', baseRevision: 3, createdAt: NOW - 60000, updatedAt: NOW - 60000, error: null },
       { id: 'dream_int_1', kind: 'dream', stage: 'integrate', status: 'applied', baseRevision: 2, createdAt: NOW - 120000, updatedAt: NOW - 110000, error: null },
     ],
-    pendingReviews: [{ id: 'dream_gen_1', stage: 'generalize', baseRevision: 3, createdAt: NOW - 60000, summary: '跨情境原则', opCount: 1, status: 'pending' }],
+    pendingReviews: [{ id: 'dream_gen_1', stage: 'generalize', baseRevision: 4, stale: false, createdAt: NOW - 60000, summary: '跨情境原则', opCount: 1, status: 'pending' }],
     cycles: { today: 1, last: { trigger: 'manual', outcome: 'completed', startedAt: NOW - 60000 }, usageToday: { inputTokens: 400, outputTokens: 200, calls: 1 } },
     lock: { held: false },
   }
@@ -176,8 +177,9 @@ function buildFixtures() {
 }
 
 /** Boot the client module with a tiny hooks runtime and a mock v3 bridge. */
-function loadPanel() {
+function loadPanel(mutate) {
   const fixtures = buildFixtures()
+  if (typeof mutate === 'function') mutate(fixtures)
   const calls = []
   let captured = null
   const hooks = []
@@ -381,6 +383,12 @@ test('v3 ui: dreams review shows structured ops/validator reasons and posts acce
   const run = byText(tree, (el) => el.props.className === 'dsv-btn primary', '立即运行梦境')[0]
   assert(run, 'run dream button expected')
   run.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  assert(!ui.calls.some((c) => c.action === 'dream.run'), 'with an actionable pending review, the first click only warns')
+  assert(textOf(tree).includes('还有 1 个可处理的待复核提案'), 'run confirmation should explain the stale risk')
+  const runConfirm = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '仍然运行梦境')[0]
+  assert(runConfirm, 'confirm-run button expected')
+  runConfirm.props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 80))
   await ui.render(ui.mod.__internals.V3Panel)
   assert(ui.calls.some((c) => c.action === 'dream.run'), 'dream.run should be posted')
@@ -430,4 +438,94 @@ test('v3 ui: panel CSS defines theme-aware tokens, responsive layout and accessi
   assert(css.includes(':focus-visible'), 'focus-visible styles should exist')
   assert(css.includes('@media (max-width:900px)') && css.includes('@media (max-width:560px)'), 'responsive breakpoints expected')
   assert(css.includes('.dsv-kpi') && css.includes('.dsv-injection-bar') && css.includes('.dsv-evidence') && css.includes('.dsv-op'))
+})
+
+test('v3 ui: review with auto-applied ops only allows selecting pending ops and sends only pending indexes', async () => {
+  const ui = loadPanel((fixtures) => {
+    const artifact = fixtures.reviewArtifact.artifact
+    artifact.patch.stage = 'integrate'
+    artifact.patch.ops = [
+      { op: 'create_key', tmpId: 'ck1', statement: '已自动应用的命题', kind: 'fact', title: '自动', derivedFrom: ['d_abc123'] },
+      { op: 'create_key', tmpId: 'ck2', statement: '待确认命题一', kind: 'fact', title: '待一', derivedFrom: ['d_abc123'] },
+      { op: 'create_key', tmpId: 'ck3', statement: '待确认命题二', kind: 'fact', title: '待二', derivedFrom: ['d_abc123'] },
+    ]
+    artifact.validation.ops = [
+      { index: 0, op: 'create_key', decision: 'accept', reasons: [] },
+      { index: 1, op: 'create_key', decision: 'review', reasons: ['checkpoint-only-evidence'] },
+      { index: 2, op: 'create_key', decision: 'review', reasons: ['checkpoint-only-evidence'] },
+    ]
+    artifact.review.pendingOpIndexes = [1, 2]
+    artifact.review.ops = [
+      { index: 0, op: 'create_key', decision: 'accept' },
+      { index: 1, op: 'create_key', decision: 'review' },
+      { index: 2, op: 'create_key', decision: 'review' },
+    ]
+    fixtures.reviewArtifact.pendingOpIndexes = [1, 2]
+    fixtures.dreams.pendingReviews[0].opCount = 3
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['已自动应用', '待人工确认 2 项 · 已勾选 2 项', '接受所选（2）', '全部接受'], 'mixed review header')
+
+  const boxes = findAll(tree, (el) => el.type === 'input' && el.props.type === 'checkbox')
+  assertEqual(boxes.length, 2, 'only the two pending ops are selectable, not the auto-applied op')
+  const labels = boxes.map((el) => el.props['aria-label'])
+  assert(!labels.some((label) => label.includes('op 0')), `auto-applied op 0 must not be selectable: ${JSON.stringify(labels)}`)
+  assert(labels.some((label) => label.includes('op 1')) && labels.some((label) => label.includes('op 2')), `pending ops should be selectable: ${JSON.stringify(labels)}`)
+
+  // Uncheck op 1 → only op 2 remains selected → the request must carry [2], never the applied index 0.
+  boxes.find((el) => el.props['aria-label'].includes('op 1')).props.onChange({ target: { checked: false } })
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['已勾选 1 项', '接受所选（1）'], 'after unchecking op 1')
+  byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn soft'), '接受所选（1）')[0].props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  let accepts = ui.calls.filter((call) => call.action === 'review.accept')
+  assertEqual(accepts.length, 1)
+  assertEqual(accepts[0].body.id, 'dream_gen_1')
+  assertEqual(JSON.stringify(accepts[0].body.opIndexes), JSON.stringify([2]), 'only the pending op index may be sent')
+
+  // Reopen the (fake, still pending) review and use 全部接受: no explicit indexes → backend accepts all pending.
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const item = byClass(tree, 'dsv-item')[0]
+  assert(item, 'pending review should still be listed')
+  item.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受')[0].props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  accepts = ui.calls.filter((call) => call.action === 'review.accept')
+  assertEqual(accepts.length, 2)
+  assert(!('opIndexes' in accepts[1].body), '全部接受 should let the backend default to all pending ops')
+})
+
+test('v3 ui: a stale review is flagged, cannot be accepted, and can be rejected/closed; stale list items are marked', async () => {
+  const ui = loadPanel((fixtures) => {
+    fixtures.reviewArtifact.currentRevision = 5
+    fixtures.reviewArtifact.stale = true
+    fixtures.reviewArtifact.artifact.review.baseRevision = 4
+    fixtures.dreams.currentRevision = 5
+    fixtures.dreams.pendingReviews[0].stale = true
+    fixtures.dreams.pendingReviews[0].baseRevision = 4
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['1 项已过期', '1 个待复核提案已过期', '已过期 · base 4', '0 项可处理'], 'stale pending list')
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['此复核已过期（stale），不能再接受', 'baseRevision', '4 / 当前 5', '拒绝并关闭'], 'stale review panel')
+  assertEqual(byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受').length, 0, 'stale review must not offer accept')
+  assertEqual(byText(tree, (el) => el.props.className === 'dsv-btn soft', '接受所选').length, 0, 'stale review must not offer accept-selected')
+  const reject = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn danger'), '拒绝并关闭')[0]
+  assert(reject, 'stale review should offer reject-and-close')
+  reject.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert(ui.calls.some((call) => call.action === 'review.reject' && call.body.id === 'dream_gen_1'), 'reject should be posted for a stale review')
+  assert(!ui.calls.some((call) => call.action === 'review.accept'), 'no accept may be attempted for a stale review')
 })

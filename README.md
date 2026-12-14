@@ -74,7 +74,7 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 
 - **概览**：四层 KPI 卡片（总数 / active / 状态分布条，点击进入对应层）、注入配额可视化条（按层 shown/total 与字节占用、是否截断、会话 pin 状态、注入文本预览）、自动梦境与当前状态卡（模式/模型/今日 cycle/待复核/最近压缩/doctor 按钮）、修订时间线（最近 8 代 revisions 与变更计数），以及 v2 迁移向导 / v2-dirty 告警。
 - **L1 详细情报 / L2 关键信息 / L3 持续经验 / L4 泛化能力**：左侧卡片列表（状态/类型/权重/pin/标签/摘要，支持搜索、状态筛选、分页），右侧详情（按层展示原文/结构化字段、属性网格、L1 根证据链（primary/checkpoint、原话、来源、compaction 定位）、派生 children 可跳转）；支持用户反馈（有用/没用/已过期/已纠正）、归档、抑制重抽取、两步确认的隐私硬擦除。
-- **梦境与复核**：手动运行梦境（整轮或指定 integrate/distill/generalize/maintain）；待复核提案列表 + 结构化 diff 视图（每个 op 的字段、validator verdict 与原因码、模型/usage/baseRevision、原始 op JSON 折叠）；全部接受 / 按 op 勾选接受 / 拒绝；最近作业表（状态、错误摘要、查看、回滚）。
+- **梦境与复核**：手动运行梦境（整轮或指定 integrate/distill/generalize/maintain）；待复核提案列表（可处理/已过期分组）+ 结构化 diff 视图（每个 op 的字段、validator verdict 与原因码、模型/usage/baseRevision、原始 op JSON 折叠）；**只有「待人工确认」的 op 可勾选**，已自动应用/已拒绝的仅作记录；全部接受 / 按待确认项勾选接受 / 拒绝（部分接受后自动刷新剩余项）；过期（stale）提案显示告警、禁止接受、可拒绝并关闭；存在可处理待复核时点「立即运行梦境」先二次确认（防止新修订把待复核刷成 stale）；最近作业表（状态、错误摘要、查看、回滚）。
 - **设置与数据**：按卡片分组——记忆模型（从模型目录选择 provider/model/档位，明确不提供默认模型；捕获模型可选覆盖）、自主模式与调度（balanced/conservative/autonomous 卡片、空闲门槛/冷却/日上限/批量/保留）、注入预算（总/预留/上限/底线）、捕获与校验阈值、v2 迁移状态与重新导入、导出/导入（预览→确认，trust 降级仅候选）、doctor/维护扫描。改动统一「保存设置」，只提交 diff 字段。
 
 ## 配置
@@ -87,7 +87,7 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 | `injectTotalBytes` | 12288 | 注入记忆块总预算（UTF-8 字节，不含系统提示/工具 schema/skill 正文） |
 | `injectCapabilityBytes` / `injectExperienceBytes` / `injectKeyBytes` | 2048 / 2048 / 7168 | L4/L3/L2 上限（另有 1024/1024/2048 底线与空层出借） |
 | `autoMode` | `balanced` | `conservative` / `balanced` / `autonomous` |
-| `autoDream` | `true` | 空闲自动 dream 开关（仍需用户选模型） |
+| `autoDream` | `true` | 空闲自动 dream 开关（仍需用户选模型）；有「可处理的待复核提案」（baseRevision = 当前修订）时自动 cycle 让位于人工复核（reason `pending-review`），避免把待复核刷成 stale |
 | `idleMinutes` / `cooldownMinutes` / `maxCyclesPerDay` / `batchSize` | 10 / 60 / 4 / 50 | 空闲门槛、冷却、每日上限、每批 L1 硬上限。runner 还会按 `maxOutputTokensPerCall` 做内容量拆批（推理模型的 reasoning 也计入输出），并在 `max-tokens` 截断时自动减半重试 |
 | `memoryModelProvider` / `memoryModel` / `memoryModelReasoningEffort` | 空 / 空 / `high` | 用户选择的记忆模型；未选择不运行模型调用 |
 | `captureModelProvider` / `captureModel` | 空 | 可选，单独覆盖压缩捕获模型（默认复用 memoryModel） |

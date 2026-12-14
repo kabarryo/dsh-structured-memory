@@ -1716,3 +1716,37 @@ test('runner: persistent max-tokens truncation fails with output-truncated guida
     await ctx.dispose()
   }
 })
+
+test('scheduler: an actionable pending review blocks the idle auto cycle so it cannot make the review queue stale', async () => {
+  const ctx = await tempRepo({ idleMinutes: 10, cooldownMinutes: 60, maxCyclesPerDay: 4, autoDream: true })
+  try {
+    const base = 1_000_000_000_000
+    const clock = { t: base }
+    await addDetail(ctx.repo, { content: 'User decided to use SQLite for the v3 control plane.', sessionId: 's1', now: base })
+    const id = 'dream_integrate_pending_1'
+    await writeDreamArtifacts({
+      root: ctx.root, id,
+      job: { id, kind: 'dream', stage: 'integrate', status: 'awaiting_review', baseRevision: 1 },
+      base: { baseRevision: 1 },
+      patch: { stage: 'integrate', baseRevision: 1, ops: [] },
+      validation: { ok: true, ops: [] },
+      review: { status: 'pending', stage: 'integrate', baseRevision: 1, createdAt: base, pendingOpIndexes: [0], ops: [] },
+    })
+    ctx.repo.coordination.insertJob({ id, kind: 'dream', stage: 'integrate', status: 'awaiting_review', baseRevision: 1, now: base })
+    const { scheduler, calls } = fakeScheduler(ctx.repo, ctx.config, clock)
+    const r = await scheduler.tick(base + 600_000)
+    assertEqual(r.ran, false)
+    assertEqual(r.reason, 'pending-review')
+    assertEqual(calls.length, 0)
+
+    // Once the user resolves the review (reject), the idle auto cycle may run again.
+    const { rejectProposal } = await runnerModule()
+    const rejected = await rejectProposal({ repo: ctx.repo, dreamId: id, now: base + 600_001 })
+    assertEqual(rejected.ok, true)
+    const r2 = await scheduler.tick(base + 600_002)
+    assertEqual(r2.ran, true, `expected auto cycle after the review is resolved, got ${JSON.stringify(r2.reason)}`)
+    assertEqual(calls.length, 1)
+  } finally {
+    await ctx.dispose()
+  }
+})

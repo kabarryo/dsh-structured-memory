@@ -1135,6 +1135,8 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     try { lastCycle = coord.lastCycle() } catch { lastCycle = null }
     try { today = coord.countCyclesSince(startOfLocalDay(nowMs)) } catch { today = 0 }
     try { usageToday = coord.usageSince(startOfLocalDay(nowMs)) } catch { usageToday = null }
+    let currentRevision = null
+    try { currentRevision = await repo.currentRevision() } catch { currentRevision = null }
     let lock = null
     const queue = await importQueue()
     if (queue !== null && typeof queue.inspectDreamLock === 'function') {
@@ -1143,13 +1145,18 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     return {
       ok: true,
       jobs,
-      pendingReviews: pendingSummaries,
+      pendingReviews: pendingSummaries.map((item) => ({
+        ...item,
+        stale: currentRevision !== null && item.baseRevision !== null && item.baseRevision !== undefined &&
+          Number(item.baseRevision) !== Number(currentRevision),
+      })),
+      currentRevision,
       cycles: { today, last: lastCycle, usageToday },
       lock,
     }
   }
 
-  async function handleReview({ config, url }) {
+  async function handleReview({ config, repo, url }) {
     const id = nonEmptyString(url.searchParams.get('id'), 200)
     if (id === null) throw httpError(400, 'missing-id', 'id is required')
     const queue = await importQueue()
@@ -1158,7 +1165,16 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     }
     const artifact = await queue.readDreamArtifacts(config.root, id)
     if (artifact === null || artifact === undefined) throw httpError(404, 'not-found', `no dream ${id}`)
-    return { ok: true, id, artifact }
+    const review = artifact.review ?? null
+    const reviewBase = review?.baseRevision ?? artifact.patch?.baseRevision ?? null
+    let currentRevision = null
+    try { if (repo !== undefined && repo !== null && typeof repo.currentRevision === 'function') currentRevision = await repo.currentRevision() } catch { currentRevision = null }
+    const pendingOpIndexes = Array.isArray(review?.pendingOpIndexes)
+      ? review.pendingOpIndexes
+      : ((Array.isArray(review?.ops) ? review.ops : []).filter((op) => op?.decision === 'review').map((op) => op.index))
+    const stale = review?.status === 'pending' && reviewBase !== null && reviewBase !== undefined &&
+      currentRevision !== null && Number(reviewBase) !== Number(currentRevision)
+    return { ok: true, id, artifact, currentRevision, stale, pendingOpIndexes }
   }
 
   async function buildCatalog(url) {
@@ -1404,6 +1420,35 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     return result
   }
 
+  /**
+   * Turn raw proposal lifecycle failures (`{ok:false,status,errors:[code]}`)
+   * into an actionable `code` + `message`; the page shows `message` plus the
+   * error details. Successful results pass through untouched.
+   */
+  function enrichReviewFailure(result, action) {
+    if (result === null || result === undefined || result.ok !== false) return result
+    const raw = Array.isArray(result.errors) ? result.errors : []
+    const codes = raw.map((item) => (item !== null && typeof item === 'object'
+      ? (item.code ?? item.message ?? '')
+      : String(item))).filter(Boolean)
+    const status = result.status ?? 'error'
+    let message
+    if (status === 'stale') {
+      message = `复核已过期：提案基于修订 ${result.expectedBaseRevision ?? '?'}，当前已是修订 ${result.currentRevision ?? '?'}；接受会基于已变化的记忆库被拒绝。请刷新后重新运行梦境，或拒绝这条提案`
+    } else if (codes.some((code) => code.startsWith('op-index-not-pending'))) {
+      message = '所选操作中有已经自动应用/已处理/不在待复核集合里的条目；请只选择「待人工确认」的条目，或点「全部接受」'
+    } else if (status === 'missing' || codes.includes('review-not-found')) {
+      message = '找不到这条复核提案（可能已被清理）'
+    } else if (codes.includes('review-not-pending')) {
+      message = '这条复核提案已经处理过，无需再次操作'
+    } else if (codes.includes('no-pending-ops')) {
+      message = '这条复核现在没有待确认的操作'
+    } else {
+      message = `复核${action === 'accept' ? '接受' : '拒绝'}失败：${codes[0] ?? status}`
+    }
+    return { ...result, code: result.code ?? codes[0] ?? status, message, ...(raw.length > 0 ? { errors: raw } : {}) }
+  }
+
   async function actionReviewAccept({ repo, runtime, body }) {
     const id = requireString(body, 'id', { max: 200 })
     let opIndexes = null
@@ -1424,7 +1469,7 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       result = await runner.acceptProposal({ repo, dreamId: id, opIndexes })
     }
     if (result === null || result === undefined) throw httpError(500, 'dream-no-result', 'acceptProposal returned no result')
-    return { ...result, ...(result.id === undefined ? { id } : {}) }
+    return enrichReviewFailure({ ...result, ...(result.id === undefined ? { id } : {}) }, 'accept')
   }
 
   async function actionReviewReject({ repo, runtime, body }) {
@@ -1439,7 +1484,7 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       result = await runner.rejectProposal({ repo, dreamId: id, reason })
     }
     if (result === null || result === undefined) throw httpError(500, 'dream-no-result', 'rejectProposal returned no result')
-    return { ...result, ...(result.id === undefined ? { id } : {}) }
+    return enrichReviewFailure({ ...result, ...(result.id === undefined ? { id } : {}) }, 'reject')
   }
 
   async function actionFeedback({ repo, runtime, body }) {

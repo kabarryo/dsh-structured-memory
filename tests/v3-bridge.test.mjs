@@ -1110,6 +1110,8 @@ test('v3 bridge: overview/dreams/review surface real queue artifacts, pending re
     assertEqual(pending.opCount, 1)
     assertEqual(pending.status, 'pending')
     assertEqual(pending.summary, '合并端口事实')
+    assertEqual(pending.stale, false, 'a pending review at the current revision is actionable')
+    assertEqual(dreams.json.currentRevision, 1)
     assertEqual(dreams.json.cycles.today, 1)
     assertEqual(dreams.json.cycles.last.trigger, 'manual')
     assertEqual(dreams.json.cycles.usageToday.calls, 0)
@@ -1122,6 +1124,36 @@ test('v3 bridge: overview/dreams/review surface real queue artifacts, pending re
     assertEqual(review.json.artifact.review.status, 'pending')
     assertEqual(review.json.artifact.validation.ops[0].decision, 'review')
     assertEqual(review.json.artifact.job.id, dreamId)
+    assertEqual(review.json.currentRevision, 1)
+    assertEqual(review.json.stale, false)
+    assertEqual(review.json.pendingOpIndexes, [0])
+
+    // A newer revision makes the pending proposal stale (CAS): both views must say so.
+    await seedBasic(env.repo)
+    const dreams2 = await env.call({ view: 'dreams' })
+    assertEqual(dreams2.json.currentRevision, 2)
+    assertEqual(dreams2.json.pendingReviews[0].stale, true)
+    assertEqual(dreams2.json.pendingReviews[0].baseRevision, 1)
+    const review2 = await env.call({ view: 'review', params: { id: dreamId } })
+    assertEqual(review2.json.currentRevision, 2)
+    assertEqual(review2.json.stale, true)
+    assertEqual(review2.json.pendingOpIndexes, [0])
+
+    // Proposal lifecycle failures carry a useful code + message (not just generic review.accept failed).
+    const originalAccept = env.runtime.acceptProposal
+    env.runtime.acceptProposal = async () => ({ ok: false, status: 'error', errors: ['op-index-not-pending:0,1'] })
+    let bad = await env.call({ method: 'POST', action: 'review.accept', body: { id: dreamId } })
+    assertEqual(bad.status, 200)
+    assertEqual(bad.json.ok, false)
+    assertEqual(bad.json.code, 'op-index-not-pending:0,1')
+    assert(bad.json.message.includes('待人工确认'), `unexpected message: ${bad.json.message}`)
+    env.runtime.acceptProposal = async () => ({ ok: false, status: 'stale', expectedBaseRevision: 1, currentRevision: 2, errors: ['base-revision-mismatch'] })
+    bad = await env.call({ method: 'POST', action: 'review.accept', body: { id: dreamId } })
+    assertEqual(bad.status, 200)
+    assertEqual(bad.json.ok, false)
+    assertEqual(bad.json.code, 'base-revision-mismatch')
+    assert(bad.json.message.includes('复核已过期') && bad.json.message.includes('修订 1') && bad.json.message.includes('修订 2'), `unexpected message: ${bad.json.message}`)
+    env.runtime.acceptProposal = originalAccept
 
     // invalid / traversal dream ids are never read from disk
     let r = await env.call({ view: 'review', params: { id: '../coordination.db' } })

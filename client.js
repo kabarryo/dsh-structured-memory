@@ -1979,11 +1979,11 @@ function destHint(value) {
     const V3_LAYERS = ['detail', 'key', 'experience', 'capability']
     const V3_STATUS_LABEL = {
       active: '生效中', candidate: '候选', contested: '有争议', superseded: '已被取代', expired: '已过期',
-      rejected: '已拒绝', archived: '已归档', recorded: '已记录', corrected: '已纠正',
+      rejected: '已拒绝', archived: '已归档', recorded: '已记录', corrected: '已纠正', partial: '部分接受',
     }
     const V3_STATUS_TONE = {
       active: 'ok', recorded: 'ok', candidate: 'info', corrected: 'info', contested: 'warn', expired: 'warn',
-      superseded: 'muted', rejected: 'muted', archived: 'muted',
+      superseded: 'muted', rejected: 'muted', archived: 'muted', partial: 'warn',
     }
     const V3_DETAIL_KIND_LABEL = {
       observation: '观察', decision: '决定', constraint: '约束', failure: '失败', outcome: '结果',
@@ -2226,6 +2226,7 @@ function destHint(value) {
       const [dreamStage, setDreamStage] = react.useState('')
       const [review, setReview] = react.useState(null)
       const [reviewPick, setReviewPick] = react.useState({})
+      const [runArm, setRunArm] = react.useState(false)
       const [rollbackArm, setRollbackArm] = react.useState(null)
       const [settings, setSettings] = react.useState(null)
       const [form, setForm] = react.useState({})
@@ -2341,10 +2342,21 @@ function destHint(value) {
           const data = await v3Api('GET', { view: 'review', params: { id } })
           if (data.ok === false) throw new Error(data.message || data.code || '读取复核提案失败')
           setReview(data)
-          const ops = data.artifact && data.artifact.patch && Array.isArray(data.artifact.patch.ops) ? data.artifact.patch.ops : []
+          // Only *pending* ops are selectable. Ops the policy already applied
+          // (or rejected) must never be sent back to review.accept: the backend
+          // answers "op-index-not-pending" for any non-pending index.
+          const artifact = data.artifact || {}
+          const patchOps = artifact.patch && Array.isArray(artifact.patch.ops) ? artifact.patch.ops : []
+          const validationOps = artifact.validation && Array.isArray(artifact.validation.ops) ? artifact.validation.ops : []
+          let pendingIndexes = Array.isArray(data.pendingOpIndexes)
+            ? data.pendingOpIndexes
+            : (artifact.review && Array.isArray(artifact.review.pendingOpIndexes) ? artifact.review.pendingOpIndexes : null)
+          if (pendingIndexes === null) pendingIndexes = validationOps.filter((entry) => entry && entry.decision === 'review').map((entry) => entry.index)
+          const pendingSet = new Set(pendingIndexes)
           const picks = {}
-          for (let i = 0; i < ops.length; i++) picks[i] = true
+          for (let i = 0; i < patchOps.length; i++) picks[i] = pendingSet.has(i)
           setReviewPick(picks)
+          if (data.currentRevision === undefined || data.currentRevision === null) void loadOverview(true)
         } catch (e) { fail(e) } finally { setDreamBusy(false) }
       }
 
@@ -2364,6 +2376,7 @@ function destHint(value) {
       }
 
       async function runDream() {
+        setRunArm(false)
         await withBusy(setDreamBusy, async () => {
           const body = dreamStage ? { stages: [dreamStage] } : {}
           const data = await post('dream.run', body)
@@ -2382,11 +2395,20 @@ function destHint(value) {
           const data = await post(accept ? 'review.accept' : 'review.reject', body)
           if (accept) {
             const status = data.status || ''
-            ok(status === 'stale' ? '提案已过期（stale），未应用；请重新运行梦境' : '已接受 ' + review.id + (data.revision ? ' → 修订 ' + data.revision : '') + (status === 'partial' ? '（部分接受，其余保留待复核）' : ''))
+            if (status === 'partial') {
+              const appliedCount = Array.isArray(data.appliedOpIndexes) ? data.appliedOpIndexes.length : 0
+              const remainingCount = Array.isArray(data.remainingOpIndexes) ? data.remainingOpIndexes.length : 0
+              ok('已接受 ' + appliedCount + ' 项' + (data.revision ? ' → 修订 ' + data.revision : '') + '；仍有 ' + remainingCount + ' 项待复核')
+              // Keep the refreshed proposal open so the user can review the rest.
+              await openReview(review.id)
+            } else {
+              ok('已接受 ' + review.id + (data.revision ? ' → 修订 ' + data.revision : ''))
+              setReview(null)
+            }
           } else {
             ok('已拒绝 ' + review.id)
+            setReview(null)
           }
-          setReview(null)
           await loadDreams()
           await loadOverview(true)
         })
@@ -3069,7 +3091,7 @@ function destHint(value) {
           return h('div', { className: 'dsv-detail' }, h('div', { className: 'dsv-empty' }, [
             h('div', { key: 'i', className: 'dsv-empty-icon' }, v3Icon('dream', 18)),
             h('div', { key: 't', className: 'dsv-empty-title' }, '选择一个待复核提案'),
-            h('div', { key: 'h', className: 'dsv-empty-hint' }, '提案包含模型给出的结构化工件（ops）与确定性 validator 的报告；可全部接受、按 op 选择接受，或拒绝。接受会生成新修订，拒绝不会改变 store。'),
+            h('div', { key: 'h', className: 'dsv-empty-hint' }, '提案包含模型给出的结构化工件（ops）与确定性 validator 的报告；可全部接受、按 op 选择接受，或拒绝。只有「待人工确认」的条目可以勾选；已自动应用/已拒绝的条目仅作记录。接受会生成新修订，拒绝不会改变 store。'),
           ]))
         }
         const artifact = review.artifact || {}
@@ -3079,47 +3101,89 @@ function destHint(value) {
         const ops = reviewArtifactOps()
         const verdicts = reviewVerdicts()
         const status = rev.status || 'pending'
-        const pending = status === 'pending'
+        const pending = status === 'pending' || status === 'partial'
         const vOps = Array.isArray(validation.ops) ? validation.ops : []
         const autoN = vOps.filter((o) => o.decision === 'accept').length
         const reviewN = vOps.filter((o) => o.decision === 'review').length
         const rejectN = vOps.filter((o) => o.decision === 'reject').length
+        // Only pending indexes may ever be sent to review.accept. Ops the policy
+        // already applied (or rejected) are audit history, not selectable items;
+        // sending them back triggers the backend's "op-index-not-pending".
+        let pendingIndexes = Array.isArray(review.pendingOpIndexes)
+          ? review.pendingOpIndexes
+          : (Array.isArray(rev.pendingOpIndexes) ? rev.pendingOpIndexes : null)
+        if (pendingIndexes === null) {
+          pendingIndexes = (Array.isArray(rev.ops) ? rev.ops : [])
+            .filter((entry) => entry && entry.decision === 'review')
+            .map((entry) => entry.index)
+        }
+        const pendingSet = new Set(pendingIndexes)
+        const selectedPending = pendingIndexes.filter((index) => reviewPick[index] === true)
+        const revOps = {}
+        if (Array.isArray(rev.ops)) for (const entry of rev.ops) if (entry && Number.isInteger(entry.index)) revOps[entry.index] = entry
+        const baseShown = rev.baseRevision !== undefined ? rev.baseRevision : (patch.baseRevision !== undefined ? patch.baseRevision : null)
+        const currentForStale = (review.currentRevision !== undefined && review.currentRevision !== null)
+          ? review.currentRevision
+          : (dreams && dreams.currentRevision !== undefined && dreams.currentRevision !== null
+            ? dreams.currentRevision
+            : (overview && overview.revision !== undefined ? overview.revision : null))
+        const isStale = pending && baseShown !== null && baseShown !== undefined &&
+          currentForStale !== null && currentForStale !== undefined && Number(baseShown) !== Number(currentForStale)
+        const reviewStatusKey = status === 'pending' ? 'candidate'
+          : (status === 'accepted' || status === 'applied' ? 'active'
+            : (status === 'rejected' ? 'rejected'
+              : (status === 'rolled_back' ? 'archived' : (status === 'partial' ? 'partial' : 'candidate'))))
         return h('div', { className: 'dsv-detail' }, [
           h('div', { key: 'head', className: 'dsv-row' }, [
             h('span', { className: 'dsv-chip ' + (V3_STAGE_TONE[patch.stage] || 'solid') }, V3_STAGE_LABEL[patch.stage] || patch.stage || 'dream'),
-            statusChip(status === 'pending' ? 'candidate' : (status === 'accepted' || status === 'applied' ? 'active' : (status === 'rejected' ? 'rejected' : (status === 'rolled_back' ? 'archived' : 'candidate')))),
+            statusChip(reviewStatusKey),
+            isStale ? chip('已过期 · 不可接受', 'warn') : null,
             h('span', { key: 'id', className: 'dsv-mono dsv-faint' }, review.id || ''),
             h('span', { key: 'sp', className: 'dsv-spacer' }),
             h('button', { key: 'x', type: 'button', className: 'dsv-btn ghost sm', onClick: () => setReview(null) }, [v3Icon('x', 12), '关闭']),
           ]),
           h('div', { key: 'title', className: 'dsv-detail-title' }, patch.summary || '梦境提案'),
           h('div', { key: 'meta', className: 'dsv-kv', style: { marginBottom: '8px' } }, [
-            h('div', { key: 'base', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, 'baseRevision'), h('span', { key: 'v', className: 'dsv-kv-val' }, String(rev.baseRevision !== undefined ? rev.baseRevision : (patch.baseRevision !== undefined ? patch.baseRevision : '—')))]),
+            h('div', { key: 'base', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, 'baseRevision'), h('span', { key: 'v', className: 'dsv-kv-val' }, String(baseShown === null ? '—' : baseShown) + (currentForStale !== null && currentForStale !== undefined ? ' / 当前 ' + currentForStale : ''))]),
             h('div', { key: 'model', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '模型'), h('span', { key: 'v', className: 'dsv-kv-val' }, String(patch.model || artifact.job?.model || '—'))]),
             h('div', { key: 'usage', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, 'usage'), h('span', { key: 'v', className: 'dsv-kv-val' }, patch.usage ? ('in ' + (patch.usage.inputTokens || 0) + ' / out ' + (patch.usage.outputTokens || 0)) : '—')]),
             h('div', { key: 'time', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '创建'), h('span', { key: 'v', className: 'dsv-kv-val' }, v3Time(rev.createdAt || patch.createdAt || artifact.job?.createdAt))]),
           ]),
+          isStale ? h('div', { key: 'stale', className: 'dsv-alert warn', style: { marginBottom: '8px' } }, [
+            v3Icon('alert', 15),
+            h('div', { key: 'b', className: 'dsv-alert-body' }, [
+              h('div', { key: 't', className: 'dsv-alert-title' }, '此复核已过期（stale），不能再接受'),
+              h('div', { key: 'd' }, '提案基于修订 ' + baseShown + '，当前已是修订 ' + currentForStale + '（之后的梦境或写入提交了新修订）。此时接受会被拒绝；请「拒绝并关闭」这条提案，再重新运行梦境。'),
+            ]),
+          ]) : null,
           h('div', { key: 'verdict', className: 'dsv-row', style: { marginBottom: '8px' } }, [
             chip('validator accept ' + autoN, autoN > 0 ? 'ok' : 'solid'),
             chip('review ' + reviewN, reviewN > 0 ? 'warn' : 'solid'),
             chip('reject ' + rejectN, rejectN > 0 ? 'err' : 'solid'),
             validation.ok === false ? chip('validator 未通过', 'err') : chip('validator ok', 'ok'),
+            pending && !isStale ? chip('待人工确认 ' + pendingIndexes.length + ' 项 · 已勾选 ' + selectedPending.length + ' 项', 'accent') : null,
             reviewN > 0 && patch.stage === 'generalize' && autoN === 0 ? h('span', { key: 'h', className: 'dsv-faint', style: { fontSize: '10.5px' } }, '无迁移验证的 L4 需要人工确认') : null,
           ]),
           ops.length === 0 ? h('div', { key: 'no', className: 'dsv-empty' }, '没有 ops') : h('div', { key: 'ops' }, ops.map((op, index) => {
             const verdict = verdicts[index] || null
-            const picked = reviewPick[index] === true
+            const revOp = revOps[index] || null
+            const decision = (revOp && revOp.decision) || (verdict && verdict.decision) || null
+            const isPendingOp = pendingSet.has(index)
+            const picked = pending && !isStale && isPendingOp && reviewPick[index] === true
             const fields = v3OpFields(op)
-            const reasons = verdict && Array.isArray(verdict.reasons) ? verdict.reasons : []
+            const reasons = (revOp && Array.isArray(revOp.reasons) && revOp.reasons.length > 0)
+              ? revOp.reasons
+              : (verdict && Array.isArray(verdict.reasons) ? verdict.reasons : [])
             return h('div', { key: 'op' + index, className: 'dsv-op', 'data-picked': picked ? '1' : '0' }, [
-              pending ? h('input', { key: 'c', type: 'checkbox', checked: picked, 'aria-label': '选择 op ' + index, style: { marginTop: '4px' }, onChange: (e) => setReviewPick(Object.assign({}, reviewPick, { [index]: e.target.checked })) }) : null,
+              pending && !isStale && isPendingOp ? h('input', { key: 'c', type: 'checkbox', checked: picked, 'aria-label': '选择 op ' + index + '（待人工确认）', style: { marginTop: '4px' }, onChange: (e) => setReviewPick(Object.assign({}, reviewPick, { [index]: e.target.checked })) }) : null,
               h('div', { key: 'b', className: 'dsv-op-body' }, [
                 h('div', { key: 'h', className: 'dsv-op-head' }, [
                   h('span', { key: 'idx', className: 'dsv-faint dsv-mono' }, '[' + index + ']'),
                   h('span', { key: 'type', className: 'dsv-op-type' }, v3OpLabel(op)),
                   op.tmpId ? h('span', { key: 'tmp', className: 'dsv-chip solid' }, 'tmpId ' + op.tmpId) : null,
                   (op.id || op.target) ? h('span', { key: 'id', className: 'dsv-mono dsv-faint' }, op.id || op.target) : null,
-                  verdict ? h('span', { key: 'dec', className: 'dsv-chip ' + (verdict.decision === 'accept' ? 'ok' : verdict.decision === 'review' ? 'warn' : 'err') }, verdict.decision === 'accept' ? '可自动应用' : verdict.decision === 'review' ? '待人工确认' : '已拒绝') : null,
+                  decision ? h('span', { key: 'dec', className: 'dsv-chip ' + (decision === 'accept' ? 'ok' : decision === 'review' ? 'warn' : 'err') }, decision === 'accept' ? (pending ? '已自动应用' : '已应用') : decision === 'review' ? '待人工确认' : (decision === 'reject' ? '已拒绝' : decision)) : null,
+                  !pending && !isPendingOp ? null : null,
                   reasons.filter((r) => r !== 'conservative-step-confirmation').map((r) => h('span', { key: r, className: 'dsv-chip warn' }, v3ReasonText(r))),
                 ]),
                 fields.length === 0 ? h('div', { key: 'j', className: 'dsv-mono dsv-faint', style: { fontSize: '11px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, JSON.stringify(op)) : h('dl', { key: 'kv', className: 'dsv-op-kv', style: { margin: 0 } }, fields.flatMap((row, i) => [h('dt', { key: 'dt' + i }, row[0]), h('dd', { key: 'dd' + i }, row[1])])),
@@ -3128,11 +3192,17 @@ function destHint(value) {
             ])
           })),
           Array.isArray(validation.errors) && validation.errors.length > 0 ? h('div', { key: 'errs', className: 'dsv-alert err', style: { marginTop: '8px' } }, [v3Icon('alert', 14), h('div', { key: 'b', className: 'dsv-alert-body' }, ['validator 错误：', h('ul', { key: 'ul', style: { margin: '3px 0 0', paddingLeft: '16px' } }, validation.errors.slice(0, 8).map((e, i) => h('li', { key: i }, (e.message || e.code || '') + (e.id ? ' · ' + e.id : ''))))])]) : null,
-          pending ? h('div', { key: 'actions', className: 'dsv-actions' }, [
-            h('button', { key: 'all', type: 'button', className: 'dsv-btn primary', disabled: dreamBusy, onClick: () => void submitReview(true, null) }, [v3Icon('check', 12), '全部接受']),
-            h('button', { key: 'sel', type: 'button', className: 'dsv-btn soft', disabled: dreamBusy || ops.length === 0, onClick: () => { const picked = ops.map((_, i) => i).filter((i) => reviewPick[i] === true); if (picked.length === 0) { fail(new Error('至少选择一个 op')); return } void submitReview(true, picked.length === ops.length ? null : picked) } }, '接受所选（' + ops.filter((_, i) => reviewPick[i] === true).length + '）'),
+          pending ? h('div', { key: 'actions', className: 'dsv-actions' }, isStale ? [
+            h('span', { key: 'w', className: 'dsv-chip warn' }, '已过期 · 不能接受'),
+            h('button', { key: 'rej', type: 'button', className: 'dsv-btn danger', disabled: dreamBusy, onClick: () => void submitReview(false, null) }, [v3Icon('x', 12), '拒绝并关闭']),
+            h('span', { key: 'hint', className: 'dsv-faint', style: { fontSize: '10.5px' } }, '拒绝只改复核状态，不改记忆库；之后可重新运行梦境生成基于当前修订的新提案'),
+          ] : [
+            h('span', { key: 'sum', className: 'dsv-faint', style: { fontSize: '11px' } }, '待人工确认 ' + pendingIndexes.length + ' 项 · 已勾选 ' + selectedPending.length + ' 项'),
+            h('span', { key: 'sp', className: 'dsv-spacer' }),
+            h('button', { key: 'all', type: 'button', className: 'dsv-btn primary', disabled: dreamBusy || pendingIndexes.length === 0, onClick: () => void submitReview(true, null) }, [v3Icon('check', 12), '全部接受']),
+            h('button', { key: 'sel', type: 'button', className: 'dsv-btn soft', disabled: dreamBusy || selectedPending.length === 0, onClick: () => { if (selectedPending.length === 0) { fail(new Error('至少选择一个待确认 op')); return } void submitReview(true, selectedPending.length === pendingIndexes.length ? null : selectedPending) } }, '接受所选（' + selectedPending.length + '）'),
             h('button', { key: 'rej', type: 'button', className: 'dsv-btn danger', disabled: dreamBusy, onClick: () => void submitReview(false, null) }, [v3Icon('x', 12), '拒绝提案']),
-            h('span', { key: 'hint', className: 'dsv-faint', style: { fontSize: '10.5px' } }, '接受 = 用户显式确认（trusted 证据）；接受/拒绝都会留下审计'),
+            h('span', { key: 'hint', className: 'dsv-faint', style: { fontSize: '10.5px', flex: '1 1 100%' } }, '只有「待人工确认」的条目会提交；已自动应用的条目不用再接受。接受 = 用户显式确认（trusted 证据）；接受/拒绝都会留下审计'),
           ]) : h('div', { key: 'statusnote', className: 'dsv-row', style: { marginTop: '8px' } }, [chip('复核状态 · ' + status, 'solid'), rev.decidedAt ? h('span', { key: 't', className: 'dsv-faint', style: { fontSize: '11px' } }, v3Time(rev.decidedAt)) : null]),
         ])
       }
@@ -3144,6 +3214,14 @@ function destHint(value) {
         const cycles = dreams.cycles || {}
         const last = cycles.last || null
         const lock = dreams.lock || null
+        const currentRevForDreams = (dreams.currentRevision !== undefined && dreams.currentRevision !== null)
+          ? dreams.currentRevision
+          : (overview && overview.revision !== undefined ? overview.revision : null)
+        const isItemStale = (item) => item.stale === true ||
+          (item.baseRevision !== null && item.baseRevision !== undefined && currentRevForDreams !== null &&
+            Number(item.baseRevision) !== Number(currentRevForDreams))
+        const actionablePending = pending.filter((item) => !isItemStale(item))
+        const stalePending = pending.filter((item) => isItemStale(item))
         return h('div', { className: 'dsv-stack' }, [
           h('div', { key: 'run', className: 'dsv-card' }, [
             h('div', { key: 'top', className: 'dsv-row' }, [
@@ -3154,8 +3232,19 @@ function destHint(value) {
             ]),
             h('div', { key: 'row', className: 'dsv-row', style: { marginTop: '9px' } }, [
               h('select', { key: 'st', className: 'dsv-select', value: dreamStage, onChange: (e) => setDreamStage(e.target.value), 'aria-label': '选择梦境阶段' }, [[ '', '整轮（integrate → distill → generalize）'], ['integrate', 'integrate · L1 → L2'], ['distill', 'distill · L2 → L3'], ['generalize', 'generalize · L3 → L4'], ['maintain', 'maintain · 一致性维护']].map((s) => h('option', { key: s[0], value: s[0] }, s[1]))),
-              h('button', { key: 'go', type: 'button', className: 'dsv-btn primary', disabled: dreamBusy, onClick: () => void runDream() }, dreamBusy ? [h('span', { key: 's', className: 'dsv-spin' }), '运行中…'] : [v3Icon('play', 12), '立即运行梦境']),
+              h('button', { key: 'go', type: 'button', className: 'dsv-btn primary', disabled: dreamBusy, onClick: () => { if (actionablePending.length > 0 && !runArm) { setRunArm(true); return } setRunArm(false); void runDream() } }, dreamBusy ? [h('span', { key: 's', className: 'dsv-spin' }), '运行中…'] : [v3Icon('play', 12), '立即运行梦境']),
             ]),
+            actionablePending.length > 0 && runArm ? h('div', { key: 'runarm', className: 'dsv-alert warn', style: { marginTop: '8px' } }, [
+              v3Icon('alert', 15),
+              h('div', { key: 'b', className: 'dsv-alert-body' }, [
+                h('div', { key: 't', className: 'dsv-alert-title' }, '还有 ' + actionablePending.length + ' 个可处理的待复核提案'),
+                h('div', { key: 'd' }, '运行新一轮梦境会提交新修订，使这些提案变成过期（stale），之后再接受会被拒绝。建议先处理复核；确定要现在运行吗？'),
+                h('div', { key: 'a', className: 'dsv-alert-actions' }, [
+                  h('button', { key: 'go', type: 'button', className: 'dsv-btn primary sm', disabled: dreamBusy, onClick: () => { setRunArm(false); void runDream() } }, [v3Icon('play', 12), '仍然运行梦境']),
+                  h('button', { key: 'c', type: 'button', className: 'dsv-btn sm', onClick: () => setRunArm(false) }, '取消'),
+                ]),
+              ]),
+            ]) : null,
             h('div', { key: 'meta', className: 'dsv-row', style: { marginTop: '9px', fontSize: '11px', color: 'var(--dsv-muted)' } }, [
               h('span', { key: 'c' }, '今日 cycle ' + (cycles.today === undefined ? '—' : cycles.today) + (overview && overview.cyclesToday ? ' / ' + overview.cyclesToday.max : '')),
               h('span', { key: 'u' }, '今日用量 ' + (cycles.usageToday ? ('in ' + cycles.usageToday.inputTokens + ' · out ' + cycles.usageToday.outputTokens + ' · ' + cycles.usageToday.calls + ' 次调用') : '—')),
@@ -3166,19 +3255,36 @@ function destHint(value) {
           h('div', { key: 'grid', className: 'dsv-dream-grid' }, [
             h('div', { key: 'left', className: 'dsv-stack' }, [
               h('div', { key: 'pending', className: 'dsv-card' }, [
-                h('div', { key: 'h', className: 'dsv-card-head' }, [h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('alert', 14), '待复核提案']), h('span', { key: 'c', className: 'dsv-chip ' + (pending.length > 0 ? 'warn' : 'solid') }, pending.length + ' 项')]),
+                h('div', { key: 'h', className: 'dsv-card-head' }, [h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('alert', 14), '待复核提案']), h('div', { key: 'c', className: 'dsv-row' }, [
+                  h('span', { key: 'n', className: 'dsv-chip ' + (actionablePending.length > 0 ? 'warn' : 'solid') }, actionablePending.length + ' 项可处理'),
+                  stalePending.length > 0 ? h('span', { key: 's', className: 'dsv-chip warn' }, stalePending.length + ' 项已过期') : null,
+                ])]),
                 pending.length === 0
                   ? h('div', { key: 'e', className: 'dsv-empty' }, [h('div', { key: 'i', className: 'dsv-empty-icon' }, v3Icon('check', 16)), h('div', { key: 't', className: 'dsv-empty-title' }, '没有待复核提案'), h('div', { key: 'h', className: 'dsv-empty-hint' }, 'balanced 下 validator 通过的低风险变更自动应用；无迁移验证的 L4、受保护冲突、低置信/未解冲突才会停在这里。')])
-                  : pending.map((item) => h('button', { key: item.id, type: 'button', className: 'dsv-item', style: { '--item-color': 'var(--dsv-warn)', marginBottom: '5px' }, 'data-sel': review && review.id === item.id ? '1' : '0', onClick: () => void openReview(item.id) }, [
-                      h('div', { key: 'm', className: 'dsv-item-meta' }, [
-                        h('span', { key: 'st', className: 'dsv-chip ' + (V3_STAGE_TONE[item.stage] || 'solid') }, V3_STAGE_LABEL[item.stage] || item.stage || 'dream'),
-                        h('span', { key: 'op', className: 'dsv-chip solid' }, (item.opCount || 0) + ' ops'),
-                        h('span', { key: 'sp', className: 'dsv-spacer' }),
-                        h('span', { key: 't', className: 'dsv-faint' }, v3Time(item.createdAt)),
-                      ]),
-                      h('div', { key: 's', className: 'dsv-item-title' }, item.summary || item.id),
-                      h('div', { key: 'b', className: 'dsv-item-snippet' }, 'baseRevision ' + item.baseRevision + ' · ' + item.id),
-                    ])),
+                  : h('div', { key: 'plist', className: 'dsv-stack', style: { gap: '6px' } }, [
+                      stalePending.length > 0 ? h('div', { key: 'stalewarn', className: 'dsv-alert warn' }, [
+                        v3Icon('alert', 15),
+                        h('div', { key: 'b', className: 'dsv-alert-body' }, [
+                          h('div', { key: 't', className: 'dsv-alert-title' }, stalePending.length + ' 个待复核提案已过期'),
+                          h('div', { key: 'd' }, '它们基于旧修订（baseRevision ' + stalePending.map((item) => item.baseRevision).join('、') + ' ≠ 当前 ' + (currentRevForDreams === null ? '?' : currentRevForDreams) + '），之后的新修订已提交，接受会被拒绝。点开可查看原因并「拒绝并关闭」；需要这些候选时请重新运行梦境。'),
+                        ]),
+                      ]) : null,
+                      actionablePending.length > 0 ? h('div', { key: 'hint', className: 'dsv-faint', style: { fontSize: '10.5px', lineHeight: 1.55 } }, '有 ' + actionablePending.length + ' 个可处理的待复核提案：建议先处理完再运行下一轮梦境，否则新修订会让它们过期。接受一个提案也会提交新修订，使同 base 的其它待复核过期（CAS）。') : null,
+                      ...pending.map((item) => {
+                        const staleItem = isItemStale(item)
+                        return h('button', { key: item.id, type: 'button', className: 'dsv-item', style: { '--item-color': staleItem ? 'var(--dsv-faint)' : 'var(--dsv-warn)', marginBottom: '5px' }, 'data-sel': review && review.id === item.id ? '1' : '0', onClick: () => void openReview(item.id) }, [
+                          h('div', { key: 'm', className: 'dsv-item-meta' }, [
+                            h('span', { key: 'st', className: 'dsv-chip ' + (V3_STAGE_TONE[item.stage] || 'solid') }, V3_STAGE_LABEL[item.stage] || item.stage || 'dream'),
+                            h('span', { key: 'op', className: 'dsv-chip solid' }, (item.opCount || 0) + ' ops'),
+                            staleItem ? h('span', { key: 'stale', className: 'dsv-chip warn' }, '已过期 · base ' + item.baseRevision) : h('span', { key: 'base', className: 'dsv-chip solid' }, 'base ' + item.baseRevision),
+                            h('span', { key: 'sp', className: 'dsv-spacer' }),
+                            h('span', { key: 't', className: 'dsv-faint' }, v3Time(item.createdAt)),
+                          ]),
+                          h('div', { key: 's', className: 'dsv-item-title' }, item.summary || item.id),
+                          h('div', { key: 'b', className: 'dsv-item-snippet' }, item.id + (staleItem ? ' · 已过期，不可接受；点开可拒绝/关闭' : ' · 点开查看 diff 并接受待确认条目')),
+                        ])
+                      }),
+                    ]),
               ]),
               h('div', { key: 'jobs', className: 'dsv-card' }, [
                 h('div', { key: 'h', className: 'dsv-card-head' }, [h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('clock', 14), '最近作业']), h('span', { key: 'c', className: 'dsv-card-sub' }, jobs.length + ' 条')]),
