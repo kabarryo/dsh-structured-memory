@@ -4,9 +4,10 @@
     - id: dsh-structured-memory
       name: dsh-structured-memory
       config:
-        # v3 four-layer store. When an unmigrated v2 store exists, the plugin
-        # keeps running v2 until `/memory migrate --confirm` (or the page button)
-        # has moved the data, so the memory never goes blank before migration.
+        # v3 four-layer store. `true` mounts v3 immediately; if an unmigrated
+        # v2 store is detected the v3 panel shows a migration wizard (v2 files
+        # stay untouched until you confirm; `/memory migrate --confirm` works
+        # too). Set `false` to pin the legacy v2 UI/implementation.
         v3Enabled: true
         # The memory model is ALWAYS chosen by the user (no default):
         # memoryModelProvider: ""

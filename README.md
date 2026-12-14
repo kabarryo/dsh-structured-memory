@@ -43,8 +43,8 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
    - 在 `~/.dsh/profiles/<profile>/package.json` 的 `dependencies` 加 `"dsh-structured-memory": "link:/path/to/dsh-structured-memory"`；
    - 在 `dsh.profile.bundles` 加入 `dsh-structured-memory`；
    - 在该 profile 目录 `pnpm install`，重启 DSH。
-2. 新库直接使用 v3：在插件配置里设 `v3Enabled: true`（或在 profile 的 `cordis.patch.yml` 覆盖 `dsh-structured-memory` 配置）。
-3. 从 v2 升级：先退出**所有**共享 `~/.dsh` 的 DSH 实例（桌面版 + Web 版 + 其他槽位）。新版本启动时若发现**尚未迁移的 v2 数据**，会自动以 v2 兼容模式运行（记忆不空白），并在此时提供 `/memory migrate --confirm`（先备份 v2 文件到 `$DSH_HOME/memory/v3/backups/v2-<时间>/`，旧 v2 文件保持只读原样）；迁移完成后再重启 DSH，即自动切换到 v3（四层记忆 + 七页签页面）。迁移后在 v3 下也可用插件页「从 v2 迁移 / 重新导入 v2 差异」。若迁移后 v2 又被写入，启动时报告 `v2-dirty-after-cutover` 并暂停自动梦境。详见[迁移与回退指南](docs/v3/MIGRATION.md)。
+2. 新库直接使用 v3：插件自带 `cordis.patch.yml` 已设 `v3Enabled: true`（也可在 profile 的 `cordis.patch.yml` 覆盖 `dsh-structured-memory` 配置）。
+3. 从 v2 升级：先退出**所有**共享 `~/.dsh` 的 DSH 实例（桌面版 + Web 版 + 其他槽位），然后启动新版本。只要 `v3Enabled: true`，入口就挂载 v3：若发现**尚未迁移的 v2 数据**，新面板顶部直接显示 **「检测到 v2 记忆数据，尚未迁移到 v3」迁移向导**（列出 v2 会话/记忆/画像点数，确认后自动备份 v2 到 `$DSH_HOME/memory/v3/backups/v2-<时间>/` 并迁移，v2 原文件保持只读原样）；也可在对话里运行 `/memory migrate --confirm`。迁移完成后**立即**看到四层数据与注入快照，无需再次重启。若 `v3Enabled` 未设置且没有 v3 存储，则仍以 v2 兼容模式运行（并提供 `/memory migrate --confirm`，迁移后重启切换）。迁移后若 v2 又被写入，面板顶部显示 `v2-dirty-after-cutover` 并暂停自动梦境，可点「重新导入 v2 差异」。详见[迁移与回退指南](docs/v3/MIGRATION.md)。
 
 旧 v2 实现保留在 `legacy/v2.js`，`index.js` 按配置/存储状态在 v2 与 v3 之间分派：存在未迁移的 v2 数据时不会启用空 v3，回退插件版本即可回退。
 
@@ -70,12 +70,12 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 
 ## 插件页
 
-侧栏 **插件 → dsh-structured-memory → 配置**，七个区域：
+侧栏 **插件 → dsh-structured-memory → 配置**，七页签记忆工作台（使用 DSH 主题变量，自动适配浅色/深色与窄屏；支持键盘 focus；带迁移向导与修订时间线）：
 
-- **概览**：修订号、四层计数与 active 数、注入配额真实显示数（shown/total）、模型选择、autonomy 模式、今日 cycle、健康状态。
-- **L1 详细情报 / L2 关键信息 / L3 持续经验 / L4 泛化能力**：按层浏览、搜索、状态筛选；详情展示证据链、来源、状态与 children；可对上层对象做用户反馈、归档、抑制、隐私擦除。
-- **梦境与复核**：挂起提案的 diff、validator 报告、模型/usage、base revision；逐条或全部 accept/reject；运行手动梦境；查看作业/cycle 并回滚。
-- **设置与数据**：注入预算、自动模式与空闲门槛、模型选择（不提供默认模型）、捕获开关、阈值与预算、备份/迁移、doctor。
+- **概览**：四层 KPI 卡片（总数 / active / 状态分布条，点击进入对应层）、注入配额可视化条（按层 shown/total 与字节占用、是否截断、会话 pin 状态、注入文本预览）、自动梦境与当前状态卡（模式/模型/今日 cycle/待复核/最近压缩/doctor 按钮）、修订时间线（最近 8 代 revisions 与变更计数），以及 v2 迁移向导 / v2-dirty 告警。
+- **L1 详细情报 / L2 关键信息 / L3 持续经验 / L4 泛化能力**：左侧卡片列表（状态/类型/权重/pin/标签/摘要，支持搜索、状态筛选、分页），右侧详情（按层展示原文/结构化字段、属性网格、L1 根证据链（primary/checkpoint、原话、来源、compaction 定位）、派生 children 可跳转）；支持用户反馈（有用/没用/已过期/已纠正）、归档、抑制重抽取、两步确认的隐私硬擦除。
+- **梦境与复核**：手动运行梦境（整轮或指定 integrate/distill/generalize/maintain）；待复核提案列表 + 结构化 diff 视图（每个 op 的字段、validator verdict 与原因码、模型/usage/baseRevision、原始 op JSON 折叠）；全部接受 / 按 op 勾选接受 / 拒绝；最近作业表（状态、错误摘要、查看、回滚）。
+- **设置与数据**：按卡片分组——记忆模型（从模型目录选择 provider/model/档位，明确不提供默认模型；捕获模型可选覆盖）、自主模式与调度（balanced/conservative/autonomous 卡片、空闲门槛/冷却/日上限/批量/保留）、注入预算（总/预留/上限/底线）、捕获与校验阈值、v2 迁移状态与重新导入、导出/导入（预览→确认，trust 降级仅候选）、doctor/维护扫描。改动统一「保存设置」，只提交 diff 字段。
 
 ## 配置
 
@@ -83,7 +83,7 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `v3Enabled` | 自动 | `true` 启用 v3；存在未迁移 v2 数据时自动回退 v2 直到迁移完成 |
+| `v3Enabled` | 自动（自带 patch 为 `true`） | `true` 直接挂载 v3（未迁移时显示迁移向导）；`false` 固定 v2；未设置时仅当已有 v3 存储才用 v3，否则 v2 兼容 |
 | `injectTotalBytes` | 12288 | 注入记忆块总预算（UTF-8 字节，不含系统提示/工具 schema/skill 正文） |
 | `injectCapabilityBytes` / `injectExperienceBytes` / `injectKeyBytes` | 2048 / 2048 / 7168 | L4/L3/L2 上限（另有 1024/1024/2048 底线与空层出借） |
 | `autoMode` | `balanced` | `conservative` / `balanced` / `autonomous` |
@@ -127,7 +127,7 @@ quarantine/                # 崩溃遗留的孤儿代，不参与读取
 ## 测试与文档
 
 - `npm test`：v2 行为测试（109 条，兼容层）+ v3 单元/契约/集成测试（假时钟 + 假 LLM），Node ≥ 22.15。
-- 计划与架构：[四层记忆与自动梦境 v3 开发计划](docs/plans/2026-12-14-four-layer-memory-v3.md)、[规格冻结表](docs/v3/spec-freeze.md)、[ADR-001 修订代与 CAS](docs/v3/ADR-001-revisions-and-cas.md)、[ADR-002 会话 pin 与预算](docs/v3/ADR-002-session-pin-and-injection.md)、[ADR-003 自动梦境与自主模式](docs/v3/ADR-003-autonomy-and-dream-timing.md)、[M0 运行时核对](docs/v3/M0-runtime-verification.md)、[迁移与回退指南](docs/v3/MIGRATION.md)、[评测方案](docs/v3/EVALUATION.md)。
+- 计划与架构：[四层记忆与自动梦境 v3 开发计划](docs/plans/2026-12-14-four-layer-memory-v3.md)、[规格冻结表](docs/v3/spec-freeze.md)、[ADR-001 修订代与 CAS](docs/v3/ADR-001-revisions-and-cas.md)、[ADR-002 会话 pin 与预算](docs/v3/ADR-002-session-pin-and-injection.md)、[ADR-003 自动梦境与自主模式](docs/v3/ADR-003-autonomy-and-dream-timing.md)、[M0 运行时核对](docs/v3/M0-runtime-verification.md)、[迁移与回退指南](docs/v3/MIGRATION.md)、[评测方案](docs/v3/EVALUATION.md)、[面板重设计说明](docs/v3/UI.md)。
 
 ## 许可
 

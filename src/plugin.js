@@ -13,6 +13,7 @@
  */
 
 import { existsSync, readdirSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { normalizeConfig, ensureConfig, resolveRoots, requireModel, applyConfigField } from './config.js'
@@ -155,8 +156,11 @@ export function v2DataPresent(rawConfig = {}, env = process.env) {
 /**
  * Decide whether the root entry should mount v3 or the v2 rollback:
  *  - `v3Enabled === false` → always v2.
- *  - `v3Enabled === true` → v3, except when an unmigrated v2 store exists
- *    (fall back to v2 so the user's memory never goes blank before migration).
+ *  - `v3Enabled === true` → always v3. If v2 data has not been migrated yet,
+ *    the v3 panel shows a migration wizard/status (the v2 files stay untouched
+ *    and the operator confirms the migration from the panel or `/memory`).
+ *    Explicitly opting into v3 must actually mount v3 — otherwise the operator
+ *    sets v3Enabled, restarts, and still sees the old v2 panel with no way in.
  *  - unset → v3 only when a migrated v3 store already exists; otherwise v2
  *    (this keeps legacy hosts and the 109 v2 contract tests on v2).
  */
@@ -165,10 +169,8 @@ export function shouldUseV3(rawConfig = {}, env = process.env) {
     const raw = rawConfig !== null && typeof rawConfig === 'object' ? rawConfig : {}
     const enabled = raw.v3Enabled
     if (enabled === false) return false
-    const hasV3 = v3StorePresent(raw, env)
-    const hasV2 = v2DataPresent(raw, env)
-    if (enabled === true) return hasV3 || !hasV2
-    return hasV3
+    if (enabled === true) return true
+    return v3StorePresent(raw, env)
   } catch {
     return false
   }
@@ -433,6 +435,65 @@ export function createRuntime(ctx, rawConfig = {}) {
     }
   }
 
+  /**
+   * Migration overview for the page: is a v2 store present, how much is in
+   * it, has it been migrated, and has v2 been written since the cutover?
+   */
+  runtime.migrationStatus = async () => {
+    try {
+      await runtime.ensureReady()
+      let v2Present = false
+      let v2Counts = null
+      try {
+        v2Present = v2DataPresent(runtime.config)
+        if (v2Present) {
+          const migration = await import('./store/migration-v2.js')
+          const v2 = await migration.readV2Store(runtime.config.memoryDir)
+          v2Counts = migration.v2Counts(v2)
+        }
+      } catch { /* v2 inspection is optional */ }
+      let migrated = false
+      try { migrated = runtime.repo.coordination.getMeta('v2_migration', null) !== null } catch { /* ignore */ }
+      let dirty = false
+      let changedFiles = []
+      try {
+        const checked = await checkV2Dirty({ memoryDir: runtime.config.memoryDir, root: runtime.config.root, config, now: runtime.now() })
+        dirty = checked?.dirty === true
+        changedFiles = Array.isArray(checked?.changedFiles) ? checked.changedFiles : []
+      } catch { /* not migrated yet */ }
+      let revision = 0
+      try { revision = await runtime.repo.currentRevision() } catch { revision = 0 }
+      return { v2Present, v2Counts, migrated, dirty, changedFiles, v3Empty: revision === 0, revision }
+    } catch {
+      return { v2Present: false, v2Counts: null, migrated: false, dirty: false, changedFiles: [], v3Empty: false, revision: 0 }
+    }
+  }
+
+  /** Last few committed generations as a compact timeline for the overview. */
+  runtime.recentRevisions = async (limit = 8) => {
+    try {
+      await runtime.ensureReady()
+      const revisions = await runtime.repo.listRevisions()
+      const out = []
+      for (const revision of revisions.slice(-Math.max(1, limit)).reverse()) {
+        try {
+          const manifest = JSON.parse(await readFile(join(config.root, 'generations', String(revision).padStart(6, '0'), 'manifest.json'), 'utf8'))
+          out.push({
+            revision: manifest.revision,
+            parent: manifest.parent ?? null,
+            reason: typeof manifest.reason === 'string' ? manifest.reason : null,
+            revertedTo: manifest.revertedTo ?? null,
+            createdAt: manifest.createdAt ?? null,
+            counts: manifest.counts ?? null,
+          })
+        } catch { /* skip unreadable manifest */ }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
   runtime.inspectStatus = async () => {
     await runtime.ensureReady()
     const current = await runtime.repo.readCurrent()
@@ -459,6 +520,8 @@ export function createRuntime(ctx, rawConfig = {}) {
     const usageToday = runtime.repo.coordination.usageSince(startOfLocalDay(runtime.now()))
     const lock = inspectDreamLock(config.root, { now: runtime.now() })
     const dirtyV2 = await runtime.v2Dirty()
+    const migration = await runtime.migrationStatus()
+    const recentRevisions = await runtime.recentRevisions(8)
     const snapshot = await runtime.refreshSnapshot()
     return {
       revision: current.revision,
@@ -471,6 +534,8 @@ export function createRuntime(ctx, rawConfig = {}) {
       usageToday,
       lock,
       dirtyV2,
+      migration,
+      recentRevisions,
       injection: { metrics: snapshot.metrics, text: snapshot.text },
       model: runtime.modelInfo(),
       transfer: null,

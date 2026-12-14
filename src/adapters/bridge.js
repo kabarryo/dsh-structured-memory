@@ -943,6 +943,10 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     }
     const runtimeHealth = runtime.health ?? null
     const catchupUnavailable = runtimeHealth?.catchupUnavailable === true || status?.catchupUnavailable === true
+    const migration = status?.migration ?? null
+    if (migration?.v2Present === true && migration?.v3Empty === true && migration?.migrated !== true) {
+      issues.push({ code: 'v2-unmigrated', message: '检测到尚未迁移到 v3 的 v2 记忆数据；请先完成迁移' })
+    }
     if (runtimeHealth?.initError) {
       issues.push({ code: 'init-error', message: scrubMessage(runtimeHealth.initError) })
     }
@@ -982,6 +986,7 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
 
     const injection = await computeInjection({ runtime, repo, config, sessionId, scopeCtx })
     const cyclesToday = { count: cyclesTodayCount, max: config.maxCyclesPerDay }
+    const recentRevisions = Array.isArray(status?.recentRevisions) ? status.recentRevisions : []
 
     return {
       ok: true,
@@ -1000,6 +1005,8 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       cyclesToday,
       pendingReviewCount: pendingSummaries.length,
       pendingReviews: pendingSummaries.map((item) => item.id),
+      migration,
+      recentRevisions,
     }
   }
 
@@ -1051,10 +1058,40 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       if (error !== null && typeof error === 'object' && typeof error.code === 'string') throw error
       throw httpError(500, 'search-failed', error instanceof Error ? error.message : String(error))
     }
-    const items = (Array.isArray(result?.items) ? result.items : []).map((item) => ({
-      ...item,
-      summary: item.summary ?? item.snippet ?? '',
-    }))
+    // Enrich the search cards with display metadata from the current store so
+    // the page can render status/importance/evidence badges without N+1 `get`
+    // calls. Search's own item contract stays untouched.
+    const recordById = new Map()
+    try {
+      const current = await repo.readCurrent()
+      for (const collection of ['details', 'keys', 'experiences', 'capabilities']) {
+        for (const record of current.store[collection] ?? []) {
+          if (record !== null && typeof record === 'object' && typeof record.id === 'string') recordById.set(record.id, record)
+        }
+      }
+    } catch { /* enrichment is best effort */ }
+    const items = (Array.isArray(result?.items) ? result.items : []).map((item) => {
+      const record = recordById.get(item.id) ?? null
+      return {
+        ...item,
+        summary: item.summary ?? item.snippet ?? '',
+        createdAt: record?.createdAt ?? null,
+        importance: Number.isInteger(record?.importance) ? record.importance : null,
+        evidenceGrade: record?.evidenceGrade ?? null,
+        profileSection: record?.profileSection ?? null,
+        confidence: record?.confidence ?? null,
+        level: record?.level ?? null,
+        subjectKey: record?.subjectKey ?? null,
+        pin: record?.pin === true,
+        userAccepted: record?.userAccepted === true,
+        migrationAccepted: record?.migrationAccepted === true,
+        derivedFromCount: Array.isArray(record?.derivedFrom) ? record.derivedFrom.length : 0,
+        validationsCount: Array.isArray(record?.validations) ? record.validations.length : null,
+        verifiedAt: record?.verifiedAt ?? record?.lastValidatedAt ?? null,
+        sessionId: record?.layer === 'detail' ? (record?.source?.sessionId ?? null) : null,
+        sourceActor: record?.layer === 'detail' ? (record?.source?.actor ?? null) : null,
+      }
+    })
     return {
       ok: true,
       revision: result?.revision ?? null,

@@ -15,14 +15,16 @@
 
 1. 更新插件代码到 v3.0.0（`package.json` 版本 3.0.0）。
 2. 在 profile 的 `cordis.patch.yml`（或插件页设置）确认 `v3Enabled: true`。
-   插件自带 `cordis.patch.yml` 已默认带上；存在**未迁移的 v2 数据**时，入口会继续
-   走 v2 以保证记忆不空白，直到迁移完成。
+   插件自带 `cordis.patch.yml` 已默认带上。`v3Enabled: true` 时入口始终挂载 v3；
+   若存在未迁移的 v2 数据，面板顶部会显示迁移向导（v2 文件在确认前保持只读不变）。
 3. 重启 DSH，确认插件加载（工具出现 `remember` / `note`；插件页出现 v3 七个页签）。
 4. 运行迁移（按当前所处模式选择）：
-   - 新版本首次启动、仍是未迁移的 v2 数据时，入口自动停留在 v2 兼容模式（记忆不空白），
-     此时在对话里运行 `/memory migrate --confirm`（`/memory status` 可看状态）；
-     迁移完成后**重启 DSH**，下一次启动检测到已迁移的 v3 存储即自动切换为 v3。
-   - 若你已先完成迁移并处于 v3 模式，也可用插件页 → 设置与数据 →「从 v2 迁移」。
+   - **面板向导（推荐）**：插件页顶部告警条显示「检测到 v2 记忆数据，尚未迁移到 v3」
+     与 v2 数据摘要（会话数/记忆数/画像点数/索引数）→ 点击「备份并迁移到 v3」→
+     再点「确认迁移（自动备份 v2）」。迁移完成后当前运行中的 v3 立即读取新数据，无需重启。
+   - **对话命令**：`/memory migrate --confirm`（`/memory status` 可看状态）。
+   - 若 `v3Enabled` 未设置且没有 v3 存储（旧配置），入口仍会以 v2 兼容模式运行，
+     此时 `/memory migrate --confirm` 可用；迁移后重启 DSH 自动切换 v3。
 5. 迁移成功后自动：
    - 在 `$DSH_HOME/memory/v3/backups/v2-<时间>/` 保存 v2 文件备份；
    - 创建 `revision 1`：`sessions/*.json` 每条旧 memory → L1；
@@ -46,7 +48,7 @@
 - 自动梦境暂停（手动仍可用）；`/memory doctor` 与概览显示问题；
 - 用 `/memory doctor` 查看 `dirtyV2.changedFiles`；
 - 确认无旧写者后，可通过 bridge 的 `migration.run {confirm:true, reimport:true}`
-  （插件页「重新导入 v2 差异」）或 CLI 入口把新增/变化的 v2 记录按确定性 legacy id
+  （面板告警条 / 设置与数据里的「重新导入 v2 差异」）或 CLI 入口把新增/变化的 v2 记录按确定性 legacy id
   追加为 L1（内容变化的旧记录不覆盖，旧 L1 保留）并更新指纹。重复未变时 no-op。
 
 ## 3. 回退到 v2.22

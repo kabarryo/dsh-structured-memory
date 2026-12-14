@@ -67,12 +67,13 @@ test('v3 plugin: shouldUseV3 dispatch keeps v2 until migration, enables v3 for f
     assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), true)
     assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: false }), false)
 
-    // v2 data only: v3 must NOT activate on top of an unmigrated v2 store
+    // v2 data only: unset v3Enabled keeps legacy v2; explicit v3Enabled mounts v3
+    // (the v3 panel then shows the migration wizard until the operator migrates).
     await mkdir(join(tmp.dir, 'sessions'), { recursive: true })
     await writeFile(join(tmp.dir, 'profile.json'), JSON.stringify({ version: 1, sections: { identity: [] } }))
     assertEqual(v2DataPresent({ memoryDir: tmp.dir }), true)
     assertEqual(v3StorePresent({ memoryDir: tmp.dir }), false)
-    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), false)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), true)
     assertEqual(shouldUseV3({ memoryDir: tmp.dir }), false)
 
     // migrated v3 store present → v3 is used automatically (unless explicitly disabled)
@@ -177,48 +178,85 @@ test('v3 plugin: index apply dispatches to v3 for fresh stores and keeps v2 for 
   }
 })
 
-test('v3 plugin: unmigrated v2 store with v3Enabled keeps v2 running, exposes /memory migrate, then switches to v3 after restart', async () => {
+test('v3 plugin: v3Enabled mounts v3 on an unmigrated v2 store, reports migration status, and migrates from /memory migrate', async () => {
   const tmp = await tempDir()
-  const fakeV2 = fakePluginCtx()
-  const fakeAfter = fakePluginCtx()
+  const fake = fakePluginCtx()
   try {
     const profile = { version: 1, updatedAt: 1800000000000, sections: { identity: ['Ryo 测试用户'], work: ['负责实践教学'], personal: [], technical: [], style: [] } }
     const profileText = JSON.stringify(profile, null, 2)
     await writeFile(join(tmp.dir, 'profile.json'), profileText)
     await writeFile(join(tmp.dir, 'global.json'), '[]\n')
 
-    // v3Enabled true but v2 data unmigrated → v2 rollback is mounted
-    apply(fakeV2.ctx, { memoryDir: tmp.dir, v3Enabled: true })
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    assert(fakeV2.tools.save_memory !== undefined, 'legacy tools should be active in the fallback state')
-    assert(fakeV2.tools.remember === undefined, 'v3 tools must not mount before migration')
-    assert(fakeV2.commands.memory !== undefined, 'the /memory migration helper must be registered in v2 fallback mode')
+    // v3Enabled true → v3 mounts immediately even before migration; migration status is visible
+    const runtime = apply(fake.ctx, { memoryDir: tmp.dir, v3Enabled: true })
+    await runtime.initialized
+    assert(fake.tools.remember !== undefined && fake.tools.note !== undefined, 'v3 tools must mount when v3Enabled is true')
+    assert(fake.routes.some((route) => route.path === '/api/dsh-structured-memory-v3'), 'v3 bridge must be available for the migration wizard')
+    const before = await runtime.migrationStatus()
+    assertEqual(before.v2Present, true)
+    assertEqual(before.v3Empty, true)
+    assertEqual(before.migrated, false)
+    assertEqual(before.v2Counts.profilePoints, 2)
+    const statusBefore = await runtime.inspectStatus()
+    assertEqual(statusBefore.migration.v2Present, true)
+    assertEqual(statusBefore.migration.v3Empty, true)
 
-    const status = await fakeV2.commands.memory.handler({ rawInput: 'status', agent: { id: 's1' } })
-    assertEqual(status.kind, 'success')
-    assert(String(status.text).includes('v2 兼容模式'))
-    const noConfirm = await fakeV2.commands.memory.handler({ rawInput: 'migrate', agent: { id: 's1' } })
+    // /memory migrate without --confirm is refused and writes nothing
+    const noConfirm = await fake.commands.memory.handler({ rawInput: 'migrate', agent: { id: 's1' } })
     assertEqual(noConfirm.kind, 'error')
     assert(String(noConfirm.text).includes('--confirm'))
     assertEqual(v3StorePresent({ memoryDir: tmp.dir }), false, 'no migration without confirmation')
 
-    const migrated = await fakeV2.commands.memory.handler({ rawInput: 'migrate --confirm', agent: { id: 's1' } })
+    // confirm → v3 store is created and the SAME running runtime sees the data (no restart)
+    const migrated = await fake.commands.memory.handler({ rawInput: 'migrate --confirm', agent: { id: 's1' } })
     assertEqual(migrated.kind, 'success')
     assert(String(migrated.text).includes('迁移完成'))
     assertEqual(v3StorePresent({ memoryDir: tmp.dir }), true)
     assertEqual(await (await import('node:fs/promises')).readFile(join(tmp.dir, 'profile.json'), 'utf8'), profileText, 'v2 files must stay untouched')
-
-    // next start: v3 auto-enabled (migrated store present), v3 tools + commands + bridge mounted
-    const runtime = apply(fakeAfter.ctx, { memoryDir: tmp.dir, v3Enabled: true })
-    await runtime.initialized
-    assert(fakeAfter.tools.remember !== undefined && fakeAfter.tools.note !== undefined, 'v3 tools should mount after migration')
-    assert(fakeAfter.commands.dream !== undefined && fakeAfter.commands.memory !== undefined)
     const current = await runtime.repo.readCurrent()
     assertEqual(current.revision, 1)
     assert(current.store.keys.filter((k) => k.status === 'active' && k.kind === 'profile').length >= 2, 'migrated profile keys must be active L2')
     const doctor = await runtime.doctor()
     assertEqual(doctor.ok, true)
     assertEqual(doctor.dirtyV2.dirty, false)
+    const after = await runtime.migrationStatus()
+    assertEqual(after.migrated, true)
+    assertEqual(after.v3Empty, false)
+    assertEqual(after.dirty, false)
+  } finally {
+    try { fake.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await tmp.dispose()
+  }
+})
+
+test('v3 plugin: unset v3Enabled falls back to v2 for an unmigrated store, exposes /memory migrate, then switches after restart', async () => {
+  const tmp = await tempDir()
+  const fakeV2 = fakePluginCtx()
+  const fakeAfter = fakePluginCtx()
+  try {
+    const profile = { version: 1, updatedAt: 1800000000000, sections: { identity: ['Ryo 测试用户'], work: ['负责实践教学'], personal: [], technical: [], style: [] } }
+    await writeFile(join(tmp.dir, 'profile.json'), JSON.stringify(profile))
+    await writeFile(join(tmp.dir, 'global.json'), '[]\n')
+
+    apply(fakeV2.ctx, { memoryDir: tmp.dir })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert(fakeV2.tools.save_memory !== undefined, 'legacy tools should be active in the fallback state')
+    assert(fakeV2.tools.remember === undefined, 'v3 tools must not mount in unset-v3Enabled fallback')
+    assert(fakeV2.commands.memory !== undefined, 'the /memory migration helper must be registered in v2 fallback mode')
+
+    const status = await fakeV2.commands.memory.handler({ rawInput: 'status', agent: { id: 's1' } })
+    assertEqual(status.kind, 'success')
+    assert(String(status.text).includes('v2 兼容模式'))
+    const migrated = await fakeV2.commands.memory.handler({ rawInput: 'migrate --confirm', agent: { id: 's1' } })
+    assertEqual(migrated.kind, 'success')
+    assertEqual(v3StorePresent({ memoryDir: tmp.dir }), true)
+
+    // next start: v3 auto-detected because a migrated v3 store exists
+    const runtime = apply(fakeAfter.ctx, { memoryDir: tmp.dir })
+    await runtime.initialized
+    assert(fakeAfter.tools.remember !== undefined && fakeAfter.tools.note !== undefined, 'v3 tools should mount after migration')
+    assertEqual((await runtime.repo.readCurrent()).revision, 1)
   } finally {
     try { fakeV2.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
     try { fakeAfter.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }

@@ -1,0 +1,433 @@
+/**
+ * v3 panel UI contract test (no browser):
+ *  - loads client.js through the real __ModuleLoader__ factory in a vm sandbox;
+ *  - renders V3Panel with a minimal hook runtime and a mock v3 bridge;
+ *  - checks the redesigned dashboard / layer explorer / dream review / settings
+ *    views actually render (migration wizard, quota bars, evidence chain, review
+ *    ops, settings sections) and that key actions hit the right bridge actions.
+ *
+ * It is a render-logic smoke test, not a visual/CSS review.
+ */
+import { test, assert, assertEqual } from './lib/harness.mjs'
+import vm from 'node:vm'
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const CLIENT_PATH = fileURLToPath(new URL('../client.js', import.meta.url))
+const SOURCE = fs.readFileSync(CLIENT_PATH, 'utf8')
+const NOW = 1_800_000_000_000
+
+function findAll(tree, pred, out = []) {
+  if (tree === null || tree === undefined || typeof tree !== 'object') return out
+  if (Array.isArray(tree)) { for (const item of tree) findAll(item, pred, out); return out }
+  if (tree.props && pred(tree)) out.push(tree)
+  if (tree.children) for (const child of tree.children) findAll(child, pred, out)
+  return out
+}
+
+function textOf(tree) {
+  if (tree === null || tree === undefined || tree === false || tree === true) return ''
+  if (typeof tree === 'string' || typeof tree === 'number') return String(tree)
+  if (Array.isArray(tree)) return tree.map(textOf).join(' ')
+  if (typeof tree !== 'object') return ''
+  if (typeof tree.type === 'function' || tree.type === 'svg') return ''
+  return (tree.children || []).map(textOf).join(' ')
+}
+
+function byClass(tree, cls) {
+  return findAll(tree, (el) => typeof el.props.className === 'string' && el.props.className.split(' ').includes(cls))
+}
+function byText(tree, pred, text) {
+  return findAll(tree, (el) => typeof el.props.className === 'string' && pred(el) && textOf(el).includes(text))
+}
+
+function buildFixtures() {
+  const text = '端口固定为 3080，日志目录是 /var/log/dsm'
+  const detail = {
+    id: 'd_abc123', layer: 'detail', title: '端口固定为 3080', content: text, quote: text, kind: 'decision',
+    evidenceGrade: 'primary', status: 'recorded', scope: { level: 'global' }, trust: 'standard', tags: ['e2e'],
+    createdAt: new Date(NOW - 3600000).toISOString(), files: [{ path: '/tmp/a.js', action: 'modified' }],
+    externalRefs: ['https://example.com/x'], createdRevision: 1, derivedFrom: [],
+    source: { actor: 'user', sessionId: 's1', seq: 1, at: new Date(NOW).toISOString(), compactionId: 'c-s1', summarySeq: 10 },
+    generatedBy: { kind: 'agent' },
+  }
+  const key = {
+    id: 'k_abc123', layer: 'key', title: '端口固定为 3080', statement: '端口固定为 3080', kind: 'decision', importance: 4,
+    status: 'active', scope: { level: 'global' }, trust: 'standard', tags: ['e2e'],
+    createdAt: new Date(NOW - 1800000).toISOString(), pin: true, derivedFrom: ['d_abc123'], createdRevision: 2,
+    generatedBy: { kind: 'agent' },
+  }
+  const experience = {
+    id: 'e_abc123', layer: 'experience', title: '本地部署服务时', situation: '本地部署服务时', insight: '端口与日志目录应一起固定',
+    action: '启动前检查', outcome: '成功', limits: '仅本机', confidence: 'high', status: 'active',
+    scope: { level: 'global' }, trust: 'standard', tags: [], createdAt: new Date(NOW - 1200000).toISOString(),
+    context: { scopeKey: 'global', family: 'deployment', contextKey: 'ctx1234567890' },
+    derivedFrom: ['k_abc123', 'k_def456'], createdRevision: 3, generatedBy: { kind: 'agent' },
+  }
+  const capability = {
+    id: 'c_abc123', layer: 'capability', title: '本地服务启动前核对清单', principle: '本地服务启动前同时核对端口与日志目录',
+    procedure: ['确认端口', '确认日志可写'], trigger: '部署本地服务时', guardrails: ['不得跳过权限检查'], limits: '仅本机环境',
+    validations: [], confidence: 'medium', status: 'active', scope: { level: 'global' }, trust: 'standard', tags: [],
+    createdAt: new Date(NOW - 600000).toISOString(), derivedFrom: ['e_abc123', 'e_def456'], createdRevision: 4,
+    generatedBy: { kind: 'agent' },
+  }
+  const overview = {
+    ok: true, revision: 4, generatedAt: new Date(NOW).toISOString(),
+    counts: { details: 77, keys: 33, experiences: 2, capabilities: 1, suppressions: 0 },
+    statusCounts: { detail: { recorded: 76, corrected: 1 }, key: { active: 32, candidate: 1 }, experience: { active: 2 }, capability: { active: 1 } },
+    activeCounts: { keys: 32, experiences: 2, capabilities: 1 },
+    injection: {
+      sessionId: 's1', revision: 4, pinnedRevision: 4, newerThanPin: false,
+      metrics: {
+        revision: 4, totalBytes: 12288, reserveBytes: 1024, usedBytes: 1800, contentBytes: 1300,
+        layers: [
+          { layer: 'capability', chinese: '泛化能力', capBytes: 2048, floorBytes: 1024, quotaBytes: 2048, shown: 1, total: 1, bytes: 200, truncated: false },
+          { layer: 'experience', chinese: '持续经验', capBytes: 2048, floorBytes: 1024, quotaBytes: 2048, shown: 2, total: 2, bytes: 400, truncated: false },
+          { layer: 'key', chinese: '关键信息', capBytes: 7168, floorBytes: 2048, quotaBytes: 7168, shown: 33, total: 33, bytes: 700, truncated: false },
+        ],
+        tokens: { estimate: 420, dsh: 300 },
+      },
+      text: '<memory_data revision="4">...</memory_data>',
+    },
+    health: { ok: true, issues: [], coordinator: 'ok' },
+    lastCompaction: { compactionId: 'c-s1', sessionId: 's1', summarySeq: 10, status: 'captured', capturedAt: NOW - 3600000 },
+    catchup: { unavailable: false },
+    model: { selected: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+    autoMode: 'balanced', autoDream: true, cyclesToday: { count: 1, max: 4 },
+    pendingReviewCount: 1, pendingReviews: ['dream_gen_1'],
+    migration: {
+      v2Present: true, v2Counts: { sessions: 22, memories: 76, profilePoints: 33, globalEntries: 22, corrections: 0 },
+      migrated: false, dirty: false, changedFiles: [], v3Empty: true, revision: 4,
+    },
+    recentRevisions: [
+      { revision: 4, parent: 3, reason: 'dream:generalize', revertedTo: null, createdAt: new Date(NOW - 600000).toISOString(), counts: { details: 77, keys: 33, experiences: 2, capabilities: 1 } },
+      { revision: 3, parent: 2, reason: 'remember:decision', revertedTo: null, createdAt: new Date(NOW - 1200000).toISOString(), counts: { details: 76, keys: 33, experiences: 2, capabilities: 0 } },
+    ],
+  }
+  const listItem = (layer, obj, extra = {}) => ({
+    id: obj.id, layer, title: obj.title, status: obj.status, kind: obj.kind ?? null, scope: obj.scope, tags: obj.tags,
+    snippet: obj.statement || obj.insight || obj.principle || obj.content || '', summary: obj.statement || obj.insight || obj.principle || obj.content || '',
+    createdAt: obj.createdAt, ...extra,
+  })
+  const lists = {
+    detail: { ok: true, revision: 4, total: 1, nextCursor: null, indexRebuilt: false, items: [listItem('detail', detail, { evidenceGrade: 'primary' })] },
+    key: { ok: true, revision: 4, total: 1, nextCursor: 1, indexRebuilt: false, items: [listItem('key', key, { importance: 4, pin: true })] },
+    experience: { ok: true, revision: 4, total: 1, nextCursor: null, items: [listItem('experience', experience, { confidence: 'high' })] },
+    capability: { ok: true, revision: 4, total: 1, nextCursor: null, items: [listItem('capability', capability, { confidence: 'medium' })] },
+  }
+  const getResult = (layer, obj) => ({
+    ok: true, found: true, revision: 4, layer, object: obj,
+    evidence: layer === 'detail'
+      ? { directDetailIds: [], details: [], rootDetailIds: [obj.id], families: ['session:s1'], primaryFamilies: ['session:s1'] }
+      : { directDetailIds: [detail.id], details: [detail], rootDetailIds: [detail.id], families: ['session:s1'], primaryFamilies: ['session:s1'] },
+    children: layer === 'detail' ? [{ id: key.id, layer: 'key', title: key.title, status: 'active' }] : [],
+    pinnedRevision: 4, newerThanPin: false,
+  })
+  const reviewArtifact = {
+    ok: true, id: 'dream_gen_1', artifact: {
+      job: { id: 'dream_gen_1', stage: 'generalize', status: 'awaiting_review', createdAt: NOW - 60000 },
+      base: { baseRevision: 3 },
+      patch: {
+        schema: 'dsm.dream.patch/1', stage: 'generalize', baseRevision: 3, summary: '跨情境原则', model: 'deepseek-v4.1-flash',
+        usage: { inputTokens: 400, outputTokens: 200 },
+        ops: [{
+          op: 'create_capability', tmpId: 'c1', principle: '本地服务启动前同时核对端口与日志目录', trigger: '部署本地服务时',
+          guardrails: ['不得跳过权限检查'], limits: '仅本机环境', procedure: ['确认端口', '确认日志可写'], derivedFrom: ['e_abc123', 'e_def456'],
+        }],
+      },
+      validation: { ok: true, errors: [], warnings: [], ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }] },
+      review: { status: 'pending', baseRevision: 3, createdAt: NOW - 60000 },
+    },
+  }
+  const dreams = {
+    ok: true,
+    jobs: [
+      { id: 'dream_gen_1', kind: 'dream', stage: 'generalize', status: 'awaiting_review', baseRevision: 3, createdAt: NOW - 60000, updatedAt: NOW - 60000, error: null },
+      { id: 'dream_int_1', kind: 'dream', stage: 'integrate', status: 'applied', baseRevision: 2, createdAt: NOW - 120000, updatedAt: NOW - 110000, error: null },
+    ],
+    pendingReviews: [{ id: 'dream_gen_1', stage: 'generalize', baseRevision: 3, createdAt: NOW - 60000, summary: '跨情境原则', opCount: 1, status: 'pending' }],
+    cycles: { today: 1, last: { trigger: 'manual', outcome: 'completed', startedAt: NOW - 60000 }, usageToday: { inputTokens: 400, outputTokens: 200, calls: 1 } },
+    lock: { held: false },
+  }
+  const settingsData = {
+    ok: true,
+    config: {
+      root: '/tmp/x/v3', memoryDir: '/tmp/x', autoMode: 'balanced', autoDream: true, idleMinutes: 10, cooldownMinutes: 60,
+      maxCyclesPerDay: 4, batchSize: 50, retainGenerations: 20, backupRetainDays: 7,
+      injectTotalBytes: 12288, injectReserveBytes: 1024, injectCapabilityBytes: 2048, injectExperienceBytes: 2048, injectKeyBytes: 7168,
+      injectCapabilityFloorBytes: 1024, injectExperienceFloorBytes: 1024, injectKeyFloorBytes: 2048,
+      memoryModelProvider: 'opencode-go', memoryModel: 'deepseek-v4.1-flash', memoryModelReasoningEffort: 'high',
+      captureModelProvider: '', captureModel: '', captureModelReasoningEffort: '', captureEnabled: true,
+      maxShadowedMessages: 80, maxInputChars: 160000, maxInputTokensPerCall: 80000, maxOutputTokensPerCall: 8000,
+      maxDailyInputTokens: 400000, maxDailyOutputTokens: 40000, minL2Sources: 2, maxActiveTotal: 500, maxActivePerLayer: 300, maxRecordChars: 8000,
+    },
+    catalog: {
+      ok: true,
+      providers: [{ id: 'opencode-go', name: 'opencode-go' }, { id: 'opencode-go-2', name: '备用' }],
+      models: [{ id: 'deepseek-v4.1-flash', name: 'V4.1 Flash', efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] }],
+      provider: 'opencode-go',
+    },
+  }
+  const doctor = {
+    ok: true,
+    report: { ok: true, node: 'v26.15.0', revision: 4, invariants: { ok: true, errors: [], warnings: [] }, index: { ok: true, errors: [] }, coordinator: 'ok', dirtyV2: { dirty: false }, pendingReviews: ['dream_gen_1'] },
+  }
+  return { detail, key, experience, capability, overview, lists, getResult, reviewArtifact, dreams, settingsData, doctor }
+}
+
+/** Boot the client module with a tiny hooks runtime and a mock v3 bridge. */
+function loadPanel() {
+  const fixtures = buildFixtures()
+  const calls = []
+  let captured = null
+  const hooks = []
+  const effectSlots = []
+  let cursor = 0
+  let pendingEffects = []
+  let dirty = false
+  const react = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children } },
+    useState(init) {
+      const i = cursor++
+      if (i >= hooks.length) hooks[i] = typeof init === 'function' ? init() : init
+      const set = (value) => {
+        const next = typeof value === 'function' ? value(hooks[i]) : value
+        if (!Object.is(next, hooks[i])) { hooks[i] = next; dirty = true }
+      }
+      return [hooks[i], set]
+    },
+    useEffect(fn, deps) { pendingEffects.push({ fn, deps }) },
+  }
+  const fakeDocument = {
+    getElementById: () => null,
+    createElement: () => ({ style: {}, appendChild() {}, setAttribute() {}, click() {}, remove() {} }),
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+  }
+  const json = (obj, status = 200) => ({ ok: status < 400, status, json: async () => obj })
+  async function fakeFetch(url, init) {
+    const method = (init && init.method) || 'GET'
+    const u = new URL(url, 'http://127.0.0.1')
+    const view = u.searchParams.get('view')
+    if (method === 'GET') {
+      if (view === 'bootstrap') return json({ ok: true, token: 'testtoken' })
+      if (view === 'overview') return json(fixtures.overview)
+      if (view === 'list') return json(fixtures.lists[u.searchParams.get('layer')] || { ok: true, items: [], total: 0, revision: 4 })
+      if (view === 'get') {
+        const id = u.searchParams.get('id')
+        if (id === fixtures.detail.id) return json(fixtures.getResult('detail', fixtures.detail))
+        if (id === fixtures.key.id) return json(fixtures.getResult('key', fixtures.key))
+        if (id === fixtures.experience.id) return json(fixtures.getResult('experience', fixtures.experience))
+        return json(fixtures.getResult('capability', fixtures.capability))
+      }
+      if (view === 'dreams') return json(fixtures.dreams)
+      if (view === 'review') return json(fixtures.reviewArtifact)
+      if (view === 'settings') return json(fixtures.settingsData)
+      if (view === 'doctor') return json(fixtures.doctor)
+    }
+    if (method === 'POST') {
+      const body = JSON.parse(init.body || '{}')
+      calls.push({ action: body.action, body })
+      if (body.action === 'dream.run') return json({ ok: true, status: 'completed', stages: [{ stage: 'integrate', status: 'applied' }], pending: [] })
+      if (body.action === 'review.accept') return json({ ok: true, status: 'accepted', revision: 5 })
+      if (body.action === 'review.reject') return json({ ok: true, status: 'rejected' })
+      if (body.action === 'settings.save') return json({ ok: true, field: body.field, value: body.value })
+      if (body.action === 'migration.run') return json({ ok: true, revision: 1, counts: { details: 77, keys: 33, experiences: 0, capabilities: 0 } })
+      if (body.action === 'export') return json({ ok: true, format: 2, filename: 'export.json', bundle: { kind: 'x', payload: {} }, revision: 4, size: 10 })
+      if (body.action === 'import.preview') return json({ ok: true, format: 2, preview: { ok: true, dryRun: true, imported: { details: 1 } } })
+      if (body.action === 'feedback' || body.action === 'forget' || body.action === 'purge') return json({ ok: true, revision: 5 })
+      if (body.action === 'refresh') return json({ ok: true, revision: 4 })
+      return json({ ok: true })
+    }
+    throw new Error('unexpected fetch ' + method + ' ' + url)
+  }
+  const sandbox = {
+    window: { __ModuleLoader__: { load: (def) => { captured = def } } },
+    document: fakeDocument,
+    URLSearchParams, fetch: fakeFetch, console, setTimeout, clearTimeout,
+    Blob: class {}, URL: { createObjectURL: () => 'blob:', revokeObjectURL() {} },
+  }
+  sandbox.globalThis = sandbox
+  vm.createContext(sandbox)
+  vm.runInContext(SOURCE, sandbox, { filename: 'client.js' })
+  if (captured === null) throw new Error('module loader was not called')
+  const mod = captured.factory((name) => { if (name === 'react') return react; throw new Error('unexpected require ' + name) })
+  function depsChanged(a, b) {
+    if (a === undefined || b === undefined) return true
+    if (a.length !== b.length) return true
+    for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return true
+    return false
+  }
+  async function render(Component, props = {}) {
+    for (let guard = 0; guard < 80; guard++) {
+      cursor = 0
+      pendingEffects = []
+      dirty = false
+      const tree = Component(props)
+      const toRun = []
+      for (let i = 0; i < pendingEffects.length; i++) {
+        const eff = pendingEffects[i]
+        if (!effectSlots[i] || depsChanged(effectSlots[i].deps, eff.deps)) { effectSlots[i] = eff; toRun.push(eff) }
+      }
+      for (const eff of toRun) {
+        const result = eff.fn()
+        if (result && typeof result.then === 'function') await result
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      if (!dirty) return tree
+    }
+    throw new Error('render loop limit exceeded')
+  }
+  return { mod, render, calls, fixtures }
+}
+
+function mustInclude(text, labels, label) {
+  for (const needle of labels) assert(text.includes(needle), `${label}: missing "${needle}"`)
+}
+
+test('v3 ui: client module loads via __ModuleLoader__, registers the row-config slot and exposes the panel', () => {
+  const ui = loadPanel()
+  assert(typeof ui.mod.apply === 'function')
+  assertEqual(ui.mod.inject, ['slots'])
+  assert(typeof ui.mod.__internals.V3Panel === 'function')
+  assert(typeof ui.mod.__internals.RowConfig === 'function')
+  assert(typeof ui.mod.__internals.V3_CSS === 'string' && ui.mod.__internals.V3_CSS.includes('--dsw-alias-'), 'CSS should use DSH theme tokens')
+  assert(ui.mod.__internals.V3_CSS.includes('@media (max-width:900px)'), 'panel CSS should be responsive')
+  const registered = []
+  ui.mod.apply({ slots: { inject: (_name, fn) => fn(), register: (key, comp) => { registered.push({ key, comp }); return () => {} } } })
+  assertEqual(registered.length, 1)
+  assertEqual(registered[0].key.name, 'plugins.row.config')
+  assertEqual(registered[0].key.key, 'dsh-structured-memory#dsh-structured-memory')
+  assert(typeof registered[0].comp === 'function')
+})
+
+test('v3 ui: overview renders KPIs, injection quota, migration wizard, timeline and ops', async () => {
+  const ui = loadPanel()
+  const tree = await ui.render(ui.mod.__internals.V3Panel)
+  const txt = textOf(tree)
+  mustInclude(txt, ['结构化记忆', 'v3 · 四层模型', '概览', '详细情报', '关键信息', '持续经验', '泛化能力', '梦境与复核', '设置与数据'], 'hero/tabs')
+  mustInclude(txt, ['注入配额', '1,800 B / 12,288 B', '33/33 条', '2/2 条', '1/1 条', '会话 pin', 'L1 详细情报默认不注入'], 'injection')
+  mustInclude(txt, ['自动梦境与当前状态', '今日 cycle', '模型', 'opencode-go/deepseek-v4.1-flash', '刷新注入快照', '运行 doctor'], 'ops')
+  mustInclude(txt, ['修订时间线', '梦境 · generalize', '用户记住'], 'timeline')
+  mustInclude(txt, ['检测到 v2 记忆数据，尚未迁移到 v3', '22 个会话', '33 个画像要点', '备份并迁移到 v3'], 'migration banner')
+  mustInclude(txt, ['L1 详细情报', '77', 'active 32', 'active 2', 'active 1'], 'kpis')
+  // 4 KPI cards, 7 tabs, migration action in banner
+  assertEqual(byClass(tree, 'dsv-kpi').length, 4)
+  assertEqual(byClass(tree, 'dsv-tab').length, 7)
+  assert(byClass(tree, 'dsv-alert').length >= 1, 'migration banner should be an alert')
+  // migration wizard two-step: arm → confirm calls migration.run {confirm:true}
+  const arm = byText(tree, (el) => el.props.className === 'dsv-btn primary', '备份并迁移到 v3')[0]
+  assert(arm && typeof arm.props.onClick === 'function')
+  arm.props.onClick()
+  const armed = await ui.render(ui.mod.__internals.V3Panel)
+  const confirm = byText(armed, (el) => el.props.className === 'dsv-btn primary', '确认迁移（自动备份 v2）')[0]
+  assert(confirm, 'armed migration should show confirm button')
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const after = await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'migration.run' && c.body.confirm === true), 'confirm should call migration.run')
+  assert(textOf(after).length > 0)
+})
+
+test('v3 ui: layer explorer lists items, opens evidence detail and fires feedback/forget actions', async () => {
+  const ui = loadPanel()
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  const keyKpi = byClass(tree, 'dsv-kpi').find((el) => textOf(el).includes('关键信息'))
+  assert(keyKpi, 'key KPI card expected')
+  keyKpi.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['端口固定为 3080', '生效中', '权重 4', 'pin', '共 1 条'], 'key list')
+  assertEqual(byClass(tree, 'dsv-item').length, 1)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['证据链', '根证据 1', 'primary 来源族 1', 'primary', '原话', '派生它的对象', '用户反馈', '有用', '没用', '已过期', '已纠正', '归档（forget）', '抑制重抽取', '隐私硬擦除'], 'detail')
+  assertEqual(byClass(tree, 'dsv-evidence').length, 1)
+  // feedback action
+  const useful = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '有用')[0]
+  assert(useful, 'useful feedback button expected')
+  useful.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'feedback' && c.body.objectId === 'k_abc123' && c.body.result === 'useful'), 'feedback action should be posted')
+  // forget action
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const archive = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '归档（forget）')[0]
+  assert(archive, 'archive button expected')
+  archive.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert(ui.calls.some((c) => c.action === 'forget' && c.body.objectId === 'k_abc123' && c.body.mode === 'archive'), 'forget action should be posted')
+  // switch to L1: detail view shows source/compaction metadata and files
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const detailTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('详细情报'))[0]
+  detailTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['primary · 一手', 'c-s1', 'summarySeq 10', '/tmp/a.js', 'https://example.com/x', '派生它的对象（1）'], 'L1 detail')
+})
+
+test('v3 ui: dreams review shows structured ops/validator reasons and posts accept; settings save diffs only', async () => {
+  const ui = loadPanel()
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  const dreamsTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0]
+  dreamsTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['手动梦境', '立即运行梦境', '待复核提案', '最近作业', '跨情境原则', 'dream_gen_1', '已应用'], 'dreams')
+  // run dream
+  const run = byText(tree, (el) => el.props.className === 'dsv-btn primary', '立即运行梦境')[0]
+  assert(run, 'run dream button expected')
+  run.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'dream.run'), 'dream.run should be posted')
+  // open pending review
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const pending = byClass(tree, 'dsv-item')[0]
+  assert(pending, 'pending review item expected')
+  pending.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['新增泛化能力', '本地服务启动前同时核对端口与日志目录', '无迁移验证的 L4 需要人工确认', 'validator accept 0', 'review 1', '全部接受', '接受所选', '拒绝提案', '原始 op JSON'], 'review')
+  assertEqual(byClass(tree, 'dsv-op').length, 1)
+  // accept selected (all selected → null opIndexes)
+  const accept = byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受')[0]
+  accept.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'review.accept' && c.body.id === 'dream_gen_1'), 'review.accept should be posted')
+
+  // settings: switch mode -> dirty bar -> save posts settings.save for changed field
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const settingsTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('设置与数据'))[0]
+  settingsTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['记忆模型（用户选择）', '自主模式与调度', '注入预算（UTF-8 字节）', '捕获、预算与校验阈值', 'v2 → v3 迁移', '导出 / 导入与诊断', 'balanced', 'conservative', 'autonomous', '所有设置已保存'], 'settings')
+  const conservative = byClass(tree, 'dsv-seg-opt').find((el) => textOf(el).includes('conservative'))
+  assert(conservative, 'conservative mode option expected')
+  conservative.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['有 1 项未保存修改', '保存设置', '放弃'], 'dirty bar')
+  const save = byText(tree, (el) => el.props.className === 'dsv-btn primary', '保存设置')[0]
+  save.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  const saved = ui.calls.filter((c) => c.action === 'settings.save')
+  assertEqual(saved.length, 1)
+  assertEqual(saved[0].body.field, 'autoMode')
+  assertEqual(saved[0].body.value, 'conservative')
+})
+
+test('v3 ui: panel CSS defines theme-aware tokens, responsive layout and accessible focus styles', () => {
+  const css = loadPanel().mod.__internals.V3_CSS
+  for (const token of ['--dsw-alias-bg-base', '--dsw-alias-bg-layer-2', '--dsw-alias-label-primary', '--dsw-alias-label-secondary', '--dsw-alias-border-l1', '--dsw-alias-brand-primary', '--dsw-alias-state-success-primary', '--dsw-alias-state-warn-primary', '--dsw-alias-state-error-primary']) {
+    assert(css.includes(token), `CSS should use ${token}`)
+  }
+  assert(css.includes(':focus-visible'), 'focus-visible styles should exist')
+  assert(css.includes('@media (max-width:900px)') && css.includes('@media (max-width:560px)'), 'responsive breakpoints expected')
+  assert(css.includes('.dsv-kpi') && css.includes('.dsv-injection-bar') && css.includes('.dsv-evidence') && css.includes('.dsv-op'))
+})
