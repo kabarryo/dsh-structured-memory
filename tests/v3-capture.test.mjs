@@ -1231,3 +1231,87 @@ test('v3 capture: captureCompaction never throws on malformed input and reports 
     await ctx.dispose()
   }
 })
+
+test('v3 capture: max-tokens truncation retries with fewer shadowed messages and still captures verified L1', async () => {
+  const ctx = await setup({ maxOutputTokensPerCall: 1000 })
+  try {
+    const events = makeEvents()
+    const calls = []
+    const candidates = [{
+      tmpId: 'c1', kind: 'constraint', content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0, scope: { level: 'global' },
+    }]
+    const client = {
+      async complete(request) {
+        calls.push(request)
+        if (calls.length === 1) {
+          return {
+            text: 'Let me analyze. The shadowed messages say... (cut off before JSON)',
+            usage: { inputTokens: 500, outputTokens: 1000, cacheTokens: 0 },
+            provider: 'test-provider', model: 'capture-model', finish: { kind: 'max-tokens' },
+          }
+        }
+        return {
+          text: JSON.stringify({ schema: CAPTURE_SCHEMA, candidates }),
+          usage: { inputTokens: 200, outputTokens: 45, cacheTokens: 0 },
+          provider: 'test-provider', model: 'capture-model', finish: { kind: 'stop' },
+        }
+      },
+    }
+    const result = await runCapture({ repo: ctx.repo, config: ctx.config, client, events })
+    assertEqual(result.status, 'captured', `unexpected result ${JSON.stringify({ status: result.status, error: result.error, fallback: result.fallbackReason })}`)
+    assertEqual(calls.length, 2, 'one truncated attempt + one retry')
+    assertEqual(calls[1].maxTokens, 1000)
+    // first attempt sends all 5 shadowed messages; retry keeps the first half (3) and drops the system message
+    const first = JSON.stringify(calls[0].messages)
+    const second = JSON.stringify(calls[1].messages)
+    assert(first.includes('system instructions') && first.includes('我偏好 pnpm'), 'first capture prompt should include all selected messages')
+    assert(second.includes('我偏好 pnpm') && !second.includes('system instructions'), 'retry should keep only the first half of shadowed messages')
+    const details = await readDetails(ctx.repo)
+    assertEqual(details.length, 1)
+    assertEqual(details[0].evidenceGrade, 'primary')
+    assert(details[0].content.includes('pnpm'))
+    const job = jobOf(ctx.repo, result)
+    assertEqual(job.status, 'captured')
+    assertEqual(job.payload.includedShadowedMessages, 3)
+    assertEqual(job.payload.truncated, true)
+    assertEqual(job.payload.usage.outputTokens, 1045, 'usage from both attempts is accumulated in the job')
+    assertEqual(ctx.repo.coordination.usageSince(0).calls, 2)
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('v3 capture: persistent max-tokens truncation exhausts retries and falls back to checkpoint with a truncation note', async () => {
+  const ctx = await setup({ maxOutputTokensPerCall: 1000 })
+  try {
+    const events = makeEvents()
+    let callCount = 0
+    const client = {
+      async complete() {
+        callCount += 1
+        return {
+          text: 'Let me analyze. Still thinking when the cap hit.',
+          usage: { inputTokens: 500, outputTokens: 1000, cacheTokens: 0 },
+          provider: 'test-provider', model: 'capture-model', finish: { kind: 'max-tokens' },
+        }
+      },
+    }
+    const result = await runCapture({ repo: ctx.repo, config: ctx.config, client, events })
+    assertEqual(result.status, 'checkpoint')
+    assertEqual(result.fallbackReason, 'invalid-model-output')
+    assert(String(result.error).includes('truncated'), `error should mention truncation: ${result.error}`)
+    assertEqual(callCount, 3, 'attempts: 5 → 3 → 2 shadowed messages, then no further shrink')
+    const details = await readDetails(ctx.repo)
+    assertEqual(details.length, 1)
+    assertCheckpointDetail(details[0])
+    const job = jobOf(ctx.repo, result)
+    assertEqual(job.status, 'capture_pending')
+    assertEqual(job.payload.includedShadowedMessages, 2, 'job reflects the last attempted (smallest) material set')
+    assertEqual(job.payload.truncated, true)
+    assertEqual(job.payload.usage.outputTokens, 3000, 'usage from all attempts is accounted')
+    assertEqual(ctx.repo.coordination.usageSince(0).calls, 3)
+  } finally {
+    await ctx.dispose()
+  }
+})

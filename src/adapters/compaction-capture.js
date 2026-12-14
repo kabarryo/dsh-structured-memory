@@ -63,7 +63,10 @@ import {
 export const CAPTURE_JOB_KIND = 'capture'
 
 /** Default upper bound for one capture model call (overridable via options.timeoutMs). */
-export const CAPTURE_MODEL_TIMEOUT_MS = 120 * 1000
+// A reasoning model (high) may spend tens of seconds thinking over a large
+// compaction summary + shadowed messages before emitting JSON. The capture runs
+// asynchronously after compaction, so allow a longer bound than the old 120s.
+export const CAPTURE_MODEL_TIMEOUT_MS = 180 * 1000
 
 const MAX_DETAIL_CONTENT_CHARS = 200000
 const MAX_QUOTE_MATCH_ATTEMPTS = 3
@@ -1197,7 +1200,7 @@ export async function captureCompaction(input = {}) {
     const noteList = normalizeNotesForCapture(opts.notes)
     let budgetLeft = maxChars - summaryText.length
 
-    const selectedNotes = []
+    let selectedNotes = []
     const droppedNotes = []
     noteList.forEach((note, index) => {
       if (note.length <= budgetLeft) {
@@ -1208,7 +1211,7 @@ export async function captureCompaction(input = {}) {
       }
     })
 
-    const selectedMessages = []
+    let selectedMessages = []
     const droppedSeqs = []
     for (const message of messages) {
       if (selectedMessages.length >= maxMessages) {
@@ -1223,7 +1226,7 @@ export async function captureCompaction(input = {}) {
       budgetLeft -= message.text.length
     }
 
-    const truncationInfo = {
+    let truncationInfo = {
       shadowedMessages: messages.length,
       includedShadowedMessages: selectedMessages.length,
       droppedShadowedMessages: messages.length - selectedMessages.length,
@@ -1237,16 +1240,23 @@ export async function captureCompaction(input = {}) {
       summaryChars: summaryText.length,
     }
 
-    const prompt = buildCapturePrompt({
-      sessionId,
-      compaction: { ...comp, summary: summaryText },
-      shadowedMessages: selectedMessages,
-      notes: selectedNotes,
-      config: cfg,
-    })
-    const promptBody = prompt?.messages?.[0]?.content?.[0]?.text ?? ''
-    const promptText = `${prompt?.system ?? ''}\n${promptBody}`
-    const estimatedInputTokens = estimateTokensCjkAware(promptText)
+    let prompt = null
+    let promptBody = ''
+    let promptText = ''
+    let estimatedInputTokens = 0
+    const buildAttemptPrompt = () => {
+      prompt = buildCapturePrompt({
+        sessionId,
+        compaction: { ...comp, summary: summaryText },
+        shadowedMessages: selectedMessages,
+        notes: selectedNotes,
+        config: cfg,
+      })
+      promptBody = prompt?.messages?.[0]?.content?.[0]?.text ?? ''
+      promptText = `${prompt?.system ?? ''}\n${promptBody}`
+      estimatedInputTokens = estimateTokensCjkAware(promptText)
+    }
+    buildAttemptPrompt()
 
     const model = captureModelOf(cfg)
 
@@ -1412,57 +1422,134 @@ export async function captureCompaction(input = {}) {
     }
 
     // ---------- model call (non-blocking; bounded by a timeout) ----------
+    // A reasoning model can hit maxOutputTokensPerCall while still thinking,
+    // before any JSON is produced (observed on a 55k-token capture prompt with
+    // outputTokens=8000). Retry with fewer shadowed messages/notes; the summary
+    // (and the fallback checkpoint) always stays intact. Only retry when the
+    // provider reports a max-tokens/output-cap truncation, never on plain
+    // malformed JSON (which should stay a visible one-call failure).
     const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
       ? Number(opts.timeoutMs)
       : CAPTURE_MODEL_TIMEOUT_MS
+    const MAX_CAPTURE_RETRIES = 2
     let completion = null
-    try {
-      completion = await withTimeout(
-        Promise.resolve(opts.client.complete({
-          provider: model.provider,
-          model: model.model,
-          reasoningEffort: model.reasoningEffort ?? undefined,
-          system: prompt.system,
-          messages: prompt.messages,
-          maxTokens: maxOutputTokens,
-          sessionId,
-          stage: 'capture',
-        })),
-        timeoutMs,
-        `capture model call timed out after ${timeoutMs}ms`,
-      )
-    } catch (modelError) {
-      return await writeFallback({ reason: 'model-error', error: shortError(modelError), modelUsed: modelInfo })
-    }
-
-    const rawText = typeof completion === 'string'
-      ? completion
-      : (completion !== null && completion !== undefined && typeof completion.text === 'string' ? completion.text : '')
-    const completionProvider = firstNonEmpty(completion?.provider, model.provider)
-    const completionModel = firstNonEmpty(completion?.model, model.model)
-    const usedModel = { provider: completionProvider, model: completionModel }
-
-    // record token usage (best effort; also feeds the daily budget of later captures)
+    let usedModel = { provider: model.provider, model: model.model }
+    let rawText = ''
     let usageRecorded = null
-    try {
-      if (typeof coord.addUsage === 'function') {
-        const usage = normalizeUsage(completion, estimatedInputTokens, estimateTokensCjkAware(rawText))
-        coord.addUsage({
-          at: nowMs,
-          stage: 'capture',
-          provider: completionProvider,
-          model: completionModel,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          cacheTokens: usage.cacheTokens,
-          dreamId: null,
-        })
-        usageRecorded = usage
+    let parsed = { ok: false, error: 'capture model was not called' }
+    for (let attempt = 0; attempt <= MAX_CAPTURE_RETRIES; attempt += 1) {
+      try {
+        completion = await withTimeout(
+          Promise.resolve(opts.client.complete({
+            provider: model.provider,
+            model: model.model,
+            reasoningEffort: model.reasoningEffort ?? undefined,
+            system: prompt.system,
+            messages: prompt.messages,
+            maxTokens: maxOutputTokens,
+            sessionId,
+            stage: 'capture',
+          })),
+          timeoutMs,
+          `capture model call timed out after ${timeoutMs}ms`,
+        )
+      } catch (modelError) {
+        return await writeFallback({ reason: 'model-error', error: shortError(modelError), modelUsed: usedModel, usageRecorded })
       }
-    } catch { /* usage accounting is best effort */ }
 
-    // ---------- parse + validate model output ----------
-    const parsed = parseCapturePayload(rawText)
+      rawText = typeof completion === 'string'
+        ? completion
+        : (completion !== null && completion !== undefined && typeof completion.text === 'string' ? completion.text : '')
+      const completionProvider = firstNonEmpty(completion?.provider, model.provider)
+      const completionModel = firstNonEmpty(completion?.model, model.model)
+      usedModel = { provider: completionProvider, model: completionModel }
+
+      // record token usage (best effort; also feeds the daily budget of later captures)
+      let attemptUsage = null
+      try {
+        if (typeof coord.addUsage === 'function') {
+          attemptUsage = normalizeUsage(completion, estimatedInputTokens, estimateTokensCjkAware(rawText))
+          coord.addUsage({
+            at: nowMs,
+            stage: 'capture',
+            provider: completionProvider,
+            model: completionModel,
+            inputTokens: attemptUsage.inputTokens,
+            outputTokens: attemptUsage.outputTokens,
+            cacheTokens: attemptUsage.cacheTokens,
+            dreamId: null,
+          })
+        }
+      } catch { /* usage accounting is best effort */ }
+      if (attemptUsage !== null) {
+        usageRecorded = usageRecorded === null
+          ? { ...attemptUsage }
+          : {
+              inputTokens: usageRecorded.inputTokens + attemptUsage.inputTokens,
+              outputTokens: usageRecorded.outputTokens + attemptUsage.outputTokens,
+              cacheTokens: usageRecorded.cacheTokens + attemptUsage.cacheTokens,
+            }
+      }
+
+      // ---------- parse + validate model output ----------
+      parsed = parseCapturePayload(rawText)
+      if (parsed.ok) break
+      const truncated = completion?.finish?.kind === 'max-tokens' ||
+        (Number(maxOutputTokens) > 0 && attemptUsage !== null && Number(attemptUsage.outputTokens) >= Number(maxOutputTokens))
+      if (truncated && attempt < MAX_CAPTURE_RETRIES && (selectedMessages.length > 1 || selectedNotes.length > 1)) {
+        const nextMessages = selectedMessages.length > 1
+          ? selectedMessages.slice(0, Math.ceil(selectedMessages.length / 2))
+          : selectedMessages
+        const nextNotes = selectedNotes.length > 1
+          ? selectedNotes.slice(0, Math.ceil(selectedNotes.length / 2))
+          : selectedNotes
+        const shrunk = nextMessages.length !== selectedMessages.length || nextNotes.length !== selectedNotes.length
+        if (shrunk) {
+          selectedMessages = nextMessages
+          selectedNotes = nextNotes
+          const sentSeqs = new Set(selectedMessages.map((message) => message.seq))
+          const omittedSeqs = messages.filter((message) => !sentSeqs.has(message.seq)).map((message) => message.seq)
+          truncationInfo = {
+            ...truncationInfo,
+            includedShadowedMessages: selectedMessages.length,
+            droppedShadowedMessages: messages.length - selectedMessages.length,
+            droppedShadowedSeqs: omittedSeqs.slice(0, 100),
+            includedNotes: selectedNotes.length,
+            droppedNotes: noteList.length - selectedNotes.length,
+            truncated: true,
+          }
+          // Re-check the daily budget after the first (truncated) call; cap the
+          // retry's output by whatever is left today.
+          try {
+            const usedNow = coord.usageSince(startOfLocalDay(nowMs))
+            if (Number(budget.maxDailyInputTokens) > 0 && Number(usedNow.inputTokens) >= Number(budget.maxDailyInputTokens)) {
+              return await writeFallback({
+                reason: 'budget', modelUsed: usedModel, usageRecorded,
+                extra: { paused_budget: true, budgetReason: 'budget-daily-input', budget: budgetInfo },
+              })
+            }
+            if (Number(budget.maxDailyOutputTokens) > 0) {
+              const remaining = Number(budget.maxDailyOutputTokens) - Number(usedNow.outputTokens)
+              if (remaining <= 0) {
+                return await writeFallback({
+                  reason: 'budget', modelUsed: usedModel, usageRecorded,
+                  extra: { paused_budget: true, budgetReason: 'budget-daily-output', budget: budgetInfo },
+                })
+              }
+              if (remaining < maxOutputTokens) maxOutputTokens = Math.floor(remaining)
+            }
+          } catch { /* retry with the existing cap if usage is unavailable */ }
+          buildAttemptPrompt()
+          continue
+        }
+      }
+      return await writeFallback({
+        reason: 'invalid-model-output',
+        error: `${parsed.error}${truncated ? ' (output truncated at maxOutputTokensPerCall)' : ''}`,
+        modelUsed: usedModel,
+        usageRecorded,
+      })
+    }
     if (!parsed.ok) {
       return await writeFallback({
         reason: 'invalid-model-output',
