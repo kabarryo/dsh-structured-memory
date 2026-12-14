@@ -1,0 +1,53 @@
+# ADR-001 — 修订代（generation）+ `node:sqlite` 协调面
+
+- 状态：已采纳（v3.0.0）
+- 日期：2026-12-15
+- 相关计划：§4.1、§4.2、§8.1
+
+## 背景
+
+v2 用“一个可变 JSON 文件 + 旁路 SQLite 索引 + 进程内 promise 锁”。桌面版与 Web
+版共用 `~/.dsh` 时，两个进程各自 read-modify-write `global.json` / `profile.json`
+会丢更新；FTS 索引每个进程只重建一次；没有版本号可以让读路径判断索引是否过期。
+
+## 决定
+
+1. **内容是不可变修订代**：每提交一次生成
+   `generations/<rev>/{manifest.json,details.jsonl,keys.json,experiences.json,capabilities.json,suppressions.json}`，
+   旧代不修改。
+2. **真相只在协调面**：`coordination.db`（`node:sqlite`，WAL +
+   `synchronous=FULL` + `busy_timeout=10s`）保存 `current_revision` /
+   `current_generation`、一次性令牌账本、压缩捕获游标、活动/租约、梦境作业/周期/用量。
+   不维护第二份文件指针镜像，也不扫描目录猜 current。
+3. **提交协议**（`src/store/repository.js`）：
+   - 事务外：读当前代 → 克隆 → 调用方 mutate → 全量 `validateStore` →
+     写 staging（同父目录）并 fsync 所有文件、目录与 manifest 校验和；
+   - `BEGIN IMMEDIATE` 短事务内：重读 `current_revision` 做 CAS（`baseRevision`
+     不等即 `stale-revision`）→ 若带令牌则在同事务内 `consumeToken`（校验
+     session/quote/messageSeq/过期/未使用，并写 `usedAt/usedRevision`）→
+     以独占 rename 发布（已存在但未被 DB 指向的目录先移入 `quarantine/`）→
+     `UPDATE current_revision/current_generation` → `COMMIT`；
+   - 模型调用永远不在写事务内。
+4. **崩溃窗口**：发布后、COMMIT 前崩溃 → DB 仍指旧代，新代是孤儿，令牌未消费，
+   重启 `cleanupOrphans` 将其移入 quarantine；COMMIT 后崩溃 → 新代完整落盘且
+   令牌已消费。读路径只信任 DB 指针。
+5. **回滚生成新修订**：`rollback <rev>` 读取旧代内容，创建
+   `rev = current_revision + 1` 且 `manifest.revertedTo = 旧rev`。旧提案的
+   `baseRevision` 自然失效（stale），提交号永不复用。
+6. **`node:sqlite` 是硬要求**：缺失时 memory 子系统拒绝加载并报告
+   `coordinator-unavailable`，不再静默退回会丢更新的锁。`package.json`
+   `engines.node` 相应上调。
+7. **索引按修订号派生**：`index/<rev>.sqlite` 可随时重建；查询先读 DB 指针，打开
+   对应索引，校验 revision/schema/digest，不匹配则同步重建后再查。
+8. **备份/恢复一体**：备份用 SQLite `VACUUM INTO` 取得 WAL 下的一致性 db 快照，
+   连同 `generations/` 一起保存；恢复后重建索引。导出包（format 2）不含指针、
+   活动记录、令牌账本。
+
+## 后果
+
+- 写入没有会过期的 store lease；SQLite 内核锁串行化提交，CAS 拒绝过期写者。
+- `dream.lock` 只防止重复计算，不授予写权限：过期 worker 醒来仍必须过 CAS。
+- 每代复制带来磁盘增长；默认保留最近 20 代（`retainGenerations`）与每日备份，
+  后续可按未变层 hardlink 优化。
+- 兼容保留 v2 只读数据和 `legacy/v2.js`，迁移不原地改写；切换前必须停止所有 v2
+  写者，`checkV2Dirty` 在 v3 激活后检测 `v2-dirty-after-cutover`。

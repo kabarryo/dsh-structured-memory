@@ -1784,6 +1784,597 @@ function destHint(value) {
       )
     }
 
+    /* ============================ v3 panel ============================ */
+    // The v3 four-layer panel talks to /api/dsh-structured-memory-v3. The old
+    // v2 page below stays intact as a fallback so a rollback (v2 store) keeps
+    // its editor without this file needing a second bundle.
+    const V3_BRIDGE = '/api/dsh-structured-memory-v3'
+    const V3_TABS = [
+      ['overview', '概览'],
+      ['detail', 'L1 详细情报'],
+      ['key', 'L2 关键信息'],
+      ['experience', 'L3 持续经验'],
+      ['capability', 'L4 泛化能力'],
+      ['dreams', '梦境与复核'],
+      ['settings', '设置与数据'],
+    ]
+    const V3_LAYER_NAMES = { detail: 'L1 详细情报', key: 'L2 关键信息', experience: 'L3 持续经验', capability: 'L4 泛化能力' }
+    const V3_STATUS_OPTIONS = ['all', 'active', 'candidate', 'contested', 'superseded', 'expired', 'rejected', 'archived', 'recorded', 'corrected']
+    const V3_STAGES = [['', '整轮（integrate → distill → generalize）'], ['integrate', 'integrate'], ['distill', 'distill'], ['generalize', 'generalize'], ['maintain', 'maintain']]
+    const V3_FIELD_DEFS = [
+      ['autoMode', '自动模式', 'select', ['balanced', 'conservative', 'autonomous']],
+      ['autoDream', '空闲自动梦境', 'boolean'],
+      ['idleMinutes', '空闲门槛（分钟）', 'number'],
+      ['cooldownMinutes', '冷却（分钟）', 'number'],
+      ['maxCyclesPerDay', '每日最多 cycle', 'number'],
+      ['batchSize', '每批 L1 数', 'number'],
+      ['injectTotalBytes', '注入总预算（B）', 'number'],
+      ['injectReserveBytes', '标签/提示保留（B）', 'number'],
+      ['injectCapabilityBytes', 'L4 上限（B）', 'number'],
+      ['injectExperienceBytes', 'L3 上限（B）', 'number'],
+      ['injectKeyBytes', 'L2 上限（B）', 'number'],
+      ['injectCapabilityFloorBytes', 'L4 底线（B）', 'number'],
+      ['injectExperienceFloorBytes', 'L3 底线（B）', 'number'],
+      ['injectKeyFloorBytes', 'L2 底线（B）', 'number'],
+      ['memoryModelProvider', '记忆模型 provider（必须由你选择）', 'text'],
+      ['memoryModel', '记忆模型 model', 'text'],
+      ['memoryModelReasoningEffort', '记忆模型档位（默认 high）', 'text'],
+      ['captureModelProvider', '捕获模型 provider（可选）', 'text'],
+      ['captureModel', '捕获模型 model（可选）', 'text'],
+      ['captureModelReasoningEffort', '捕获模型档位（可选）', 'text'],
+      ['captureEnabled', '压缩成功时运行 capture-extract', 'boolean'],
+      ['maxShadowedMessages', '最多 shadowed 消息数', 'number'],
+      ['maxDailyInputTokens', '每日输入 token 预算', 'number'],
+      ['maxDailyOutputTokens', '每日输出 token 预算', 'number'],
+      ['minL2Sources', 'L3 最少 L2 来源数', 'number'],
+      ['maxActiveTotal', 'active 总数上限', 'number'],
+      ['maxActivePerLayer', '每层 active 上限', 'number'],
+      ['retainGenerations', '保留修订代数', 'number'],
+      ['backupRetainDays', '备份保留天数', 'number'],
+    ]
+
+    let v3Csrf = null
+    async function v3Api(method, options) {
+      const opts = options || {}
+      let qs = ''
+      if (opts.view) {
+        const sp = new URLSearchParams()
+        sp.set('view', opts.view)
+        for (const key of Object.keys(opts.params || {})) {
+          const value = opts.params[key]
+          if (value !== undefined && value !== null && value !== '') sp.set(key, String(value))
+        }
+        qs = '?' + sp.toString()
+      }
+      if (!v3Csrf) {
+        const boot = await fetch(V3_BRIDGE + '?view=bootstrap')
+        const bj = await boot.json().catch(() => null)
+        if (bj === null || bj.ok !== true || typeof bj.token !== 'string') throw new Error('v3 bridge unavailable')
+        v3Csrf = bj.token
+      }
+      const headers = { 'x-dsh-memory-csrf': v3Csrf }
+      const init = { method, headers }
+      if (method !== 'GET') {
+        headers['content-type'] = 'application/json'
+        init.body = JSON.stringify(opts.body || {})
+      }
+      const res = await fetch(V3_BRIDGE + qs, init)
+      const data = await res.json().catch(() => null)
+      if (data === null) throw new Error('HTTP ' + res.status)
+      if (res.status === 403 || (data.ok === false && (data.code === 'forbidden' || data.code === 'csrf' || data.code === 'unauthorized'))) v3Csrf = null
+      return data
+    }
+
+    function v3Time(value) {
+      if (value === null || value === undefined || value === '') return '—'
+      const ms = typeof value === 'number' ? value : Date.parse(String(value))
+      if (!Number.isFinite(ms)) return String(value)
+      try { return new Date(ms).toLocaleString() } catch { return String(value) }
+    }
+
+    function v3Bytes(n) {
+      return typeof n === 'number' ? n.toLocaleString('en-US') + ' B' : '—'
+    }
+
+    function v3ObjSummary(record) {
+      if (record === null || typeof record !== 'object') return ''
+      if (typeof record.statement === 'string') return record.statement
+      if (typeof record.principle === 'string') return record.principle
+      if (typeof record.insight === 'string') return record.insight
+      if (typeof record.content === 'string') return record.content
+      return ''
+    }
+
+    function v3ComputeMetrics(overview) {
+      const injection = overview && overview.injection ? overview.injection : null
+      if (injection === null || injection.metrics === null || injection.metrics === undefined) return null
+      return injection.metrics
+    }
+
+    function V3Panel() {
+      const [tab, setTab] = react.useState('overview')
+      const [overview, setOverview] = react.useState(null)
+      const [list, setList] = react.useState(null)
+      const [query, setQuery] = react.useState('')
+      const [status, setStatus] = react.useState('all')
+      const [selected, setSelected] = react.useState(null)
+      const [dreams, setDreams] = react.useState(null)
+      const [review, setReview] = react.useState(null)
+      const [reviewPick, setReviewPick] = react.useState({})
+      const [settings, setSettings] = react.useState(null)
+      const [doctor, setDoctor] = react.useState(null)
+      const [form, setForm] = react.useState({})
+      const [error, setError] = react.useState('')
+      const [notice, setNotice] = react.useState('')
+      const [busy, setBusy] = react.useState(false)
+      const [armPurge, setArmPurge] = react.useState(null)
+      const [dreamStage, setDreamStage] = react.useState('')
+      const [filterLayer, setFilterLayer] = react.useState('')
+      const [importText, setImportText] = react.useState('')
+      const [importName, setImportName] = react.useState('')
+      const [importPreview, setImportPreview] = react.useState(null)
+
+      function ok(text) { setNotice(text || ''); setError('') }
+      function fail(e) { setError(e && e.message ? e.message : String(e)); setNotice('') }
+
+      async function loadOverview() {
+        try {
+          const data = await v3Api('GET', { view: 'overview' })
+          if (data.ok === false) throw new Error(data.message || data.code || 'overview failed')
+          setOverview(data)
+          if (Array.isArray(data.issues) && data.issues.length > 0) setError(data.issues.join('；'))
+          else setError('')
+        } catch (e) { fail(e) }
+      }
+
+      async function loadList(layer, q, st) {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'list', params: { layer, status: st === 'all' ? 'all' : st, q, limit: 60 } })
+          if (data.ok === false) throw new Error(data.message || data.code || 'list failed')
+          setList(data)
+          setSelected(null)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function loadDreams() {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'dreams' })
+          if (data.ok === false) throw new Error(data.message || data.code || 'dreams failed')
+          setDreams(data)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function loadSettings() {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'settings' })
+          if (data.ok === false) throw new Error(data.message || data.code || 'settings failed')
+          setSettings(data)
+          const cfg = data.config || {}
+          const next = {}
+          for (const def of V3_FIELD_DEFS) {
+            const value = cfg[def[0]]
+            next[def[0]] = value === undefined || value === null ? '' : value
+          }
+          setForm(next)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function openItem(id) {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'get', params: { id } })
+          if (data.ok === false) throw new Error(data.message || data.code || 'get failed')
+          setSelected(data)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function openReview(id) {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'review', params: { id } })
+          if (data.ok === false) throw new Error(data.message || data.code || 'review failed')
+          setReview(data)
+          const picks = {}
+          const ops = data.artifact && data.artifact.patch && Array.isArray(data.artifact.patch.ops) ? data.artifact.patch.ops : []
+          for (let i = 0; i < ops.length; i++) picks[i] = true
+          setReviewPick(picks)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function action(name, body, after) {
+        setBusy(true)
+        setError('')
+        try {
+          const data = await v3Api('POST', { body: Object.assign({ action: name }, body || {}) })
+          if (data.ok === false) throw new Error((data.message || data.code || (name + ' failed')) + (Array.isArray(data.errors) && data.errors.length > 0 ? '：' + data.errors.map((e) => (e && (e.message || e.code)) || String(e)).join('；') : ''))
+          if (after) await after(data)
+          return data
+        } catch (e) { fail(e); return null } finally { setBusy(false) }
+      }
+
+      async function runDream() {
+        const body = dreamStage ? { stages: [dreamStage] } : {}
+        const data = await action('dream.run', body)
+        if (data !== null) {
+          const stages = Array.isArray(data.stages) ? data.stages : []
+          const lines = stages.map((s) => s.stage + ':' + s.status + (s.dreamId ? '(' + s.dreamId + ')' : '') + (s.error ? ' ' + (s.error.message || s.error.code || s.error) : ''))
+          ok('梦境 ' + (data.status || (data.ok ? 'completed' : 'failed')) + (lines.length > 0 ? ' · ' + lines.join(' · ') : '') + (Array.isArray(data.pending) && data.pending.length > 0 ? ' · 待复核 ' + data.pending.join(',') : ''))
+          await loadDreams()
+          await loadOverview()
+        }
+      }
+
+      async function submitReview(accept, opIndexes) {
+        if (!review || !review.id) return
+        const body = accept ? { id: review.id, ...(opIndexes ? { opIndexes } : {}) } : { id: review.id, reason: '' }
+        const data = await action(accept ? 'review.accept' : 'review.reject', body)
+        if (data !== null) {
+          ok(accept ? '已接受 ' + review.id + (data.revision ? ' → 修订 ' + data.revision : '') + (data.status === 'stale' ? '（stale，未应用）' : '') : '已拒绝 ' + review.id)
+          setReview(null)
+          await loadDreams()
+          await loadOverview()
+        }
+      }
+
+      async function feedback(objectId, result) {
+        const data = await action('feedback', { objectId, result, note: '' })
+        if (data !== null) { ok('已记录反馈 ' + result + '（修订 ' + (data.revision || '?') + '）'); if (tab !== 'overview' && tab !== 'dreams' && tab !== 'settings') await loadList(tab, query, status); await loadOverview() }
+      }
+
+      async function forget(objectId, mode) {
+        const data = await action('forget', { objectId, mode: mode || 'archive', reason: 'ui' })
+        if (data !== null) { ok(mode === 'suppress' ? '已抑制并归档 ' + objectId : '已归档 ' + objectId); if (tab !== 'overview' && tab !== 'dreams' && tab !== 'settings') await loadList(tab, query, status); await loadOverview() }
+      }
+
+      async function purge(objectId, text) {
+        const body = { confirm: true }
+        if (objectId) body.objectId = objectId
+        else body.text = text
+        const data = await action('purge', body)
+        setArmPurge(null)
+        if (data !== null) { ok('隐私硬擦除完成（修订 ' + (data.revision || '?') + '）。DSH 会话日志需另行在 DSH 中删除。'); if (tab !== 'overview' && tab !== 'dreams' && tab !== 'settings') await loadList(tab, query, status); await loadOverview() }
+      }
+
+      async function saveField(field, value) {
+        const data = await action('settings.save', { field, value })
+        if (data !== null) { ok('已保存 ' + field); await loadSettings() }
+      }
+
+      async function runDoctor() {
+        setBusy(true)
+        try {
+          const data = await v3Api('GET', { view: 'doctor' })
+          if (data.ok === false) throw new Error(data.message || data.code || 'doctor failed')
+          setDoctor(data.report || data)
+        } catch (e) { fail(e) } finally { setBusy(false) }
+      }
+
+      async function doExport() {
+        const data = await action('export', { includeInactive: true })
+        if (data === null) return
+        try {
+          const blob = new Blob([JSON.stringify(data.bundle, null, 2)], { type: 'application/json' })
+          const a = document.createElement('a')
+          a.href = URL.createObjectURL(blob)
+          a.download = data.filename || 'dsh-structured-memory-v3-export.json'
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+          setTimeout(() => { try { URL.revokeObjectURL(a.href) } catch { /* ignore */ } }, 1000)
+          ok('已导出 ' + a.download + '（rev ' + (data.revision ?? '?') + '，format 2；不含指针/令牌账本）')
+        } catch (e) {
+          ok('导出响应已生成，但浏览器下载失败；请用 /memory export 落盘。' + (e && e.message ? e.message : e))
+        }
+      }
+
+      async function doImportPreview() {
+        if (importText.trim().length === 0) { fail(new Error('请选择或粘贴导出包 JSON')); return }
+        const data = await action('import.preview', { text: importText })
+        if (data !== null) { setImportPreview(data); ok('导入预览完成（未写入）。确认请点「确认导入」。') }
+      }
+
+      async function doImportApply() {
+        if (importText.trim().length === 0) { fail(new Error('请选择或粘贴导出包 JSON')); return }
+        const data = await action('import', { text: importText, confirm: true })
+        if (data !== null) {
+          setImportPreview(null); setImportText(''); setImportName('')
+          ok('导入完成（修订 ' + (data.revision ?? '?') + '）：导入对象按不可信候选保存，不会自动成为 active L4。')
+          await loadOverview()
+        }
+      }
+
+      react.useEffect(() => {
+        if (tab === 'overview') void loadOverview()
+        else if (tab === 'dreams') void loadDreams()
+        else if (tab === 'settings') void loadSettings()
+        else void loadList(tab, '', 'all')
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [tab])
+
+      const metrics = v3ComputeMetrics(overview)
+
+      function renderOverview() {
+        if (overview === null) return h('div', { className: 'dshmem-empty' }, busy ? '加载中…' : '暂无数据')
+        const counts = overview.counts || {}
+        const active = overview.activeCounts || {}
+        const model = overview.model || {}
+        const modelText = model.selected ? (model.provider + '/' + model.model + (model.reasoningEffort ? ' · ' + model.reasoningEffort : '')) : '未选择（不运行模型调用；请到「设置与数据」自行选择）'
+        const reviewIds = Array.isArray(overview.pendingReviews) ? overview.pendingReviews : []
+        const layers = metrics && Array.isArray(metrics.layers) ? metrics.layers : []
+        return h('div', null, [
+          h('div', { className: 'dshmem-sec', key: 'rev' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '当前修订'), h('span', { key: 'r', className: 'dshmem-meta' }, 'rev ' + overview.revision)]),
+            h('div', { key: 'c', className: 'dshmem-bar' }, [
+              h('span', { key: 'a' }, 'L1 详细情报 ' + (counts.details || 0)),
+              h('span', { key: 'b' }, 'L2 关键信息 ' + (counts.keys || 0) + '（active ' + (active.keys || 0) + '）'),
+              h('span', { key: 'c2' }, 'L3 持续经验 ' + (counts.experiences || 0) + '（active ' + (active.experiences || 0) + '）'),
+              h('span', { key: 'd' }, 'L4 泛化能力 ' + (counts.capabilities || 0) + '（active ' + (active.capabilities || 0) + '）'),
+            ]),
+            h('div', { key: 'm', className: 'dshmem-meta' }, [
+              '记忆模型：' + modelText + ' · 自动模式：' + (overview.autoMode || 'balanced') + ' · 自动空闲调度：' + (overview.autoDream ? '开启' : '关闭'),
+              overview.cyclesToday ? ' · 今日 cycle ' + (overview.cyclesToday.count || 0) + '/' + (overview.cyclesToday.max || '?') : '',
+            ]),
+          ]),
+          h('div', { className: 'dshmem-sec', key: 'inj' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '注入配额（真实显示数）'), h('span', { key: 'b', className: 'dshmem-meta' }, metrics ? ('共 ' + (metrics.usedBytes || 0) + ' / ' + (metrics.totalBytes || 0) + ' B · 估算 ' + ((metrics.tokens && metrics.tokens.estimate) || 0) + ' tok') : '未组装')]),
+            layers.length === 0
+              ? h('div', { key: 'e', className: 'dshmem-empty' }, '暂无注入快照')
+              : h('table', { key: 't', className: 'dshmem-tbl' }, [
+                  h('thead', { key: 'hd' }, h('tr', null, [h('th', { key: '1' }, '层'), h('th', { key: '2' }, '显示/总数'), h('th', { key: '3' }, '占用 B'), h('th', { key: '4' }, '配额 B'), h('th', { key: '5' }, '截断')])),
+                  h('tbody', { key: 'bd' }, layers.map((layer) => h('tr', { key: layer.layer }, [
+                    h('td', { key: 'a' }, layer.chinese || layer.layer),
+                    h('td', { key: 'b' }, String(layer.shown) + '/' + String(layer.total)),
+                    h('td', { key: 'c' }, v3Bytes(layer.bytes)),
+                    h('td', { key: 'd' }, v3Bytes(layer.quotaBytes)),
+                    h('td', { key: 'e' }, layer.truncated ? '是' : '否'),
+                  ]))),
+                ]),
+            h('div', { key: 'n', className: 'dshmem-meta' }, '总预算 ' + (metrics ? metrics.totalBytes : '—') + ' B（含预留 ' + (metrics ? metrics.reserveBytes : '—') + ' B）；L1 默认不注入，按需 recall/get。'),
+          ]),
+          h('div', { className: 'dshmem-bar', key: 'actions' }, [
+            h('button', { className: 'dshmem-btn primary', key: 'dream', disabled: busy, onClick: () => void runDream() }, busy ? '运行中…' : '立即运行梦境'),
+            h('button', { className: 'dshmem-btn', key: 'refresh', disabled: busy, onClick: () => void action('refresh', overview && overview.injection && overview.injection.sessionId ? { sessionId: overview.injection.sessionId } : {}, async () => { ok('已刷新注入修订'); await loadOverview() }) }, '刷新注入快照'),
+            h('button', { className: 'dshmem-btn', key: 'doc', disabled: busy, onClick: () => void runDoctor() }, '运行 doctor'),
+          ]),
+          reviewIds.length > 0 ? h('div', { className: 'dshmem-warn', key: 'pending' }, '待复核梦境：' + reviewIds.join('、') + '（到「梦境与复核」查看）') : null,
+          doctor !== null ? h('pre', { key: 'doc', className: 'dshmem-detail', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '11px' } }, JSON.stringify(doctor, null, 2)) : null,
+        ].filter(Boolean))
+      }
+
+      function renderDetailPanel() {
+        if (selected === null) return h('div', { className: 'dshmem-detail' }, h('div', { className: 'dshmem-empty' }, '选择左侧条目查看对象、证据链与 children。'))
+        if (selected.found !== true) return h('div', { className: 'dshmem-detail' }, h('div', { className: 'dshmem-empty' }, '未找到该对象。'))
+        const obj = selected.object || {}
+        const evidence = selected.evidence || {}
+        const layer = selected.layer || obj.layer
+        const actions = []
+        if (layer !== 'detail') {
+          actions.push(h('div', { className: 'dshmem-bar', key: 'fb' }, [
+            h('span', { key: 'l', className: 'dshmem-meta' }, '用户反馈：'),
+            h('button', { key: 'u', className: 'dshmem-btn', disabled: busy, onClick: () => void feedback(obj.id, 'useful') }, '有用'),
+            h('button', { key: 'n', className: 'dshmem-btn', disabled: busy, onClick: () => void feedback(obj.id, 'useless') }, '没用'),
+            h('button', { key: 'e', className: 'dshmem-btn', disabled: busy, onClick: () => void feedback(obj.id, 'expired') }, '已过期'),
+            h('button', { key: 'c', className: 'dshmem-btn', disabled: busy, onClick: () => void feedback(obj.id, 'corrected') }, '已纠正'),
+          ]))
+        }
+        actions.push(h('div', { className: 'dshmem-bar', key: 'forget' }, [
+          h('button', { key: 'a', className: 'dshmem-btn', disabled: busy, onClick: () => void forget(obj.id, 'archive') }, '归档（普通 forget）'),
+          h('button', { key: 's', className: 'dshmem-btn', disabled: busy, onClick: () => void forget(obj.id, 'suppress') }, '抑制重抽取（suppress）'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          armPurge === obj.id
+            ? h('button', { key: 'p2', className: 'dshmem-btn dshmem-del', disabled: busy, onClick: () => void purge(obj.id, null) }, '确认隐私硬擦除（不可恢复）')
+            : h('button', { key: 'p1', className: 'dshmem-btn dshmem-del', disabled: busy, onClick: () => setArmPurge(obj.id) }, '隐私硬擦除…'),
+          armPurge === obj.id ? h('button', { key: 'pc', className: 'dshmem-btn', onClick: () => setArmPurge(null) }, '取消') : null,
+        ]))
+        return h('div', { className: 'dshmem-detail' }, [
+          h('div', { key: 'hdr', className: 'dshmem-bar' }, [
+            h('strong', { key: 'id' }, obj.id),
+            h('span', { key: 'layer', className: 'dshmem-meta' }, V3_LAYER_NAMES[layer] || layer),
+            h('span', { key: 'st', className: 'dshmem-meta' }, obj.status),
+            h('span', { key: 'rev', className: 'dshmem-meta' }, 'rev ' + selected.revision),
+          ]),
+          h('div', { key: 'title', style: { fontWeight: 600, margin: '4px 0' } }, obj.title || '（无标题）'),
+          h('div', { key: 'summary', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, v3ObjSummary(obj)),
+          obj.situation ? h('div', { key: 'exp', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, '情境：' + obj.situation + '\n洞见：' + obj.insight + '\n做法：' + (obj.action || '') + '\n结果：' + obj.outcome + '\n边界：' + obj.limits) : null,
+          obj.principle ? h('div', { key: 'cap', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, '触发：' + obj.trigger + '\n护栏：' + JSON.stringify(obj.guardrails) + '\n边界：' + obj.limits + '\n步骤：' + (Array.isArray(obj.procedure) ? obj.procedure.join(' → ') : '—')) : null,
+          h('div', { key: 'meta', className: 'dshmem-meta' }, 'scope ' + JSON.stringify(obj.scope || {}) + ' · trust ' + (obj.trust || '?') + ' · kind ' + (obj.kind || '?') + (obj.pin ? ' · pin' : '') + (obj.userAccepted ? ' · userAccepted' : '') + (obj.migrationAccepted ? ' · migrationAccepted' : '')),
+          h('div', { key: 'df', className: 'dshmem-meta' }, 'derivedFrom：' + ((obj.derivedFrom || []).join(', ') || '（无）')),
+          h('div', { key: 'ev', className: 'dshmem-sec' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '证据链（L1 根证据 ' + ((evidence.rootDetailIds || []).length) + ' 条 · primary 来源族 ' + ((evidence.primaryFamilies || []).length) + '）')]),
+            (evidence.details || []).length === 0
+              ? h('div', { key: 'e', className: 'dshmem-empty' }, '无证据')
+              : (evidence.details || []).slice(0, 12).map((detail) => h('div', { key: detail.id, className: 'dshmem-entry' }, [
+                  h('div', { key: 'm', className: 'dshmem-meta' }, detail.id + ' · ' + detail.evidenceGrade + ' · ' + (detail.kind || '') + ' · trust ' + (detail.trust || '?')),
+                  h('div', { key: 't', style: { fontWeight: 600 } }, detail.title || ''),
+                  h('div', { key: 'c', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, detail.content || ''),
+                  detail.quote ? h('div', { key: 'q', className: 'dshmem-meta' }, '原话：「' + detail.quote + '」') : null,
+                ])),
+          ]),
+          (selected.children || []).length > 0 ? h('div', { key: 'ch', className: 'dshmem-meta' }, '派生它的对象：' + selected.children.map((child) => child.id + '(' + child.layer + ')').join('、')) : null,
+          h('div', { key: 'actions' }, actions),
+        ].filter(Boolean))
+      }
+
+      function renderLayer() {
+        const layer = tab
+        const items = list && Array.isArray(list.items) ? list.items : []
+        return h('div', null, [
+          h('div', { className: 'dshmem-bar', key: 'bar' }, [
+            h('input', { key: 'q', className: 'dshmem-num', style: { width: '220px' }, placeholder: '搜索关键词（3+ 字符走 FTS trigram，短词走 LIKE）', value: query, onChange: (e) => setQuery(e.target.value) }),
+            h('select', { key: 's', className: 'dshmem-num', value: status, onChange: (e) => setStatus(e.target.value) }, V3_STATUS_OPTIONS.map((s) => h('option', { key: s, value: s }, s))),
+            h('button', { key: 'b', className: 'dshmem-btn primary', disabled: busy, onClick: () => void loadList(layer, query, status) }, busy ? '检索中…' : '搜索'),
+            h('span', { key: 'n', className: 'dshmem-meta' }, list ? ('共 ' + (list.total === undefined ? items.length : list.total) + ' 条 · revision ' + list.revision) : ''),
+          ]),
+          h('div', { className: 'dshmem-split', key: 'split' }, [
+            h('div', { className: 'dshmem-list', key: 'list' }, items.length === 0
+              ? h('div', { className: 'dshmem-empty' }, busy ? '加载中…' : '无命中')
+              : items.map((item) => h('div', {
+                  key: item.id,
+                  className: 'dshmem-row' + (selected && selected.object && selected.object.id === item.id ? ' sel' : ''),
+                  style: { cursor: 'pointer' },
+                  onClick: () => void openItem(item.id),
+                }, [
+                  h('div', { key: 'm', className: 'dshmem-meta' }, item.id + ' · ' + item.status + ' · ' + (item.kind || '') + (item.scope && item.scope.level ? ' · ' + item.scope.level : '')),
+                  h('div', { key: 't', style: { fontWeight: 600 } }, item.title || '（无标题）'),
+                  h('div', { key: 's', className: 'dshmem-meta', style: { overflowWrap: 'anywhere' } }, String(item.summary || item.snippet || '').slice(0, 160)),
+                ]))),
+            renderDetailPanel(),
+          ]),
+        ])
+      }
+
+      function renderDreams() {
+        if (dreams === null) return h('div', { className: 'dshmem-empty' }, busy ? '加载中…' : '暂无梦境数据')
+        const pending = Array.isArray(dreams.pendingReviews) ? dreams.pendingReviews : []
+        const jobs = Array.isArray(dreams.jobs) ? dreams.jobs : []
+        const cycles = dreams.cycles || {}
+        const ops = review && review.artifact && review.artifact.patch && Array.isArray(review.artifact.patch.ops) ? review.artifact.patch.ops : []
+        return h('div', null, [
+          h('div', { className: 'dshmem-bar', key: 'top' }, [
+            h('select', { key: 'st', className: 'dshmem-num', value: dreamStage, onChange: (e) => setDreamStage(e.target.value) }, V3_STAGES.map((s) => h('option', { key: s[0], value: s[0] }, s[1]))),
+            h('button', { key: 'run', className: 'dshmem-btn primary', disabled: busy, onClick: () => void runDream() }, busy ? '运行中…' : '立即运行梦境（手动触发）'),
+            h('button', { key: 'rf', className: 'dshmem-btn', disabled: busy, onClick: () => void loadDreams() }, '刷新'),
+            h('span', { key: 'u', className: 'dshmem-meta' }, cycles.usageToday ? ('今日用量 input ' + cycles.usageToday.inputTokens + ' · output ' + cycles.usageToday.outputTokens + ' · ' + cycles.usageToday.calls + ' 次') : ''),
+          ]),
+          h('div', { className: 'dshmem-sec', key: 'pend' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '待复核提案（' + pending.length + '）')]),
+            pending.length === 0
+              ? h('div', { key: 'e', className: 'dshmem-empty' }, '无待复核提案。')
+              : pending.map((item) => h('div', { key: item.id, className: 'dshmem-row', style: { cursor: 'pointer' }, onClick: () => void openReview(item.id) }, [
+                  h('div', { key: 'a', style: { flex: 1 } }, [
+                    h('div', { key: 'id', style: { fontWeight: 600 } }, item.id + ' · ' + (item.stage || '?')),
+                    h('div', { key: 'm', className: 'dshmem-meta' }, 'baseRevision ' + item.baseRevision + ' · ' + (item.opCount || 0) + ' ops · ' + v3Time(item.createdAt)),
+                    h('div', { key: 's', className: 'dshmem-meta' }, String(item.summary || '').slice(0, 160)),
+                  ]),
+                  h('span', { key: 'go', className: 'dshmem-meta' }, '查看 diff →'),
+                ])),
+          ]),
+          review !== null ? h('div', { className: 'dshmem-sec', key: 'review' }, [
+            h('header', { key: 'h' }, [
+              h('h4', { key: 't' }, '复核 ' + (review.id || '')),
+              h('button', { key: 'x', className: 'dshmem-btn', onClick: () => setReview(null) }, '关闭'),
+            ]),
+            h('div', { key: 'meta', className: 'dshmem-meta' }, 'baseRevision ' + ((review.artifact && (review.artifact.review || {}).baseRevision) || '?') + ' · 模型 ' + ((review.artifact && review.artifact.patch && review.artifact.patch.model) || '—') + ' · usage ' + JSON.stringify((review.artifact && review.artifact.patch && review.artifact.patch.usage) || null)),
+            h('div', { key: 'sum', className: 'dshmem-meta' }, '理由：' + ((review.artifact && review.artifact.patch && review.artifact.patch.summary) || '（无）')),
+            ops.length === 0 ? h('div', { key: 'no', className: 'dshmem-empty' }, '没有 ops') : ops.map((op, index) => {
+              const verdict = review.artifact && review.artifact.validation && Array.isArray(review.artifact.validation.ops) ? review.artifact.validation.ops[index] : null
+              return h('label', { key: 'op' + index, className: 'dshmem-entry', style: { display: 'block', cursor: 'pointer' } }, [
+                h('input', { key: 'c', type: 'checkbox', checked: reviewPick[index] === true, onChange: (e) => setReviewPick(Object.assign({}, reviewPick, { [index]: e.target.checked })) }),
+                ' [' + index + '] ' + op.op + ' ' + (op.tmpId || op.id || op.target || ''),
+                verdict && Array.isArray(verdict.reasons) && verdict.reasons.length > 0 ? h('span', { key: 'r', className: 'dshmem-warn' }, ' · ' + verdict.reasons.join(',')) : null,
+                h('div', { key: 'd', className: 'dshmem-meta', style: { marginLeft: '20px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, JSON.stringify(op, null, 1).slice(0, 1200)),
+              ])
+            }),
+            h('div', { key: 'actions', className: 'dshmem-bar' }, [
+              h('button', { key: 'all', className: 'dshmem-btn primary', disabled: busy, onClick: () => void submitReview(true, null) }, '全部接受'),
+              h('button', { key: 'sel', className: 'dshmem-btn', disabled: busy, onClick: () => { const picked = ops.map((_, i) => i).filter((i) => reviewPick[i] === true); void submitReview(true, picked.length === ops.length ? null : picked) } }, '接受所选'),
+              h('button', { key: 'rej', className: 'dshmem-btn dshmem-del', disabled: busy, onClick: () => void submitReview(false, null) }, '拒绝提案'),
+            ]),
+            (review.artifact && review.artifact.validation && Array.isArray(review.artifact.validation.errors) && review.artifact.validation.errors.length > 0)
+              ? h('div', { key: 'errs', className: 'dshmem-err' }, 'validator 错误：' + review.artifact.validation.errors.map((e) => e.message || e.code).join('；'))
+              : h('div', { key: 'okv', className: 'dshmem-ok' }, 'validator 通过（' + ((review.artifact && review.artifact.validation && review.artifact.validation.ops) || []).filter((o) => o.decision === 'accept').length + ' accept / ' + ((review.artifact && review.artifact.validation && review.artifact.validation.ops) || []).filter((o) => o.decision === 'review').length + ' review）'),
+          ]) : null,
+          h('div', { className: 'dshmem-sec', key: 'jobs' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '最近作业（' + jobs.length + '）')]),
+            jobs.length === 0 ? h('div', { key: 'e', className: 'dshmem-empty' }, '暂无作业') : jobs.slice(0, 20).map((job) => h('div', { key: job.id, className: 'dshmem-row' }, [
+              h('div', { key: 'a', style: { flex: 1 } }, [
+                h('div', { key: 'id', style: { fontWeight: 600 } }, job.id + ' · ' + (job.kind || 'dream') + (job.stage ? '/' + job.stage : '')),
+                h('div', { key: 'm', className: 'dshmem-meta' }, 'status ' + job.status + (job.baseRevision !== undefined && job.baseRevision !== null ? ' · base ' + job.baseRevision : '') + (job.error ? ' · ' + String(job.error).slice(0, 100) : '')),
+              ]),
+              (job.kind === 'dream' && job.status === 'applied') ? h('button', { key: 'rb', className: 'dshmem-btn', disabled: busy, onClick: () => void action('rollback', { dreamId: job.id }, async (data) => { ok('已回滚 ' + job.id + (data.revision ? ' → 修订 ' + data.revision : '')); await loadDreams(); await loadOverview() }) }, '回滚') : null,
+            ])),
+          ]),
+        ])
+      }
+
+      function renderSettings() {
+        if (settings === null) return h('div', { className: 'dshmem-empty' }, busy ? '加载中…' : '暂无设置')
+        const catalog = settings.catalog || {}
+        const providers = Array.isArray(catalog.providers) ? catalog.providers : []
+        const models = Array.isArray(catalog.models) ? catalog.models : []
+        const rows = V3_FIELD_DEFS.map((def) => {
+          const field = def[0]
+          const label = def[1]
+          const type = def[2]
+          const value = form[field]
+          let input
+          if (type === 'select') {
+            input = h('select', { key: 'i', className: 'dshmem-num', value: value === undefined ? '' : String(value), onChange: (e) => setForm(Object.assign({}, form, { [field]: e.target.value })) }, def[3].map((opt) => h('option', { key: opt, value: opt }, opt)))
+          } else if (type === 'boolean') {
+            input = h('input', { key: 'i', type: 'checkbox', checked: value === true, onChange: (e) => { setForm(Object.assign({}, form, { [field]: e.target.checked })); void saveField(field, e.target.checked) } })
+          } else if (type === 'number') {
+            input = h('input', { key: 'i', className: 'dshmem-num', type: 'number', value: value === undefined || value === null ? '' : String(value), onChange: (e) => setForm(Object.assign({}, form, { [field]: e.target.value })) })
+          } else {
+            input = h('input', { key: 'i', className: 'dshmem-num', style: { width: '260px' }, value: value === undefined || value === null ? '' : String(value), list: field === 'memoryModelProvider' || field === 'captureModelProvider' ? 'v3-providers' : (field === 'memoryModel' || field === 'captureModel' ? 'v3-models' : undefined), onChange: (e) => setForm(Object.assign({}, form, { [field]: e.target.value })) })
+          }
+          return h('div', { key: field, className: 'dshmem-field', style: { marginBottom: '4px' } }, [
+            h('label', { key: 'l', style: { flex: '0 0 240px' } }, label),
+            input,
+            type === 'boolean' ? null : h('button', { key: 'b', className: 'dshmem-btn', disabled: busy, onClick: () => void saveField(field, type === 'number' ? Number(value) : value) }, '保存'),
+          ])
+        })
+        return h('div', null, [
+          h('datalist', { key: 'dlp', id: 'v3-providers' }, providers.map((p) => h('option', { key: typeof p === 'string' ? p : p.id, value: typeof p === 'string' ? p : p.id }))),
+          h('datalist', { key: 'dlm', id: 'v3-models' }, models.map((m) => h('option', { key: typeof m === 'string' ? m : (m.id || m.model), value: typeof m === 'string' ? m : (m.id || m.model) }))),
+          h('div', { className: 'dshmem-sec', key: 'model' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '模型（用户选择，不提供默认模型）')]),
+            h('div', { key: 'note', className: 'dshmem-meta' }, '未选择 provider/model 时不会运行 capture-extract 或 dream，也不会借用当前会话模型。档位初始建议 high。' + (providers.length > 0 ? ' 已发现 ' + providers.length + ' 个 provider。' : '')),
+          ]),
+          h('div', { className: 'dshmem-sec', key: 'fields' }, rows),
+          h('div', { className: 'dshmem-sec', key: 'data' }, [
+            h('header', { key: 'h' }, [h('h4', { key: 't' }, '数据与诊断')]),
+            h('div', { key: 'b', className: 'dshmem-bar' }, [
+              h('button', { key: 'd', className: 'dshmem-btn', disabled: busy, onClick: () => void runDoctor() }, '运行 doctor'),
+              h('button', { key: 'm', className: 'dshmem-btn', disabled: busy, onClick: () => void action('migration.run', { confirm: true }, async () => { ok('迁移请求已完成（见 doctor/概览）'); await loadOverview(); await loadSettings() }) }, '从 v2 迁移（需先退出所有其他 DSH 实例）'),
+              h('button', { key: 'ri', className: 'dshmem-btn', disabled: busy, onClick: () => void action('migration.run', { confirm: true, reimport: true }, async (data) => { ok('已重新导入 v2 差异' + (data && data.revision ? ' → 修订 ' + data.revision : '')); await loadOverview(); await loadSettings() }) }, '重新导入 v2 差异（v2-dirty 后）'),
+              h('button', { key: 's', className: 'dshmem-btn', disabled: busy, onClick: () => void action('maintenance.scan', {}, async (data) => { ok('维护扫描完成'); setDoctor({ maintenance: data }) }) }, '维护扫描'),
+            ]),
+            h('div', { key: 'exp', className: 'dshmem-bar' }, [
+              h('button', { key: 'e', className: 'dshmem-btn', disabled: busy, onClick: () => void doExport() }, '导出 format 2 bundle（下载）'),
+              h('span', { key: 'h', className: 'dshmem-meta' }, '导出包含四层内容与 revision；不含 current 指针、活动记录、令牌账本。'),
+            ]),
+            h('div', { key: 'imp', className: 'dshmem-sec' }, [
+              h('header', { key: 'h' }, [h('h4', { key: 't' }, '导入 bundle（v3 format 2 或 v2 format 1）')]),
+              h('div', { key: 'bar', className: 'dshmem-bar' }, [
+                h('input', { key: 'f', type: 'file', accept: '.json,application/json', onChange: async (e) => {
+                  const file = e.target.files && e.target.files[0]
+                  if (!file) return
+                  try { setImportName(file.name); setImportText(await file.text()); setImportPreview(null); ok('已读取 ' + file.name) } catch (err) { fail(err) }
+                } }),
+                h('span', { key: 'n', className: 'dshmem-meta' }, importName || '未选择文件'),
+              ]),
+              h('textarea', { key: 't', className: 'dshmem-num', style: { width: '100%', minHeight: '64px', boxSizing: 'border-box' }, placeholder: '或直接粘贴导出包 JSON…', value: importText, onChange: (e) => setImportText(e.target.value) }),
+              h('div', { key: 'b', className: 'dshmem-bar' }, [
+                h('button', { key: 'p', className: 'dshmem-btn', disabled: busy || importText.trim().length === 0, onClick: () => void doImportPreview() }, '预览导入'),
+                h('button', { key: 'a', className: 'dshmem-btn primary', disabled: busy || importText.trim().length === 0, onClick: () => void doImportApply() }, '确认导入（trust 降级为 untrusted，仅候选）'),
+              ]),
+              importPreview !== null ? h('pre', { key: 'pv', className: 'dshmem-detail', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '11px' } }, JSON.stringify(importPreview, null, 2).slice(0, 4000)) : null,
+            ]),
+            doctor !== null ? h('pre', { key: 'doc', className: 'dshmem-detail', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '11px' } }, JSON.stringify(doctor, null, 2)) : null,
+          ]),
+        ])
+      }
+
+      return h('div', { className: 'dshmem' }, [
+        h('div', { key: 'header', className: 'dshmem-bar' }, [
+          h('div', { key: 't', style: { fontWeight: 600 } }, '结构化记忆 v3'),
+          h('div', { key: 'tabs', className: 'dshmem-tabs' }, V3_TABS.map((item) => h('button', {
+            key: item[0],
+            className: 'dshmem-tab',
+            'data-on': tab === item[0] ? '1' : '0',
+            onClick: () => { setTab(item[0]); setSelected(null); setReview(null) },
+          }, item[1]))),
+        ]),
+        error.length > 0 ? h('div', { key: 'err', className: 'dshmem-err' }, error) : null,
+        notice.length > 0 ? h('div', { key: 'notice', className: 'dshmem-ok' }, notice) : null,
+        tab === 'overview' ? renderOverview() : tab === 'dreams' ? renderDreams() : tab === 'settings' ? renderSettings() : renderLayer(),
+        h('div', { key: 'foot', className: 'dshmem-meta' }, '四层内容存于 JSON 修订代，SQLite 只做可重建索引与控制面；梦境按 validator 规则自动/复核应用，可回滚。'),
+      ])
+    }
+
     // The summary render cannot await the bridge, so it renders its own loader.
     function MemorySummary() {
       const [text, setText] = react.useState('记忆库')
@@ -1809,7 +2400,38 @@ function destHint(value) {
 
     function RowConfig(slotProps) {
       const view = slotProps !== null && typeof slotProps === 'object' ? slotProps.view : undefined
-      return view === 'summary' ? h(MemorySummary) : h(MemoryPage)
+      const [mode, setMode] = react.useState('probing')
+      react.useEffect(() => {
+        if (view === 'summary') return undefined
+        let alive = true
+        let timer = null
+        const probe = (left) => {
+          fetch(V3_BRIDGE + '?view=bootstrap')
+            .then((res) => res.json().catch(() => null).then((json) => ({ ok: res.ok, json })))
+            .then(({ ok, json }) => {
+              if (!alive) return
+              if (ok && json && json.ok === true && typeof json.token === 'string') {
+                v3Csrf = json.token
+                setMode('v3')
+              } else if (left > 0) {
+                timer = setTimeout(() => probe(left - 1), 500)
+              } else {
+                setMode('v2')
+              }
+            })
+            .catch(() => {
+              if (!alive) return
+              if (left > 0) timer = setTimeout(() => probe(left - 1), 500)
+              else setMode('v2')
+            })
+        }
+        probe(3)
+        return () => { alive = false; if (timer !== null) clearTimeout(timer) }
+      }, [view])
+      if (view === 'summary') return h(MemorySummary)
+      if (mode === 'v3') return h(V3Panel)
+      if (mode === 'probing') return h('div', { className: 'dshmem' }, '加载记忆面板…')
+      return h(MemoryPage)
     }
 
     function apply(ctx) {

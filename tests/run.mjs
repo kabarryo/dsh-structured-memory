@@ -9,10 +9,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { registered } from './lib/harness.mjs'
 
 const here = fileURLToPath(new URL('./', import.meta.url))
-const files = (await readdir(here)).filter((name) => name.endsWith('.test.mjs')).sort()
+// Optional filters for parallel development: TEST_FILE=<substr> only imports
+// matching test files, TEST_FILTER=<substr> only executes matching case names.
+// Unset, behaviour is unchanged: every *.test.mjs runs.
+const fileFilter = process.env.TEST_FILE
+const caseFilter = process.env.TEST_FILTER
+const files = (await readdir(here))
+  .filter((name) => name.endsWith('.test.mjs'))
+  .filter((name) => fileFilter === undefined || fileFilter.length === 0 || name.includes(fileFilter))
+  .sort()
 for (const file of files) await import(pathToFileURL(join(here, file)).href)
 
-const cases = registered()
+const cases = registered().filter(({ name }) => caseFilter === undefined || caseFilter.length === 0 || name.includes(caseFilter))
 let passed = 0
 const failures = []
 

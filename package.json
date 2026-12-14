@@ -1,7 +1,7 @@
 {
   "name": "dsh-structured-memory",
-  "version": "2.22.0",
-  "description": "Persistent cross-session memory for DSH: user profile + global compact index (runtime-context injected) + on-demand session memories, FTS5 search, auto backup, export/import bundles with checksums and rollback, fork lineage, read-only memory for subagents, and a six-tab Plugins-page editor.",
+  "version": "3.0.0",
+  "description": "Four-layer cross-session memory for DSH (详细情报 L1 / 关键信息 L2 / 持续经验 L3 / 泛化能力 L4): compaction/explicit capture, deterministic evidence-gated dreams with human review, versioned JSON generations + node:sqlite coordination, revisioned FTS5 index, session-pinned 12 KiB layered injection, and a seven-tab editor.",
   "license": "MIT",
   "author": "kabarryo",
   "homepage": "https://github.com/kabarryo/dsh-structured-memory#readme",
@@ -14,12 +14,14 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --import ./tests/lib/register.mjs ./tests/run.mjs"
+    "test": "node --import ./tests/lib/register.mjs ./tests/run.mjs",
+    "eval": "node scripts/eval-v3.mjs"
   },
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./v3": "./src/plugin.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -27,12 +29,16 @@
     "client.js",
     "search-index.js",
     "skill.js",
+    "src",
+    "legacy",
+    "scripts",
+    "docs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.5"
   },
   "keywords": [
     "dsh",
@@ -40,7 +46,9 @@
     "plugin",
     "memory",
     "cross-session",
-    "fts5"
+    "four-layer",
+    "fts5",
+    "dreams"
   ],
   "dsh": {
     "bundle": {
@@ -64,9 +72,9 @@
     "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.1.7-rc.1 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": "^0.1.7-rc.1 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.7-rc.1 || ^0.2.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
     "@deepseek-ai/schemastery": "*",
     "react": "^18.2.0"
   },

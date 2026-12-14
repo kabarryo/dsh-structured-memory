@@ -1,0 +1,666 @@
+/**
+ * v3 coordination plane: the single source of truth for
+ *   - current_revision / current_generation pointers,
+ *   - one-time captureRequestId tokens,
+ *   - compaction capture cursor (idempotency ledger),
+ *   - shared activity / agent leases (idle detection across processes),
+ *   - dream jobs, cycles and usage accounting.
+ *
+ * Backed by Node's built-in `node:sqlite` (a hard requirement for v3; there is
+ * no silent fallback that would bring back lost updates). All writes that must
+ * be consistent use short `BEGIN IMMEDIATE` transactions; long model calls
+ * never hold one.
+ */
+
+import { randomUUID } from 'node:crypto'
+import { nowIso } from '../util.js'
+import { hashNormalizedText } from '../schema/privacy.js'
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'remember',
+  sessionId TEXT NOT NULL,
+  messageSeq INTEGER,
+  messageHash TEXT,
+  quoteHashes TEXT NOT NULL DEFAULT '[]',
+  messageText TEXT,
+  turn INTEGER,
+  issuedAt INTEGER NOT NULL,
+  expiresAt INTEGER NOT NULL,
+  usedAt INTEGER,
+  usedRevision INTEGER,
+  meta TEXT
+);
+CREATE TABLE IF NOT EXISTS compactions (
+  sessionId TEXT NOT NULL,
+  compactionId TEXT NOT NULL,
+  summarySeq INTEGER,
+  detailId TEXT,
+  capturedAt INTEGER NOT NULL,
+  PRIMARY KEY (sessionId, compactionId)
+);
+CREATE TABLE IF NOT EXISTS activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  kind TEXT,
+  pid INTEGER,
+  sessionId TEXT
+);
+CREATE INDEX IF NOT EXISTS activity_at ON activity(at);
+CREATE TABLE IF NOT EXISTS agent_leases (
+  id TEXT PRIMARY KEY,
+  holder TEXT NOT NULL,
+  pid INTEGER,
+  sessionId TEXT,
+  kind TEXT NOT NULL DEFAULT 'agent',
+  acquiredAt INTEGER NOT NULL,
+  expiresAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cycles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trigger TEXT NOT NULL,
+  startedAt INTEGER NOT NULL,
+  finishedAt INTEGER,
+  stages TEXT NOT NULL DEFAULT '[]',
+  outcome TEXT,
+  usage TEXT,
+  revision INTEGER,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  stage TEXT,
+  provider TEXT,
+  model TEXT,
+  inputTokens INTEGER NOT NULL DEFAULT 0,
+  outputTokens INTEGER NOT NULL DEFAULT 0,
+  cacheTokens INTEGER NOT NULL DEFAULT 0,
+  dreamId TEXT
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  stage TEXT,
+  status TEXT NOT NULL,
+  baseRevision INTEGER,
+  createdAt INTEGER NOT NULL,
+  updatedAt INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  maxAttempts INTEGER NOT NULL DEFAULT 3,
+  workerId TEXT,
+  leaseUntil INTEGER,
+  payload TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, createdAt);
+`
+
+export class CoordinationError extends Error {
+  constructor(code, message, details = {}) {
+    super(message)
+    this.name = 'CoordinationError'
+    this.code = code
+    this.details = details
+  }
+}
+
+export class TokenError extends CoordinationError {
+  constructor(message = 'captureRequestId is missing, expired, already used, or does not match this session/message', details = {}) {
+    super('not-user-request', message, details)
+    this.name = 'TokenError'
+  }
+}
+
+export class Coordination {
+  constructor(path, { now = () => Date.now(), DatabaseSyncImpl } = {}) {
+    this.path = path
+    this.now = now
+    this.db = null
+    this.DatabaseSyncImpl = DatabaseSyncImpl
+    this.depth = 0
+    this.closed = false
+  }
+
+  open() {
+    if (this.db !== null) return this
+    let DatabaseSync = this.DatabaseSyncImpl
+    if (DatabaseSync === undefined) {
+      try {
+        // Hard requirement: if node:sqlite is unavailable the caller must fail
+        // loudly (`coordinator-unavailable`) instead of degrading to a lock.
+        // eslint-disable-next-line global-require
+        const sqlite = requireNodeSqlite()
+        DatabaseSync = sqlite.DatabaseSync
+      } catch (error) {
+        throw new CoordinationError('coordinator-unavailable', `node:sqlite is required for structured-memory v3: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    try {
+      let db
+      try {
+        db = new DatabaseSync(this.path, { timeout: 15000 })
+      } catch {
+        db = new DatabaseSync(this.path)
+      }
+      this.db = db
+      this.db.exec('PRAGMA busy_timeout = 10000;')
+      // Switching the journal mode needs an exclusive lock and can briefly
+      // report SQLITE_BUSY even with busy_timeout. If another process already
+      // switched to WAL we just keep it; otherwise retry briefly.
+      const modeRow = this.db.prepare('PRAGMA journal_mode').get()
+      if (String(modeRow?.journal_mode ?? '').toLowerCase() !== 'wal') {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            this.db.exec('PRAGMA journal_mode = WAL;')
+            break
+          } catch (error) {
+            if (attempt >= 40 || !/locked|busy/i.test(String(error?.message ?? error))) throw error
+            sleepSync(25)
+          }
+        }
+      }
+      this.db.exec('PRAGMA synchronous = FULL;')
+      this.db.exec('PRAGMA foreign_keys = ON;')
+      for (let attempt = 0; ; attempt++) {
+        try {
+          this.db.exec(SCHEMA_SQL)
+          break
+        } catch (error) {
+          if (attempt >= 40 || !/locked|busy/i.test(String(error?.message ?? error))) throw error
+          sleepSync(25)
+        }
+      }
+    } catch (error) {
+      if (error instanceof CoordinationError) throw error
+      throw new CoordinationError('coordinator-unavailable', `cannot open coordination db ${this.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return this
+  }
+
+  close() {
+    if (this.db === null) return
+    try {
+      this.db.close()
+    } finally {
+      this.db = null
+      this.closed = true
+    }
+  }
+
+  // -------------------------------------------------------------- transactions
+
+  /**
+   * Run `fn` inside a short transaction. If already inside one, simply join it
+   * (the outermost caller owns commit/rollback).
+   */
+  transaction(fn) {
+    if (this.depth > 0) {
+      this.depth += 1
+      try {
+        return fn()
+      } finally {
+        this.depth -= 1
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    this.depth = 1
+    try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch { /* already rolled back */ }
+      throw error
+    } finally {
+      this.depth = 0
+    }
+  }
+
+  /**
+   * Async variant: the write transaction is held across short awaited file
+   * operations (fsync + rename + chmod) inside a commit. Long model calls must
+   * NEVER run inside this.
+   */
+  async transactionAsync(fn) {
+    if (this.depth > 0) {
+      this.depth += 1
+      try {
+        return await fn()
+      } finally {
+        this.depth -= 1
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    this.depth = 1
+    try {
+      const result = await fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch { /* already rolled back */ }
+      throw error
+    } finally {
+      this.depth = 0
+    }
+  }
+
+  // ---------------------------------------------------------------------- meta
+
+  getMeta(key, fallback = undefined) {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key)
+    if (row === undefined) return fallback
+    try {
+      return JSON.parse(row.value)
+    } catch {
+      return row.value
+    }
+  }
+
+  setMeta(key, value) {
+    this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify(value))
+  }
+
+  getCurrent() {
+    const revision = this.getMeta('current_revision', 0)
+    const generation = this.getMeta('current_generation', null)
+    return { revision: Number(revision) || 0, generation: generation === null || generation === undefined ? null : Number(generation) }
+  }
+
+  setCurrent(revision, generation = revision) {
+    this.setMeta('current_revision', Number(revision))
+    this.setMeta('current_generation', Number(generation))
+  }
+
+  // --------------------------------------------------------------------- tokens
+
+  /**
+   * Issue a one-time captureRequestId. `quoteHashes` are sha256 digests of the
+   * normalised candidate quotes (sentences / the explicit remembered text); the
+   * raw message is never stored in the ledger.
+   */
+  issueToken({
+    id = `cr_${randomUUID()}`,
+    kind = 'remember',
+    sessionId,
+    messageSeq = null,
+    messageHash = null,
+    quoteHashes = [],
+    messageText = null,
+    turn = null,
+    ttlMs = 30 * 60 * 1000,
+    meta = null,
+    now = this.now(),
+  }) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new CoordinationError('schema', 'issueToken requires sessionId')
+    }
+    const issuedAt = Number(now)
+    const expiresAt = issuedAt + Math.max(1, Number(ttlMs))
+    const hashes = [...new Set((quoteHashes ?? []).map((item) => String(item)).filter((item) => /^[0-9a-f]{64}$/.test(item)))]
+    // The message text is kept only until the token is consumed or expires
+    // (cleared on consume / purge), so a `quote` can be verified as a substring
+    // of the user's original message without persisting it in the memory store.
+    const keptText = typeof messageText === 'string' && messageText.length > 0 ? messageText.slice(0, 8000) : null
+    this.db.prepare(`INSERT INTO tokens (id, kind, sessionId, messageSeq, messageHash, quoteHashes, messageText, turn, issuedAt, expiresAt, meta)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, kind, sessionId, messageSeq, messageHash, JSON.stringify(hashes), keptText, turn, issuedAt, expiresAt, meta === null ? null : JSON.stringify(meta))
+    return { id, kind, sessionId, messageSeq, messageHash, quoteHashes: hashes, turn, issuedAt, expiresAt }
+  }
+
+  getToken(id) {
+    const row = this.db.prepare('SELECT * FROM tokens WHERE id = ?').get(String(id))
+    if (row === undefined) return null
+    return { ...row, quoteHashes: safeJson(row.quoteHashes, []) }
+  }
+
+  listTokens({ sessionId, since = 0 } = {}) {
+    const rows = sessionId === undefined
+      ? this.db.prepare('SELECT * FROM tokens WHERE issuedAt >= ? ORDER BY issuedAt DESC').all(Number(since))
+      : this.db.prepare('SELECT * FROM tokens WHERE sessionId = ? AND issuedAt >= ? ORDER BY issuedAt DESC').all(sessionId, Number(since))
+    return rows.map((row) => ({ ...row, quoteHashes: safeJson(row.quoteHashes, []) }))
+  }
+
+  /**
+   * Validate and consume a token. MUST run inside the same transaction that
+   * advances current_revision so consumption and commit are atomic.
+   *
+   * @param {string} id
+   * @param {{sessionId: string, quote?: string, messageSeq?: number, messageHash?: string, revision: number, now?: number}} binding
+   */
+  consumeToken(id, binding) {
+    if (typeof id !== 'string' || id.length === 0) throw new TokenError('captureRequestId is required')
+    const now = binding.now ?? this.now()
+    const row = this.getToken(id)
+    if (row === null) throw new TokenError('unknown captureRequestId')
+    if (row.usedAt !== null && row.usedAt !== undefined) throw new TokenError('captureRequestId was already used')
+    if (Number(row.expiresAt) <= Number(now)) throw new TokenError('captureRequestId has expired')
+    if (row.sessionId !== binding.sessionId) throw new TokenError('captureRequestId is bound to a different session')
+    let quoteOk = false
+    if (typeof binding.quote === 'string' && binding.quote.trim().length > 0) {
+      const quoteHash = hashNormalizedText(binding.quote)
+      if (row.messageHash !== null && row.messageHash === quoteHash) quoteOk = true
+      else if (Array.isArray(row.quoteHashes) && row.quoteHashes.includes(quoteHash)) quoteOk = true
+      else if (typeof row.messageText === 'string' && row.messageText.length > 0) {
+        const needle = String(binding.quote).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
+        const haystack = row.messageText.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
+        if (needle.length >= 2 && haystack.includes(needle)) quoteOk = true
+      }
+    }
+    const seqOk = Number.isInteger(binding.messageSeq) && Number.isInteger(row.messageSeq) && binding.messageSeq === row.messageSeq
+    const hashOk = typeof binding.messageHash === 'string' && row.messageHash !== null && binding.messageHash === row.messageHash
+    if (!quoteOk && !seqOk && !hashOk) {
+      throw new TokenError('remember must cite the bound user message (quote or messageSeq/messageHash)')
+    }
+    this.db.prepare('UPDATE tokens SET usedAt = ?, usedRevision = ?, messageText = NULL WHERE id = ? AND usedAt IS NULL')
+      .run(Number(now), Number(binding.revision), id)
+    return { id: row.id, kind: row.kind, sessionId: row.sessionId }
+  }
+
+  purgeExpiredTokens({ now = this.now(), keepUsedForMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+    this.db.prepare('UPDATE tokens SET messageText = NULL WHERE expiresAt < ?').run(Number(now))
+    this.db.prepare('DELETE FROM tokens WHERE expiresAt < ? AND (usedAt IS NULL OR usedAt < ?)').run(Number(now) - keepUsedForMs, Number(now))
+  }
+
+  /** Delete all one-time tokens (privacy purge). */
+  clearTokens() {
+    this.db.exec('DELETE FROM tokens')
+  }
+
+  // ------------------------------------------------------------ compaction cursor
+
+  hasCompaction(sessionId, compactionId) {
+    const row = this.db.prepare('SELECT 1 AS hit FROM compactions WHERE sessionId = ? AND compactionId = ?').get(sessionId, compactionId)
+    return row !== undefined
+  }
+
+  recordCompaction({ sessionId, compactionId, summarySeq = null, detailId = null, capturedAt = this.now() }) {
+    this.db.prepare(`INSERT INTO compactions (sessionId, compactionId, summarySeq, detailId, capturedAt)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(sessionId, compactionId) DO UPDATE SET summarySeq = excluded.summarySeq, detailId = excluded.detailId`)
+      .run(sessionId, compactionId, summarySeq, detailId, Number(capturedAt))
+  }
+
+  listCompactions(sessionId) {
+    return this.db.prepare('SELECT * FROM compactions WHERE sessionId = ? ORDER BY capturedAt ASC').all(sessionId)
+  }
+
+  getCaptureCursor(sessionId) {
+    const meta = this.getMeta(`capture_cursor:${sessionId}`, null)
+    return meta !== null && typeof meta === 'object' ? meta : { lastSeq: 0, lastCompactionId: null }
+  }
+
+  setCaptureCursor(sessionId, cursor) {
+    this.setMeta(`capture_cursor:${sessionId}`, cursor)
+  }
+
+  getDreamCursor() {
+    const cursor = this.getMeta('dream_cursor', null)
+    return cursor !== null && typeof cursor === 'object'
+      ? { processedDetailIds: [], processedKeyIds: [], processedExperienceIds: [], revision: 0, at: null, ...cursor }
+      : { processedDetailIds: [], processedKeyIds: [], processedExperienceIds: [], revision: 0, at: null }
+  }
+
+  setDreamCursor(cursor) {
+    this.setMeta('dream_cursor', cursor)
+  }
+
+  // ------------------------------------------------------------ activity / leases
+
+  touchActivity({ at = this.now(), kind = 'turn', pid = process.pid, sessionId = null } = {}) {
+    this.db.prepare('INSERT INTO activity (at, kind, pid, sessionId) VALUES (?, ?, ?, ?)').run(Number(at), kind, pid, sessionId)
+    // keep a bounded recent window; the oldest rows cannot affect idle decisions
+    this.db.prepare('DELETE FROM activity WHERE at < ?').run(Number(at) - 7 * 24 * 60 * 60 * 1000)
+  }
+
+  lastActivity({ excludePid = null } = {}) {
+    const row = excludePid === null
+      ? this.db.prepare('SELECT MAX(at) AS last FROM activity').get()
+      : this.db.prepare('SELECT MAX(at) AS last FROM activity WHERE pid != ?').get(excludePid)
+    return row?.last === undefined || row?.last === null ? 0 : Number(row.last)
+  }
+
+  acquireLease({ holder, kind = 'agent', sessionId = null, ttlMs = 60 * 1000, pid = process.pid, now = this.now() }) {
+    const id = `lease_${randomUUID()}`
+    this.db.prepare(`INSERT INTO agent_leases (id, holder, pid, sessionId, kind, acquiredAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, holder, pid, sessionId, kind, Number(now), Number(now) + Math.max(1000, Number(ttlMs)))
+    return { id, holder, kind, sessionId, pid, acquiredAt: Number(now), expiresAt: Number(now) + Math.max(1000, Number(ttlMs)) }
+  }
+
+  renewLease(id, { ttlMs = 60 * 1000, now = this.now() } = {}) {
+    this.db.prepare('UPDATE agent_leases SET expiresAt = ? WHERE id = ?').run(Number(now) + Math.max(1000, Number(ttlMs)), id)
+  }
+
+  releaseLease(id) {
+    this.db.prepare('DELETE FROM agent_leases WHERE id = ?').run(id)
+  }
+
+  activeLeases({ now = this.now(), kind = null } = {}) {
+    const rows = kind === null
+      ? this.db.prepare('SELECT * FROM agent_leases WHERE expiresAt > ?').all(Number(now))
+      : this.db.prepare('SELECT * FROM agent_leases WHERE expiresAt > ? AND kind = ?').all(Number(now), kind)
+    return rows
+  }
+
+  purgeExpiredLeases({ now = this.now() } = {}) {
+    this.db.prepare('DELETE FROM agent_leases WHERE expiresAt <= ?').run(Number(now))
+  }
+
+  // -------------------------------------------------------------- cycles / usage
+
+  recordCycle({ trigger = 'manual', startedAt, finishedAt = null, stages = [], outcome = null, usage = null, revision = null, error = null }) {
+    const info = this.db.prepare(`INSERT INTO cycles (trigger, startedAt, finishedAt, stages, outcome, usage, revision, error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(trigger, Number(startedAt), finishedAt === null ? null : Number(finishedAt), JSON.stringify(stages), outcome, usage === null ? null : JSON.stringify(usage), revision, error)
+    return Number(info.lastInsertRowid)
+  }
+
+  finishCycle(id, { finishedAt = this.now(), stages = [], outcome = null, usage = null, revision = null, error = null } = {}) {
+    this.db.prepare('UPDATE cycles SET finishedAt = ?, stages = ?, outcome = ?, usage = ?, revision = ?, error = ? WHERE id = ?')
+      .run(Number(finishedAt), JSON.stringify(stages), outcome, usage === null ? null : JSON.stringify(usage), revision, error, Number(id))
+  }
+
+  countCyclesSince(since, { trigger = null } = {}) {
+    const row = trigger === null
+      ? this.db.prepare('SELECT COUNT(*) AS n FROM cycles WHERE startedAt >= ?').get(Number(since))
+      : this.db.prepare('SELECT COUNT(*) AS n FROM cycles WHERE startedAt >= ? AND trigger = ?').get(Number(since), trigger)
+    return Number(row?.n ?? 0)
+  }
+
+  lastCycle() {
+    const row = this.db.prepare('SELECT * FROM cycles ORDER BY startedAt DESC LIMIT 1').get()
+    if (row === undefined) return null
+    return { ...row, stages: safeJson(row.stages, []), usage: row.usage === null ? null : safeJson(row.usage, null) }
+  }
+
+  addUsage({ at = this.now(), stage = null, provider = null, model = null, inputTokens = 0, outputTokens = 0, cacheTokens = 0, dreamId = null }) {
+    this.db.prepare(`INSERT INTO usage (at, stage, provider, model, inputTokens, outputTokens, cacheTokens, dreamId)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(Number(at), stage, provider, model, Math.max(0, Math.round(Number(inputTokens) || 0)), Math.max(0, Math.round(Number(outputTokens) || 0)), Math.max(0, Math.round(Number(cacheTokens) || 0)), dreamId)
+  }
+
+  usageSince(since) {
+    const row = this.db.prepare('SELECT COALESCE(SUM(inputTokens),0) AS inputTokens, COALESCE(SUM(outputTokens),0) AS outputTokens, COALESCE(SUM(cacheTokens),0) AS cacheTokens, COUNT(*) AS calls FROM usage WHERE at >= ?').get(Number(since))
+    return { inputTokens: Number(row?.inputTokens ?? 0), outputTokens: Number(row?.outputTokens ?? 0), cacheTokens: Number(row?.cacheTokens ?? 0), calls: Number(row?.calls ?? 0) }
+  }
+
+  // ----------------------------------------------------------------------- jobs
+
+  insertJob({ id, kind = 'dream', stage = null, status = 'queued', baseRevision = null, payload = null, maxAttempts = 3, now = this.now() }) {
+    const at = Number(now)
+    this.db.prepare(`INSERT INTO jobs (id, kind, stage, status, baseRevision, createdAt, updatedAt, attempts, maxAttempts, payload)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`)
+      .run(id, kind, stage, status, baseRevision, at, at, maxAttempts, payload === null ? null : JSON.stringify(payload))
+    return this.getJob(id)
+  }
+
+  rowToJob(row) {
+    if (row === undefined || row === null) return null
+    return { ...row, payload: row.payload === null ? null : safeJson(row.payload, null) }
+  }
+
+  getJob(id) {
+    return this.rowToJob(this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(String(id)))
+  }
+
+  listJobs({ status = null, kind = null, limit = 100 } = {}) {
+    let sql = 'SELECT * FROM jobs WHERE 1=1'
+    const params = []
+    if (status !== null) { sql += ' AND status = ?'; params.push(status) }
+    if (kind !== null) { sql += ' AND kind = ?'; params.push(kind) }
+    sql += ' ORDER BY createdAt DESC LIMIT ?'
+    params.push(Number(limit))
+    return this.db.prepare(sql).all(...params).map((row) => this.rowToJob(row))
+  }
+
+  updateJob(id, patch = {}) {
+    const allowed = ['status', 'stage', 'baseRevision', 'attempts', 'workerId', 'leaseUntil', 'payload', 'error', 'updatedAt']
+    const fields = []
+    const params = []
+    for (const [key, value] of Object.entries(patch)) {
+      if (!allowed.includes(key)) continue
+      fields.push(`${key} = ?`)
+      params.push(key === 'payload' ? JSON.stringify(value) : value)
+    }
+    if (fields.length === 0) return this.getJob(id)
+    params.push(String(id))
+    this.db.prepare(`UPDATE jobs SET ${fields.join(', ')} WHERE id = ?`).run(...params)
+    return this.getJob(id)
+  }
+
+  /** Atomically claim the oldest queued job; returns null when the queue is empty. */
+  claimNextJob({ workerId, leaseMs = 120000, now = this.now(), kind = null } = {}) {
+    return this.transaction(() => {
+      const row = kind === null
+        ? this.db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY createdAt ASC, id ASC LIMIT 1").get()
+        : this.db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND kind = ? ORDER BY createdAt ASC, id ASC LIMIT 1").get(kind)
+      if (row === undefined) return null
+      const job = this.rowToJob(row)
+      this.updateJob(job.id, {
+        status: 'running',
+        workerId: workerId ?? `worker_${process.pid}`,
+        leaseUntil: Number(now) + Number(leaseMs),
+        attempts: Number(job.attempts) + 1,
+        updatedAt: Number(now),
+        error: null,
+      })
+      return this.getJob(job.id)
+    })
+  }
+
+  /**
+   * Startup recovery: jobs left `running` after a process exit become queued
+   * again (up to maxAttempts) once their lease has expired. A restarted process
+   * also treats still-unexpired leases from dead pids as recoverable (the
+   * lease's holder is gone).
+   */
+  recoverInflightJobs({ now = this.now(), pidAlive = defaultPidAlive } = {}) {
+    return this.transaction(() => {
+      const rows = this.db.prepare("SELECT * FROM jobs WHERE status = 'running'").all()
+      let recovered = 0
+      for (const row of rows) {
+        const leaseLive = row.leaseUntil !== null && Number(row.leaseUntil) > Number(now)
+        const holderAlive = row.workerId !== null && String(row.workerId).startsWith(`worker_${process.pid}`)
+          ? pidAlive(Number(String(row.workerId).slice('worker_'.length)))
+          : true
+        if (leaseLive && holderAlive) continue
+        if (Number(row.attempts) >= Number(row.maxAttempts)) {
+          this.updateJob(row.id, { status: 'failed', error: row.error ?? 'recovered after repeated interruption', updatedAt: Number(now), workerId: null, leaseUntil: null })
+        } else {
+          this.updateJob(row.id, { status: 'queued', updatedAt: Number(now), workerId: null, leaseUntil: null })
+        }
+        recovered += 1
+      }
+      return recovered
+    })
+  }
+
+  /** Number of jobs in an active state (`queued` or `running`). */
+  activeJobCount() {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')").get()
+    return Number(row?.n ?? 0)
+  }
+
+  /** Clear job/cycle/usage/activity state for privacy purge or reset. */
+  clearRuntimeState() {
+    this.transaction(() => {
+      this.db.exec('DELETE FROM jobs')
+      this.db.exec('DELETE FROM cycles')
+      this.db.exec('DELETE FROM usage')
+      this.db.exec('DELETE FROM activity')
+      this.db.exec('DELETE FROM agent_leases')
+      this.db.exec('DELETE FROM compactions')
+      this.db.exec('DELETE FROM tokens')
+    })
+  }
+}
+
+function safeJson(text, fallback) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return fallback
+  }
+}
+
+function defaultPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+let nodeSqliteCache = null
+function requireNodeSqlite() {
+  if (nodeSqliteCache !== null) return nodeSqliteCache
+  // Synchronous import via process.getBuiltinModule when available; fall back to createRequire.
+  if (typeof process.getBuiltinModule === 'function') {
+    const mod = process.getBuiltinModule('node:sqlite')
+    if (mod !== undefined && mod !== null) {
+      nodeSqliteCache = mod
+      return mod
+    }
+  }
+  try {
+    const { createRequire } = getCreateRequire()
+    const mod = createRequire(import.meta.url)('node:sqlite')
+    if (mod !== undefined && mod !== null) {
+      nodeSqliteCache = mod
+      return mod
+    }
+  } catch { /* handled below */ }
+  throw new Error('node:sqlite builtin module is not available in this Node runtime')
+}
+
+let createRequireCache = null
+function getCreateRequire() {
+  if (createRequireCache !== null) return createRequireCache
+  // Dynamic import is async, so use a tiny synchronous shim through process.binding is not portable.
+  // Node >= 22 exposes createRequire from node:module; requiring node:module in ESM via getBuiltinModule.
+  if (typeof process.getBuiltinModule === 'function') {
+    createRequireCache = process.getBuiltinModule('node:module')
+    return createRequireCache
+  }
+  throw new Error('node:module is not available')
+}
+
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4))
+function sleepSync(ms) {
+  Atomics.wait(sleepBuffer, 0, 0, ms)
+}
+
+export { nowIso }

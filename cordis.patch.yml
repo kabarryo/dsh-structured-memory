@@ -4,6 +4,16 @@
     - id: dsh-structured-memory
       name: dsh-structured-memory
       config:
+        # v3 four-layer store. When an unmigrated v2 store exists, the plugin
+        # keeps running v2 until `/memory migrate --confirm` (or the page button)
+        # has moved the data, so the memory never goes blank before migration.
+        v3Enabled: true
+        # The memory model is ALWAYS chosen by the user (no default):
+        # memoryModelProvider: ""
+        # memoryModel: ""
+        # memoryModelReasoningEffort: high
+        # Autonomy: conservative | balanced (default) | autonomous
+        autoMode: balanced
         maxMemoriesPerSession: 1000
         injectLimit: 20
         maxInjectBytes: 8192

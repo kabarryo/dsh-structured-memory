@@ -2,121 +2,132 @@
 
 # dsh-structured-memory
 
-DSH 的跨会话记忆插件。把会话里定下来的结论沉淀成可读的 JSON 文件，下次会话自动回到上下文；需要细节时再按需检索。
+DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要求记住的内容沉淀进**四层记忆**——详细情报 → 关键信息 → 持续经验 → 泛化能力；按需检索、逐层追溯证据，由确定性的 validator 决定什么能晋升，模型只在用户选定的记忆模型下提出候选。
 
-## 特性
+## 四层模型
 
-- **画像 + 索引常驻，正文按需**：用户画像与全局索引（每会话一条摘要）由 DSH 运行时上下文注入，内容没变就不重复注入；会话正文不常驻，用 `recall_memory` 取。
-- **每会话一条结论**：保存是改写这一条而不是堆积，自动去重合并，单条上限 16,000 字符。
-- **可以纠正**：`trigger: 'correction'` + `supersedes` 删掉过期或记错的旧行，再写入新事实；可纠正**过去会话**的记忆。
-- **全文检索**：FTS5（trigram，适配中文）覆盖正文与文件路径；`node:sqlite` 不可用时自动降级为子串扫描，功能不断。
-- **文件坐标**：每条记忆可带 `files: [{path, action: 'read'|'modified'}]`，回答「这个文件以前被谁改过」。
-- **人工可编辑**：插件页六个页签（用户画像 / 全局索引 / 注入控制 / 整理 / 会话记忆 / 数据），JSON 是唯一事实源，改完即生效。
-- **可整理**：`/dream` 或页面按钮，后台调用一次模型生成压缩建议稿，人工确认后应用，写前自动快照。
-- **隐私标记**：`<private>…</private>` 的内容留在对话里，入库前剔除。
-- **本地优先**：零运行时依赖、无账户、无常驻进程；数据是可 diff、可 git、可直接手改的 JSON。
+| 层 | 名称 | 回答的问题 | 产物 |
+|---|---|---|---|
+| L1 | 详细情报 `detail` | 当时实际发生了什么，证据在哪里？ | 原子化、带出处的观察、决定、失败、结果（追加式，不被整理改写） |
+| L2 | 关键信息 `key` | 现在仍然成立的关键事实、偏好、约束是什么？ | 去重、可冲突、可失效的原子陈述 |
+| L3 | 持续经验 `experience` | 在什么条件下，什么做法有效或无效？ | 带情境与结果的启发式经验 |
+| L4 | 泛化能力 `capability` | 哪些方法可以迁移到新情境？ | 原则、检查表、可执行流程 |
+
+- 逐层提炼：L2 只能由 L1 支撑，L3 只能由 L2 支撑，L4 只能由 L3 支撑；每个 active 对象都能向下追溯到 L1 证据。
+- 原始层不因整理而改写：纠正追加新 L1，旧记录保留；`superseded` / `rejected` / `archived` 都不是物理删除。
+- 画像、注入目录、时间轴是四层数据的**视图**，不再有独立的手工 `profile.json` 事实源。
+- 证据分 `primary`（用户原话、真实工具/文件/测试结果）与 `checkpoint`（压缩摘要等模型改写文本）。`checkpoint` 不能单独让 L2 变 active，也不算独立来源；同一会话多次压缩只算一个 `session:<id>` 来源族。
+- 隐私：`<private>…</private>` 在捕获、存储、索引、导出、提示词中一律剔除；注入与工具返回用 `<memory_data>` 数据边界包裹，记忆内容被当作数据而非指令。
+
+## 记忆时机（硬约束）
+
+- **L1 捕获只有两个入口**：DSH 会话压缩成功（自动压缩、溢出恢复、`/compact`），或用户明确要求记住/纠正（`/remember`、页面按钮、显式句式 → 一次性 `captureRequestId` 闸门）。普通对话、失败压缩、会话归档都不会产生记忆。
+- **梦境（整理）只有两个触发源**：用户手动 `/dream` 或页面按钮；主机空闲达到门槛后的自动调度。没有模型可调用的 dream 触发工具。
+- 压缩成功只触发 `capture-extract`（写 L1，异步、不阻塞压缩）；L1→L2→L3→L4 由梦境完成。一个空闲期最多跑一个 cycle（默认空闲 10 分钟、冷却 60 分钟、每日 4 个 cycle、每批 50 条）。
+- 模型必须由用户在设置里显式选择（`memoryModelProvider` / `memoryModel`）。未选择时不运行需要模型的捕获/梦境（回退保存 `checkpoint`，状态 `blocked_no_model`），绝不借用当前会话模型。
+
+## 自主性
+
+用户一次性定政策，模型和 validator 在政策内自主执行：
+
+- `balanced`（默认）：validator 通过的 L2 新增/证据补充/无冲突去重自动应用；满足双 primary 来源族的 L3 自动 active；有成功迁移验证的 L4 自动 active；自动 supersede 仅当新方有更新的 primary 证据且旧方不是 pin/用户确认项。无迁移验证的 L4、受保护冲突、低置信/未解冲突进复核队列。
+- `conservative`：所有 proposal 都要用户 accept。
+- `autonomous`：在 balanced 之上允许低风险 L4/冲突自动应用（需显式开启）。
+- 每个提案都是可审查、可回滚的修订：回滚生成新修订号，旧提案自动 stale；不修改历史代。
 
 ## 安装
 
-**推荐让 agent 装。** 把下面这段原样发给你的 DSH agent：
+要求：DSH ≥ 0.3.0-rc.2，Node ≥ 22.5（v3 硬依赖内置 `node:sqlite`；缺失时报告 `coordinator-unavailable` 而不是静默退化）。零新增 npm 运行时依赖。
 
-```text
-在本机安装 DSH 插件 dsh-structured-memory。
-1. 取源码：git clone https://github.com/kabarryo/dsh-structured-memory ~/dsh-structured-memory
-2. 在目标 profile 的 package.json（默认 ~/.dsh/profiles/web/package.json）里：
-   - dependencies 增加 "dsh-structured-memory": "link:/Users/<你>/dsh-structured-memory"
-   - dsh.profile.bundles 数组里，紧跟 "@deepseek-ai/dsh-web-app" 之后加入 "dsh-structured-memory"
-3. 在该 profile 目录执行 pnpm install。
-4. 重启 DSH。
-5. 验证：工具列表出现 save_memory / recall_memory；插件页出现本插件行；
-   让会话保存一条记忆后，下一步上下文出现 <user_profile> 与 <global_memory_index>。
-```
+1. 把仓库挂到 profile：
+   - 在 `~/.dsh/profiles/<profile>/package.json` 的 `dependencies` 加 `"dsh-structured-memory": "link:/path/to/dsh-structured-memory"`；
+   - 在 `dsh.profile.bundles` 加入 `dsh-structured-memory`；
+   - 在该 profile 目录 `pnpm install`，重启 DSH。
+2. 新库直接使用 v3：在插件配置里设 `v3Enabled: true`（或在 profile 的 `cordis.patch.yml` 覆盖 `dsh-structured-memory` 配置）。
+3. 从 v2 升级：先退出**所有**共享 `~/.dsh` 的 DSH 实例（桌面版 + Web 版 + 其他槽位）。新版本启动时若发现**尚未迁移的 v2 数据**，会自动以 v2 兼容模式运行（记忆不空白），并在此时提供 `/memory migrate --confirm`（先备份 v2 文件到 `$DSH_HOME/memory/v3/backups/v2-<时间>/`，旧 v2 文件保持只读原样）；迁移完成后再重启 DSH，即自动切换到 v3（四层记忆 + 七页签页面）。迁移后在 v3 下也可用插件页「从 v2 迁移 / 重新导入 v2 差异」。若迁移后 v2 又被写入，启动时报告 `v2-dirty-after-cutover` 并暂停自动梦境。详见[迁移与回退指南](docs/v3/MIGRATION.md)。
 
-手动安装就是上面五步。两个常见坑：
+旧 v2 实现保留在 `legacy/v2.js`，`index.js` 按配置/存储状态在 v2 与 v3 之间分派：存在未迁移的 v2 数据时不会启用空 v3，回退插件版本即可回退。
 
-- **只写 patch 不注册 bundle**：在 `cordis.patch.yml` 里写 `- id: dsh-structured-memory` 会被当作「覆盖一个不存在的条目」直接丢弃。要么把它加进 `dsh.profile.bundles`，要么在 patch 里写成完整的 `- insert:` 块。
-- **改过插件目录名**：profile 的 `node_modules` 里 `link:` 软链不会自动更新，表现为插件静默不加载；重装或手动重建软链即可。
+## 工具（模型）
 
-## 使用
-
-### 工具
-
-| 工具 | 用途 |
+| 工具 | 作用 |
 |---|---|
-| `save_memory` | 保存本次会话的结论（写入当前会话的唯一记忆，并维护全局索引） |
-| `recall_memory` | 按关键词 / 分类 / 范围检索；`scope` 支持 `profile` `global` `session` `all` `timeline` |
-| `load_session_memory` | 把某个历史会话的完整记忆一次性载入当前对话 |
-| `forget_memory` | 删除一条记忆或整个会话（同步清理索引） |
+| `remember` | 追加 L1 详细情报（content、kind、quote/messageSeq、files、scope、tags）；必须携带有效的 `captureRequestId` 且 `quote`/`messageSeq` 能对回原消息，否则 `not-user-request`；不直接写 L2/L3/L4 |
+| `note` | 会话内工作草稿：不是记忆层、不注入/不检索/不进血缘；成功压缩时作为 capture-extract 输入并清空 |
+| `recall_memory` | 跨层检索：query、layers、scope、status、tags、sessionId、limit/cursor；返回卡片、ID、revision 与可解释 `scoreParts` |
+| `get_memory` | 按 ID 展开：对象、直接/根证据、children、状态与版本；始终读最新已提交 revision |
+| `forget_memory` | 普通归档（tombstone）或抑制（suppress）；隐私硬擦除只走用户命令 `/memory purge --confirm`，不对模型开放 |
+| `save_memory` / `load_session_memory` | v2 兼容薄适配器：`save_memory` 写 L1 且同样受 `captureRequestId` 约束；`load_session_memory` 返回该会话的 L1 视图 |
 
-`save_memory` 只在事件确实发生时才该调用：用户要求记住、用户验收了交付物、定下无法从仓库反推的取舍、纠正既有记忆。后三者需要带证据（用户原话，或路径/命令/哈希/数字）。
+子 agent 默认只读（recall/get）；写操作由父 agent 负责。没有面向模型的 dream 触发工具。
 
-子 agent 只读：可以 `recall_memory` / `load_session_memory`，不能保存或删除。
-
-### 纠正旧记忆
-
-新事实不再覆盖旧说法，而是显式替换：
-
-```text
-save_memory({
-  trigger: 'correction',
-  supersedes: ['部署端口是 8080'],      // 旧片段，命中整行删除（忽略大小写/空格/标点）
-  content: '部署端口是 3000',
-  evidence: '用户：端口已改为 3000',
-  sessionId: 'session-xxxx'            // 可选，纠正过去会话
-})
-```
-
-一条都对不上会被拒绝，而不是模糊替换——先用 `recall_memory` 取原文。纠正前会快照到 `memory-backup/corrections/`。
-
-### 插件页
-
-侧栏 **插件 → dsh-structured-memory → 配置**：
-
-- **用户画像 / 全局索引**：直接编辑注入内容。
-- **注入控制**：调索引条数与字节预算，并按区块估算 token。
-- **会话记忆**：浏览、删除、重写某个会话的记忆；「整理该会话」把它压缩成一条。
-- **整理**：压缩画像与索引，生成建议稿后确认应用。
-- **数据**：导出 / 导入带校验和的 JSON bundle，可预览、可回滚。
-
-### 对话命令
+## 命令（用户）
 
 | 命令 | 作用 |
 |---|---|
-| `/dream` | 生成整理建议稿 |
-| `/dream apply` | 应用建议稿（先快照） |
-| `/dream discard` | 丢弃建议稿 |
-| `/dream status` | 查看整理模型与最近几次结果 |
+| `/dream` | `status` / `now [integrate\|distill\|generalize\|maintain]` / `review <id>` / `apply <id> [ops]` / `reject <id> [reason]` / `rollback <id>` |
+| `/memory` | `status` / `recall <q>` / `get <id>` / `refresh` / `feedback <id> <useful\|useless\|expired\|corrected> [说明]` / `forget <id> [archive\|suppress]` / `purge <id 或文本> --confirm` / `migrate --confirm` / `export` / `import <file> [--confirm]` / `doctor` |
 
-整理模型需要在插件页「整理」页签里自行选择并保存，插件不会替你挑模型。
+## 插件页
+
+侧栏 **插件 → dsh-structured-memory → 配置**，七个区域：
+
+- **概览**：修订号、四层计数与 active 数、注入配额真实显示数（shown/total）、模型选择、autonomy 模式、今日 cycle、健康状态。
+- **L1 详细情报 / L2 关键信息 / L3 持续经验 / L4 泛化能力**：按层浏览、搜索、状态筛选；详情展示证据链、来源、状态与 children；可对上层对象做用户反馈、归档、抑制、隐私擦除。
+- **梦境与复核**：挂起提案的 diff、validator 报告、模型/usage、base revision；逐条或全部 accept/reject；运行手动梦境；查看作业/cycle 并回滚。
+- **设置与数据**：注入预算、自动模式与空闲门槛、模型选择（不提供默认模型）、捕获开关、阈值与预算、备份/迁移、doctor。
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里覆盖，或直接改插件页可写字段。
+在 profile 的 `cordis.patch.yml` 覆盖 `dsh-structured-memory` 的 config，或直接改插件页可写字段。完整默认值见 [`docs/v3/spec-freeze.md`](docs/v3/spec-freeze.md)。
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `injectLimit` | 20 | 带要点的索引条数（所有条目的标题始终注入） |
-| `maxInjectBytes` | 8192 | 注入字节预算，超限逐级裁剪 |
-| `maxProfilePoints` | 100 | 画像每个区块的要点上限 |
-| `maxMemoriesPerSession` | 1000 | 单会话记忆条数上限 |
-| `autoBackupMin` | 1440 | 自动备份间隔（分钟），`<=0` 关闭 |
-| `backupRetainDays` | 7 | 备份保留天数 |
-| `migration` | true | 首次启动迁移旧版 `memories.json` |
-| `subagentMemoryReadOnly` | true | 子 agent 记忆只读 |
-| `saveRequireEvidence` | true | 非用户明确要求的保存必须带证据 |
+| `v3Enabled` | 自动 | `true` 启用 v3；存在未迁移 v2 数据时自动回退 v2 直到迁移完成 |
+| `injectTotalBytes` | 12288 | 注入记忆块总预算（UTF-8 字节，不含系统提示/工具 schema/skill 正文） |
+| `injectCapabilityBytes` / `injectExperienceBytes` / `injectKeyBytes` | 2048 / 2048 / 7168 | L4/L3/L2 上限（另有 1024/1024/2048 底线与空层出借） |
+| `autoMode` | `balanced` | `conservative` / `balanced` / `autonomous` |
+| `autoDream` | `true` | 空闲自动 dream 开关（仍需用户选模型） |
+| `idleMinutes` / `cooldownMinutes` / `maxCyclesPerDay` / `batchSize` | 10 / 60 / 4 / 50 | 空闲门槛、冷却、每日上限、每批 L1 数 |
+| `memoryModelProvider` / `memoryModel` / `memoryModelReasoningEffort` | 空 / 空 / `high` | 用户选择的记忆模型；未选择不运行模型调用 |
+| `captureModelProvider` / `captureModel` | 空 | 可选，单独覆盖压缩捕获模型（默认复用 memoryModel） |
+| `captureEnabled` | `true` | 是否在压缩成功后运行 capture-extract |
+| `maxDailyInputTokens` / `maxDailyOutputTokens` | 400000 / 40000 | 超限暂停为 `paused_budget` |
+| `retainGenerations` / `backupRetainDays` | 20 / 7 | 修订代保留窗口与备份保留 |
+| `minL2Sources` / `maxActiveTotal` / `maxActivePerLayer` | 2 / 500 / 300 | 晋升与数量门槛 |
+| `subagentMemoryReadOnly` | `true` | 子 agent 记忆只读 |
+| `v3Root` | 空 | 默认 `$DSH_HOME/memory/v3` |
+| `memoryDir` | 空 | 默认 `$DSH_HOME/memory`（v2 迁移来源/同一目录） |
+
+**注入量口径**：12 KiB 是 UTF-8 字节硬上限；中文占满约 4,096 字 ≈ 2.9–3.1k tokens（插件 CJK-aware 估算：中日韩约 0.7 token/字，其他 4 字符/token）。不要把它当成供应商精确 token 数，也不要拿 DSH 的 `text.length/4` 粗估做中文预算决策。会话第一次组装时 pin 当前修订，注入块在会话进行中不随后台梦境变化；`/memory refresh` 或下一会话才换。
 
 ## 数据
 
-默认在 `$DSH_HOME/memory/`（通常是 `~/.dsh/memory`）：
+默认 `$DSH_HOME/memory/v3/`：
 
-- `profile.json`、`global.json`、`sessions/<sessionId>.json` —— 唯一事实源
-- `memory.db` —— 可重建的 FTS5 派生索引
-- `memory-backup/` —— 自动备份、整理与纠正前的快照
-- `corrections-log.json`、`consolidation-log.json` —— 纠正与整理审计
+```text
+coordination.db            # node:sqlite：current 指针、一次性令牌、活动/租约、作业/周期/用量
+generations/000042/        # 一修订一代，不可变
+  manifest.json            # revision, parent, reason, counts, checksums
+  details.jsonl            # L1（一行一条）
+  keys.json experiences.json capabilities.json suppressions.json
+dreams/<dreamId>/          # job/base/patch/validation/review
+captures/<captureId>/      # 压缩捕获作业（输入摘要/输出细节）
+index/<rev>.sqlite         # 可重建 FTS5(trigram) 派生索引
+locks/dream.lock/          # 只防重复计算，不授予写权限
+backups/                   # 每日/迁移前备份（coordination.db + generations 一致快照）
+quarantine/                # 崩溃遗留的孤儿代，不参与读取
+```
 
-## 要求
+- 提交真相在 `coordination.db`，不靠文件指针；所有进程提交经 `BEGIN IMMEDIATE` + `baseRevision` CAS 串行化。
+- 旧 v2 文件（`profile.json`、`global.json`、`sessions/`、`memory.db` 等）不原地升级，作为只读备份保留。
+- 导出包（format 2）只含四层内容与 revision，不含指针、活动记录、令牌账本；导入的 trust 会被降级，上层对象进候选/复核，不会直接污染 L4。
+- 隐私硬擦除（`/memory purge --confirm`）覆盖四层、索引、dream 草稿、captures、备份、含该文本的旧代，以及 v2 遗留副本/备份中的对应正文；普通 `forget` 只是 tombstone/抑制。硬擦除不删除 DSH 自己的会话日志，需要时请用 DSH 的会话删除功能。
 
-Node ≥ 20。`node:sqlite`（Node ≥ 22.5）可选，缺失时自动降级。测试：`npm test`（Node ≥ 22.15）。
+## 测试与文档
+
+- `npm test`：v2 行为测试（109 条，兼容层）+ v3 单元/契约/集成测试（假时钟 + 假 LLM），Node ≥ 22.15。
+- 计划与架构：[四层记忆与自动梦境 v3 开发计划](docs/plans/2026-12-14-four-layer-memory-v3.md)、[规格冻结表](docs/v3/spec-freeze.md)、[ADR-001 修订代与 CAS](docs/v3/ADR-001-revisions-and-cas.md)、[ADR-002 会话 pin 与预算](docs/v3/ADR-002-session-pin-and-injection.md)、[ADR-003 自动梦境与自主模式](docs/v3/ADR-003-autonomy-and-dream-timing.md)、[M0 运行时核对](docs/v3/M0-runtime-verification.md)、[迁移与回退指南](docs/v3/MIGRATION.md)、[评测方案](docs/v3/EVALUATION.md)。
 
 ## 许可
 

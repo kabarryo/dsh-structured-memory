@@ -31,4 +31,28 @@
 | `timeline.test.mjs` | 窗口取整、锚点缺失、孤儿会话、`scope=timeline` 路由 |
 | `contracts.test.mjs` | 模块可加载、单条制合并 |
 
-**P0 状态**：注入契约、单条制、会话桥、导出导入四套已完成，并逐套做过「改坏实现 → 测试变红」的变异验证。剩 jsdom 数据页交互（需要 devDependency，暂缓）。
+**P0 状态（v2.22 时期）**：注入契约、单条制、会话桥、导出导入四套已完成，并逐套做过「改坏实现 → 测试变红」的变异验证。剩 jsdom 数据页交互（需要 devDependency，暂缓）。
+
+## v3.0.0 新增（四层记忆）
+
+v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口执行
+（`TEST_FILE=v3-retrieval npm test` 可按文件名过滤，`TEST_FILTER=<substr>` 可按用例名过滤）。
+全部用临时目录，**不碰 `~/.dsh/memory`**；跨进程测试用子进程 `node --input-type=module`。
+
+| 文件 | 覆盖 |
+|---|---|
+| `v3-store.test.mjs` | 修订代提交/校验和、CAS stale、L1 不可变、token 一次性/绑定/子串 quote、崩溃窗口（发布未 COMMIT 孤儿隔离）、回滚生成新修订、保留窗口、备份/恢复、checksum 损坏、`node:sqlite` 缺失、两子进程并发无丢更新 |
+| `v3-retrieval.test.mjs` | 共享 filter（SQL vs JS 一致）、版本化 FTS5 索引重建（另一 Repository 写后可见）、sessionId/层/scope 过滤回归、33 点真实画像去重 33/33、12 KiB 软配额/空层出借/整对象裁剪、会话 pin 稳定、recall/get 最新修订、`<memory_data>` 转义 |
+| `v3-dream-core.test.mjs` | patch 形状/严格字段、证据门槛（checkpoint/来源族/legacy-profile）、冲突/supersede 保护、merge、锚点、语义支撑、预算、私密、`userAccept`、suppression 软拒绝、tombstone 不复生、policy 三模式、prompt 数据边界 |
+| `v3-dream-runner.test.mjs` | 作业/工件、dream.lock 进程间互斥、scheduler 空闲/租约/冷却/日上限/一次空闲一 cycle、stage 输入与游标、假 LLM 全链、conservative/partial accept、stale accept、rollback、缺模型/预算、恢复重排、并发 runner、parse/validation 失败不推进游标、suppression 全抑制 no-op |
+| `v3-capture.test.mjs` | 成功/失败压缩事件配对、quote 子串+messageSeq 校验、assistant/note/summary/injection 永不 primary、`compactionId` 幂等、模型失败/超预算回退 checkpoint（无 rawOutput）、shadowed 消息上限、catch-up（sessionQuery / sessionPersistence / unavailable）、显式意图词表与 token、suppression 过滤 |
+| `v3-dsh-events.test.mjs` | 假宿主事件契约：`session/event` 不阻塞压缩、失败不捕获、真实用户消息判定、agent lease、turn-stopping 仅记活动、`systemPrompt.context` 快照/pin、真实 capture 集成 |
+| `v3-migration.test.mjs` | 22 会话/33 画像点/22 summary/2 correction 全量对账、确定性 ID、迁移前备份、幂等、dirty→reimport、失败不前移、v2 export 导入、export→import 往返、篡改/私密拒绝、trust 降级、ID 重映射、无 active L4 |
+| `v3-lifecycle.test.mjs` | 用户反馈 → L1 + verified/contested/expired/corrected；forget archive/suppress + cascade；suppression 阻断捕获与 dream 重抽取；隐私硬擦除无残留（当前代/历史代/索引/dreams/captures/备份/协调面/legacy v2 目录）；maintenance 只读 |
+| `v3-bridge.test.mjs` | loopback/Host/Origin/CSRF/Content-Type 鉴权矩阵、bootstrap、overview/list/get/dreams/review/settings/doctor、remember/purge confirm/dream/accept/reject/feedback/forget/refresh/settings.save/rollback/migration/reimport/export/import preview+apply、tampered bundle 拒绝 |
+| `v3-tools.test.mjs` | 工具面只有 canonical 7 个（无 dream 触发工具）、remember 令牌闸门（缺失/过期/重放/跨 session/错 quote/部分 quote）、note 草稿非记忆层、recall/get 过滤与血缘、forget、save/load 兼容、子 agent 只读 |
+| `v3-plugin.test.mjs` | v2/v3 分派矩阵、未迁移 v2 + `v3Enabled` 保持 v2 并暴露 `/memory migrate --confirm`、迁移后重启自动 v3、插件接线（tools/commands/contexts/bridge/listeners）、`/dream` 与 `/memory` 命令、自然语言记住 → token → remember 写 primary L1 |
+| `v3-e2e.test.mjs` | 真实模块 + 假 LLM + 模拟时钟：capture → idle dream（balanced）零确认 auto L2/L3、L4 复核→accept→recall/注入；conservative 逐阶段 pending→accept；stale accept；缺模型/超预算/坏输出不写不推进游标 |
+| `v3-skill.test.mjs` | v3 skill 覆盖四层/工具/令牌闸门/数据边界/无 dream 工具；注册与降级 |
+
+合计 304 条（109 条 v2 兼容 + 195 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

@@ -1,0 +1,228 @@
+/**
+ * v3 plugin entry tests: v2/v3 mode dispatch, host wiring (tools, commands,
+ * context injection, bridge route, event listeners), command handlers, the
+ * captureRequestId natural-language token path through plugin runtime, and the
+ * public status/doctor surfaces.
+ */
+
+import { test, assert, assertEqual } from './lib/harness.mjs'
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply, shouldUseV3, v3StorePresent, v2DataPresent } from '../index.js'
+import { apply as applyV3 } from '../src/plugin.js'
+import { normalizeConfig } from '../src/config.js'
+import { openRepository } from '../src/store/repository.js'
+import { makeDetail } from '../src/schema/layers.js'
+
+function fakePluginCtx({ services = {} } = {}) {
+  const tools = {}
+  const routes = []
+  const contexts = []
+  const commands = {}
+  const listeners = {}
+  const disposers = []
+  const webCtx = {
+    webServer: { register(route) { routes.push(route); return () => {} } },
+    commands: { register(definition) { commands[definition.name] = definition; return () => {} } },
+    get: (key) => services[key],
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+  }
+  const ctx = {
+    tools: { register: (definition) => { tools[definition.name] = definition; return () => {} } },
+    systemPrompt: { context: (entry) => { contexts.push(entry); return () => {} } },
+    on: (name, handler) => { listeners[name] = handler; return () => {} },
+    inject: (_deps, callback) => { callback(webCtx) },
+    get: (key) => services[key],
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+  }
+  return { ctx, tools, routes, contexts, commands, listeners, disposers, services }
+}
+
+async function tempDir() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsm-v3-plugin-'))
+  return { dir, dispose: () => rm(dir, { recursive: true, force: true }) }
+}
+
+async function commitOneDetail(dir) {
+  const config = normalizeConfig({ memoryDir: dir })
+  const repo = await openRepository({ config })
+  try {
+    const detail = makeDetail({
+      title: '端口固定', content: '端口固定为 3080', kind: 'decision', quote: '端口固定为 3080',
+      evidenceGrade: 'primary', source: { actor: 'user', sessionId: 's1', seq: 1, at: new Date().toISOString() },
+      scope: { level: 'global' }, tags: [],
+    }, { generatedBy: { kind: 'agent', sessionId: 's1', dreamId: null } })
+    await repo.commit((draft) => { draft.details.push(detail) }, { reason: 'seed' })
+  } finally {
+    repo.close()
+  }
+}
+
+test('v3 plugin: shouldUseV3 dispatch keeps v2 until migration, enables v3 for fresh/migrated stores', async () => {
+  const tmp = await tempDir()
+  try {
+    // fresh directory: no data
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir }), false)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), true)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: false }), false)
+
+    // v2 data only: v3 must NOT activate on top of an unmigrated v2 store
+    await mkdir(join(tmp.dir, 'sessions'), { recursive: true })
+    await writeFile(join(tmp.dir, 'profile.json'), JSON.stringify({ version: 1, sections: { identity: [] } }))
+    assertEqual(v2DataPresent({ memoryDir: tmp.dir }), true)
+    assertEqual(v3StorePresent({ memoryDir: tmp.dir }), false)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), false)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir }), false)
+
+    // migrated v3 store present → v3 is used automatically (unless explicitly disabled)
+    await commitOneDetail(tmp.dir)
+    assertEqual(v3StorePresent({ memoryDir: tmp.dir }), true)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir }), true)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: true }), true)
+    assertEqual(shouldUseV3({ memoryDir: tmp.dir, v3Enabled: false }), false)
+  } finally {
+    await tmp.dispose()
+  }
+})
+
+test('v3 plugin: apply wires tools, commands, injection contexts, bridge route and event listeners', async () => {
+  const tmp = await tempDir()
+  const fake = fakePluginCtx()
+  try {
+    const runtime = applyV3(fake.ctx, { memoryDir: tmp.dir, v3Enabled: true })
+    await runtime.initialized
+    assertEqual(Object.keys(fake.tools).sort(), ['forget_memory', 'get_memory', 'load_session_memory', 'note', 'recall_memory', 'remember', 'save_memory'])
+    assert(fake.routes.some((route) => route.path === '/api/dsh-structured-memory-v3'), 'v3 bridge route must be registered')
+    assert(fake.commands.dream !== undefined && fake.commands.memory !== undefined, 'both commands must be registered')
+    assert(fake.contexts.some((entry) => entry.name === 'dsh-structured-memory'), 'memory injection context registered')
+    assert(fake.contexts.some((entry) => entry.name === 'dsh-structured-memory-capture'), 'capture token context registered')
+    for (const eventName of ['session/event', 'agent/status', 'agent/turn-stopping']) {
+      assert(typeof fake.listeners[eventName] === 'function', `listener ${eventName} must be installed`)
+    }
+
+    const status = await runtime.inspectStatus()
+    assertEqual(status.revision, 0)
+    assertEqual(status.model, null)
+    assertEqual(status.injection.metrics.usedBytes, 0)
+    const doctor = await runtime.doctor()
+    assertEqual(doctor.ok, true)
+    assertEqual(doctor.invariants.ok, true)
+
+    // /memory status + /dream status reflect the empty v3 store and "no model chosen"
+    const agent = { id: 's1', session: { header: { cwd: '/tmp/project' } } }
+    const memStatus = await fake.commands.memory.handler({ rawInput: 'status', agent })
+    assertEqual(memStatus.kind, 'success')
+    assert(memStatus.text.includes('结构化记忆 v3') && memStatus.text.includes('修订 0'))
+    assert(memStatus.text.includes('未选择'), 'must say no memory model is selected')
+    const dreamStatus = await fake.commands.dream.handler({ rawInput: 'status', agent })
+    assertEqual(dreamStatus.kind, 'success')
+    assert(dreamStatus.text.includes('梦境状态') && dreamStatus.text.includes('未选择'))
+    const dreamNow = await fake.commands.dream.handler({ rawInput: 'now', agent })
+    assertEqual(dreamNow.kind, 'error')
+    assert(String(dreamNow.text).includes('未配置记忆模型'))
+    const recall = await fake.commands.memory.handler({ rawInput: 'recall 端口', agent })
+    assertEqual(recall.kind, 'success')
+    assert(String(recall.text).includes('无命中'))
+
+    // natural-language explicit remember → one-time captureRequestId → remember tool writes primary L1
+    const text = '请记住：端口固定为 3080，以后都这样'
+    const token = await runtime.handleUserMessage({ sessionId: 's1', text, seq: 8, turn: 1 })
+    assert(token !== null && token.id.startsWith('cr_'), 'token must be issued for an explicit remember request')
+    const contextText = runtime.captureContextText('s1')
+    assert(contextText.includes(token.id), 'capture token must be exposed via the temporary runtime context')
+    const write = await fake.tools.remember.execute({
+      content: '端口固定为 3080', kind: 'decision', quote: '端口固定为 3080', captureRequestId: token.id,
+    }, { agent })
+    assertEqual(write.ok, true)
+    assertEqual(write.layer, 'detail')
+    assertEqual(write.evidenceGrade, 'primary')
+    assertEqual(runtime.captureContextText('s1'), '', 'a used token must disappear from the temporary context')
+    const current = await runtime.repo.readCurrent()
+    assertEqual(current.store.details.length, 1)
+    assertEqual(current.store.details[0].source.sessionId, 's1')
+    assertEqual(current.store.keys.length, 0, 'remember must not write L2-L4 directly')
+
+    // a message that is not an explicit remember request issues no token
+    assertEqual(await runtime.handleUserMessage({ sessionId: 's1', text: '你还记得端口是多少吗？', seq: 9, turn: 2 }), null)
+  } finally {
+    try { fake.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
+    await tmp.dispose()
+  }
+})
+
+test('v3 plugin: index apply dispatches to v3 for fresh stores and keeps v2 for legacy stores', async () => {
+  const tmpV3 = await tempDir()
+  const tmpV2 = await tempDir()
+  const fakeV3 = fakePluginCtx()
+  const fakeV2 = fakePluginCtx()
+  try {
+    const runtime = apply(fakeV3.ctx, { memoryDir: tmpV3.dir, v3Enabled: true })
+    await runtime.initialized
+    assert(fakeV3.tools.remember !== undefined && fakeV3.tools.note !== undefined, 'v3 surface must be mounted')
+    assert(fakeV3.routes.some((route) => route.path === '/api/dsh-structured-memory-v3'), 'v3 bridge must be mounted')
+    assert(!fakeV3.routes.some((route) => route.path === '/api/dsh-structured-memory-store'), 'v3 mount must not register the legacy v2 store bridge')
+
+    apply(fakeV2.ctx, { memoryDir: tmpV2.dir })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert(fakeV2.tools.save_memory !== undefined && fakeV2.tools.recall_memory !== undefined, 'legacy v2 surface must be mounted')
+    assert(fakeV2.tools.note === undefined && fakeV2.tools.remember === undefined, 'v2 mount must not mount v3-only tools')
+    assert(fakeV2.routes.some((route) => route.path === '/api/dsh-structured-memory-store'), 'v2 legacy bridge must be mounted')
+    assert(!fakeV2.routes.some((route) => route.path === '/api/dsh-structured-memory-v3'), 'v2 mount must not register the v3 bridge')
+  } finally {
+    try { fakeV3.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await tmpV3.dispose()
+    await tmpV2.dispose()
+  }
+})
+
+test('v3 plugin: unmigrated v2 store with v3Enabled keeps v2 running, exposes /memory migrate, then switches to v3 after restart', async () => {
+  const tmp = await tempDir()
+  const fakeV2 = fakePluginCtx()
+  const fakeAfter = fakePluginCtx()
+  try {
+    const profile = { version: 1, updatedAt: 1800000000000, sections: { identity: ['Ryo 测试用户'], work: ['负责实践教学'], personal: [], technical: [], style: [] } }
+    const profileText = JSON.stringify(profile, null, 2)
+    await writeFile(join(tmp.dir, 'profile.json'), profileText)
+    await writeFile(join(tmp.dir, 'global.json'), '[]\n')
+
+    // v3Enabled true but v2 data unmigrated → v2 rollback is mounted
+    apply(fakeV2.ctx, { memoryDir: tmp.dir, v3Enabled: true })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert(fakeV2.tools.save_memory !== undefined, 'legacy tools should be active in the fallback state')
+    assert(fakeV2.tools.remember === undefined, 'v3 tools must not mount before migration')
+    assert(fakeV2.commands.memory !== undefined, 'the /memory migration helper must be registered in v2 fallback mode')
+
+    const status = await fakeV2.commands.memory.handler({ rawInput: 'status', agent: { id: 's1' } })
+    assertEqual(status.kind, 'success')
+    assert(String(status.text).includes('v2 兼容模式'))
+    const noConfirm = await fakeV2.commands.memory.handler({ rawInput: 'migrate', agent: { id: 's1' } })
+    assertEqual(noConfirm.kind, 'error')
+    assert(String(noConfirm.text).includes('--confirm'))
+    assertEqual(v3StorePresent({ memoryDir: tmp.dir }), false, 'no migration without confirmation')
+
+    const migrated = await fakeV2.commands.memory.handler({ rawInput: 'migrate --confirm', agent: { id: 's1' } })
+    assertEqual(migrated.kind, 'success')
+    assert(String(migrated.text).includes('迁移完成'))
+    assertEqual(v3StorePresent({ memoryDir: tmp.dir }), true)
+    assertEqual(await (await import('node:fs/promises')).readFile(join(tmp.dir, 'profile.json'), 'utf8'), profileText, 'v2 files must stay untouched')
+
+    // next start: v3 auto-enabled (migrated store present), v3 tools + commands + bridge mounted
+    const runtime = apply(fakeAfter.ctx, { memoryDir: tmp.dir, v3Enabled: true })
+    await runtime.initialized
+    assert(fakeAfter.tools.remember !== undefined && fakeAfter.tools.note !== undefined, 'v3 tools should mount after migration')
+    assert(fakeAfter.commands.dream !== undefined && fakeAfter.commands.memory !== undefined)
+    const current = await runtime.repo.readCurrent()
+    assertEqual(current.revision, 1)
+    assert(current.store.keys.filter((k) => k.status === 'active' && k.kind === 'profile').length >= 2, 'migrated profile keys must be active L2')
+    const doctor = await runtime.doctor()
+    assertEqual(doctor.ok, true)
+    assertEqual(doctor.dirtyV2.dirty, false)
+  } finally {
+    try { fakeV2.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
+    try { fakeAfter.disposers.forEach((dispose) => { try { dispose() } catch { /* */ } }) } catch { /* */ }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await tmp.dispose()
+  }
+})
