@@ -4,7 +4,7 @@
 
 DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要求记住的内容沉淀进**四层记忆**——详细情报 → 关键信息 → 持续经验 → 泛化能力；按需检索、逐层追溯证据，由确定性的 validator 决定什么能晋升，模型只在用户选定的记忆模型下提出候选。
 
-> **状态（2026-12-15，HEAD `f35764e`）**：v3 功能主体已实现，**v3.0.0 尚未发布**。整改轮 B1–B5 已提交并通过回归（存储/迁移、隐私/注入/入口、证据与复核、捕获/调度、操作员入口与 UI/诊断；均待 B6 独立验收）：`npm test` **490/490**、`npm run audit:wiring` **0**。B6 的真实宿主 live smoke 与真实模型 eval 尚未执行。逐项状态见[整改计划](docs/plans/2026-12-15-v3-audit-remediation.md)；本文档只按已提交代码更新。
+> **状态（2026-12-15，末轮）**：v3 功能主体已实现，**v3.0.0 尚未发布**。整改轮 B1–B5 已提交并通过独立 `verify-final` 公开入口验收（存储/迁移、隐私/注入/入口、证据与复核、捕获/调度、操作员入口与 UI/诊断）；隔离真实 DSH rc.1/rc.2 smoke 已通过。`npm test` **501/501**、`npm run audit:wiring` **0**。B6 的真实桌面/Web 视觉 live smoke 与真实模型 eval 尚未执行（需用户参与/授权）。逐项状态见[整改计划](docs/plans/2026-12-15-v3-audit-remediation.md)；本文档只按已提交代码更新。
 
 ## 四层模型
 
@@ -42,7 +42,7 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 
 ## 安装
 
-要求：DSH ≥ 0.3.0-rc.2，Node ≥ 22.5（v3 硬依赖内置 `node:sqlite`；缺失时报告 `coordinator-unavailable` 而不是静默退化）。零新增 npm 运行时依赖。
+要求：DSH ≥ 0.3.0-rc.1（v3 在 0.3.0-rc.1 / 0.3.0-rc.2 做过隔离 smoke；`package.json` 的 `dsh.engines.dsh` 同为 `>=0.3.0-rc.1`），Node ≥ 22.5（v3 硬依赖内置 `node:sqlite`；缺失时报告 `coordinator-unavailable` 而不是静默退化）。零新增 npm 运行时依赖。
 
 1. 把仓库挂到 profile：
    - 在 `~/.dsh/profiles/<profile>/package.json` 的 `dependencies` 加 `"dsh-structured-memory": "link:/path/to/dsh-structured-memory"`；
@@ -145,7 +145,7 @@ quarantine/                # 崩溃遗留的孤儿代，不参与读取
 
 ## 测试与文档
 
-- `npm test`：**490/490** 通过（109 条 v2 兼容 + 381 条 v3；假时钟 + 假 LLM/假宿主，Node ≥ 22.15）。`npm run audit:wiring`：**0 violations**（注册命令 / bridge actions / client post 全部接线）。真实宿主 live smoke 与真实模型 eval 尚未执行；**v3.0.0 未发布**。
+- `npm test`：**501/501** 通过（112 条 v2 兼容 + 389 条 v3；假时钟 + 假 LLM/假宿主，Node ≥ 22.15）。`npm run audit:wiring`：**0 violations**（注册命令 / bridge actions / client post 全部接线）。隔离真实 DSH rc.1/rc.2 smoke 已通过（临时 HOME/profile，无模型费用）；真实桌面/Web 视觉 live smoke 与真实模型 eval 尚未执行；**v3.0.0 未发布**。
 - 计划与架构：[四层记忆与自动梦境 v3 开发计划](docs/plans/2026-12-14-four-layer-memory-v3.md)、[规格冻结表](docs/v3/spec-freeze.md)、[ADR-001 修订代与 CAS](docs/v3/ADR-001-revisions-and-cas.md)、[ADR-002 会话 pin 与预算](docs/v3/ADR-002-session-pin-and-injection.md)、[ADR-003 自动梦境与自主模式](docs/v3/ADR-003-autonomy-and-dream-timing.md)、[M0 运行时核对](docs/v3/M0-runtime-verification.md)、[迁移与回退指南](docs/v3/MIGRATION.md)、[评测方案](docs/v3/EVALUATION.md)、[面板重设计说明](docs/v3/UI.md)。
 
 ## 许可

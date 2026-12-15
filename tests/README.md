@@ -71,5 +71,9 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-scheduler-recovery.test.mjs` | B4-C4：worker_<pid>/dream-runner:<pid> 解析、dead pid+未过期 lease 立即 requeue、live 不抢、queued job tick/manual claim 执行、长阶段 lease heartbeat、锁/lease 丢失安全中止、fresh idle 仅新捕获 L1/显式反馈再武装、普通 activity 不再武装 |
 | `v3-u2-review.test.mjs` | B5-U2：真实 runner artifact → bridge/`/dream review` 读取 job/validation usage+model；pending update 旧→新 diff；缺失 usage 诚实显示；injection card 与 `runtime.getSnapshot` 一致且区分未 pin；`/memory status` 一致 |
 | `v3-operator-entries.test.mjs` | B5 operator：`/memory backfill-captures` dry-run/确认、`/memory validate` 成功/失败/错误、`/memory pin|unpin` 仅 active L2–L4；bridge captures.backfill/capabilities.validate；证据诊断使用真实激活谓词（claimed context/model validation 不 ready，真实派生 context/operator 证据才 ready） |
+| `v3-privacy-followup.test.mjs` | 隐私红队复核：禁止/避免/prohibit/ban 等否定与双重否定极性、forget capability 不破坏 active L3（suppression revision floor）、operator 验证证据 L1 随能力隐藏/purge、remember/capture 子串丢否定、capture retry payload `<private>` 深度 scrub、v2 元数据迁移脱敏、text purge 覆盖 tags/files/externalRefs、operator validation 来源族必须独立、import 丢弃 validations、purge 只认 `--confirm` |
+| `eval-harness.test.mjs` | B6 dry-run/fake-model eval harness：真实模型路径缺授权/缺 provider/model/缺 transport 时拒绝且零网络；capture/evidence/pending 与 injection/privacy/scheduler 两组 fake 场景通过；真实模型结果保持 SKIP |
 
-合计 490 条（109 条 v2 兼容 + 381 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+测试运行器：`tests/run.mjs` 是父进程包装器，`tests/run-suite.mjs` 执行套件；`node tests/runner-self-test.mjs` 验证 8 种退出/卡死场景。`npm test` 在 macOS 偶发 libuv threadpool teardown 卡死时，若已打印全绿 summary 会由包装器强制结束并返回 0。
+
+合计 501 条（112 条 v2 兼容 + 389 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

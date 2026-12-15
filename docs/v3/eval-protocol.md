@@ -48,7 +48,7 @@ node scripts/eval/run.mjs --test-count 493
 - 退出码：`0` = 无 FAIL（SKIP 允许）；`1` = 有 FAIL；`2` = 参数/真实模型 gate 拒绝。
 - 输出 JSON schema：`dsm.eval.report/1`；包含 `mode`、`meta.git`（commit/branch/dirty）、`meta.testCount`、`summary`、`network`、`fakeModel`（阶段覆盖/调用/脚本 token）、`realModel`、`cases[]`、`limitations`。每个 case 含 `status`、`expected`、`actual`、`checks[]{name,expected,actual,ok}`、`evidence`、`durationMs`、`modelCalls`。
 
-当前确定性结果（实际 commit/测试数见报告 JSON 的 `meta`）：**17/17 PASS，1 SKIP（real-model-batch），0 FAIL；fake 调用 17 次，覆盖 `capture`、`integrate`、`distill`、`generalize`；网络守卫尝试 0 次。** 本次运行（2026-12-15，工作树有并行改动）记录 commit `5347285`、静态扫描测试数 501（`tests/README.md` 文档数仍为 490，待测试稳定后统一）；harness 不运行 `npm test`，完整套件计数由 operator 在最终基线 commit 另记。新增回归见 `tests/eval-harness.test.mjs`（3 条，其中 2 条分别用 `--cases` 过滤跑完全部 17 个确定性 case）。
+当前确定性结果（实际 commit/测试数见报告 JSON 的 `meta`）：**17/17 PASS，1 SKIP（real-model-batch），0 FAIL；fake 调用 17 次，覆盖 `capture`、`integrate`、`distill`、`generalize`；网络守卫尝试 0 次。** 基线为末轮代码（501/501 测试、`audit:wiring` 0）；harness 不运行 `npm test`，完整套件计数以最终提交为准。新增回归见 `tests/eval-harness.test.mjs`（3 条，其中 2 条分别用 `--cases` 过滤跑完全部 17 个确定性 case）。
 
 ### 3.1 与验收矩阵的对应
 

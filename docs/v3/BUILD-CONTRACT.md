@@ -946,7 +946,7 @@ wiring.
   write `tests/v3-<area>.test.mjs`; the runner auto-imports every `*.test.mjs`.
 - Each test has a 10s timeout. Use `mkdtemp` temp dirs; never touch `~/.dsh`.
 - Existing 109 v2 tests must remain green (`npm test`).
-- At HEAD `f35764e` (2026-12-15): `npm test` **490/490** (109 v2 + 381 v3);
+- At final remediation commit (2026-12-15): `npm test` **501/501** (112 v2 + 389 v3);
   `npm run audit:wiring` **0 violations**; live smoke / real-model eval not run;
   v3.0.0 not released.
 - Small child-process tests for cross-process locks/CAS: spawn `node --input-type=module -e ...`

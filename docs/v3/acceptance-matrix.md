@@ -71,7 +71,7 @@
 
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
-| E1 | 状态与诊断 | `/memory status`、`/memory doctor`、`/dream status` | 返回当前修订、层计数、迁移/健康状态、可操作建议；不泄漏未审阅 L1；损坏/缺服务有明确诊断。 | 真实命令 handler 输出断言 | ❓ 命令存在；handler 层输出未独立验证（旧测试主要测桥/内部） |
+| E1 | 状态与诊断 | `/memory status`、`/memory doctor`、`/dream status` | 返回当前修订、层计数、迁移/健康状态、可操作建议；不泄漏未审阅 L1；损坏/缺服务有明确诊断。 | 真实命令 handler 输出断言 | ✅ 独立 `verify-final` 通过真实命令 handler 验证 status/doctor（ok:true、invariants/index/coordinator/backup/capture、capture 计数）；不泄漏未审阅 L1 |
 | E2 | 普通归档/忘记 | `/memory forget <id>`、面板归档、`forget_memory` 工具 | 从默认检索/注入/recall 中消失；按定稿语义写抑制（计划 §4.6 默认 tombstone+suppression）或明确 archive 仅保留审计；仍可 operator 查看审计，不物理删。 | 命令/tool/bridge + 检索 + 捕获重抽 + 注入断言 | ⚠️→B2：默认 suppress，显式 archive 仅保留；默认 recall/get/search/injection 隐藏 target+roots+descendants；共享根健康 sibling 不被误隐藏；有回归，待 B6 独立验收（F10c / P3） |
 | E3 | 抑制重抽取 | `/memory forget <id> suppress`、面板“抑制重抽取”、工具 `suppress` | 写 suppression（hash/sourceRefs，不存敏感正文）；后续 capture/dream 不复活；默认检索中 L1 root 也不出现。 | 检索/捕获/dream 负例 + 命令入口 | ⚠️→B2：suppression 写入含 createdRevision；默认检索 L1 root 隐藏；捕获/dream 负例通过；待 B6 验收（F10c / P3） |
 | E4 | 按文本隐私硬擦除 | `/memory purge <文本> --confirm` | 按正文匹配删除相关对象/候选/索引/缓存/草稿/备份；返回真实 removed/residue；找不到时明确 not-found；历史代同样清除。 | 真实命令 handler + raw-byte 全扫 + 历史代/备份/草稿断言 | ⚠️→B2：命令先解析对象 id，否则按文本；两种真实命令路径通过；截断草稿/备份/旧代清理与诚实 residue 回归；待 B6 独立验收（F10b / P2） |
@@ -86,7 +86,7 @@
 | F1 | 保存设置（每类字段） | 面板设置卡 → “保存设置”；配置文件 | 只提交 diff；每个可编辑字段经 DSH `settings.mutate` 真正保存；重开/重启后保持；非法值有提示。 | 真实宿主 settings.mutate + bridge/UI 测试；live DSH smoke | ❓ 字段 `.volatile()` 修复（`7cf48ff`）需真实宿主验证；之前保存不可用属同类低级 bug |
 | F2 | v2 迁移（向导/命令） | 面板迁移向导、`/memory migrate --confirm` | 迁移前备份 v2；迁移不改 v2 原文件；L1/L2 全量对账；迁移元数据与内容同一事务；崩溃后可恢复；完成后立即看到四层数据与注入。 | 真实 v2 fixture（22 会话/33 画像点）+ 崩溃/重试 + 真实入口 | ⚠️→B1：S4 修复已实现并有回归（meta 同事务 + manifest 修复、fingerprint 复核、reconcile 接线）；S2 heal 已加锁；待 B6 独立入口验收（F13 / S4、S2） |
 | F3 | v2 变更后重新导入 | 面板“重新导入 v2 差异”、`/memory migrate --confirm`/reimport | dirty 检测正确；仅 title/category/files/updatedAt 变化也能导入（不能被 content-derived ID 丢弃）；未完整表示时保持 dirty:true；当前 fingerprint 与记录一致。 | 仅元数据变化 reimport 测试 + dirty 断言 + 存储断言 | ⚠️→B1：S4 已实现 metadata-only variant reimport、profile 旧 active key supersede、幂等与 dirty 回归；待 B6 独立入口验收（F13 / S4） |
-| F4 | 导出/导入 | 面板导出/导入（预览→确认）、bridge `export`/`import.preview`/`import` | 导出含校验和；篡改拒绝；导入先预览、确认后应用；trust 降级为候选而不是自动 active；`<private>` 再脱敏；合并/替换等模式结果正确。 | bridge 真实 HTTP + client 点击 + store 断言 | ❓ 有桥接测试；真实入口/UI 待独立验证 |
+| F4 | 导出/导入 | 面板导出/导入（预览→确认）、bridge `export`/`import.preview`/`import` | 导出含校验和；篡改拒绝；导入先预览、确认后应用；trust 降级为候选而不是自动 active；`<private>` 再脱敏；合并/替换等模式结果正确。 | bridge 真实 HTTP + client 点击 + store 断言 | ✅ 独立 `verify-final` 通过真实命令/bridge：导出 format-2、篡改被拒、preview 不写、confirm 新修订、trust 降级 candidate、`<private>` 脱敏；隔离 DSH rc.1/rc.2 smoke 亦通过 import/export |
 | F5 | 七区面板渲染与交互 | 桌面版面板各页签 | 真实数据下各页签正常渲染，无控制台错误；点击/筛选/分页/详情/证据链/时间线/迁移向导可用；窄屏/主题/键盘基本可用（视觉由用户确认）。 | 真实 bridge 响应 → client 渲染；独立验收员操作；用户视觉确认 | ⚠️→B5：真实 artifact 下 usage/model 可见、pending update 旧→新 diff、注入卡诚实 pinned/未 pin、可接受性/保护/operator 入口已接；UI VM 测试过；真实桌面视觉/窄屏/键盘仍需 B6 用户确认（A5/M6/U2） |
 | F6 | 故障/健康可见 | 面板 doctor、`/memory doctor`、overview 告警 | 备份失败、索引重建、捕获补录不可用、模型缺失、锁超时、捕获漏项都出现在 health/doctor，不静默吞掉；`backupsOnStartup` 只在成功时为真。 | 故障注入 + doctor 断言 + 真实 DSH | ⚠️→B1：S3 启动备份失败已写入 `runtime.health.backup`/doctor（`backupsOnStartup` 仅成功后为真），有故障注入回归；其它健康项待后续批次与 B6 实机验证（F3 / S3） |
 
@@ -107,6 +107,7 @@
 | 2026-12-15 | B2 / P1–P4、R1–R2、U1 实现并提交 `2b4312c`、`5cc39a1`；`npm test` 372/372；`audit:wiring` 11→3。独立 `verify-b2` 发现 6 组问题（token meta 泄漏、legacy scrub 卡顿、共享根 over-hide/children 泄漏、嵌入否定、cwd 变化、rollback 复活遗忘内容），已由 `634caa5` 修复并加 10 条回归；`npm test` 382/382（随后修复后 382/382）。相关行标为“修复实现、待 B6 独立入口验收”。 | 整改实施 |
 | 2026-12-15 | B3 / E1–E6 实现并提交 `318e78b`（E1–E3 证据核心）、`5ba7aa9`（E4–E6 保护记录/接受规则/pending barrier/feedback 级联）；HEAD `npm test` 411/411（另 B4 捕获恢复已并行开发、未提交）；`audit:wiring` 余 3 条 U2。相关行标为“修复实现、待独立验收/真机验收”；`verify-b3a`、`verify-b3b` 正在工作树外独立复核。 | 整改实施 |
 | 2026-12-15 | B4 / C1–C4 实现并提交 `d0c71ca`、`800a0b5`、`f35764e`；独立 `verify-b4`：C1/C2/C3/C4 核心全部 CONFIRMED（跨进程并发一次写入、重试/预算/抑制、101 会话 catch-up、真实 SIGKILL 一 tick 恢复/lease/re-arm），3 个 P3 与 doctor 可见性已修。B5 U2/operator：`0e591a7`、`771e38d`，`audit:wiring` 0。全量 **490/490**。相关行标为“修复实现、待 B6 live/真机验收”。 | 整改实施 |
+| 2026-12-15 | 独立 `verify-final` 在 `f35764e` 干净 worktree 完成 B1–B5 公开入口验收：163/163 检查通过、490/490、`audit:wiring` 0；A/B/C/D/E 组 PASS，F2/F3/F4/F6 PASS，F1/F5/G3 仍需 live/视觉。E1/F4 标 ✅；其余 ⚠️ 行保留“待 B6”。隔离真实 DSH rc.1/rc.2 smoke 由 `smoke-isolated` 完成（临时 HOME/profile、无模型费用、命令/bridge/import/export/purge/forget/refresh/settings 等），真实 live 桌面视觉与真实模型 eval 仍未做。 | 独立验收 |
 
 ---
 

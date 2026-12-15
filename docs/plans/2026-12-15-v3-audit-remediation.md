@@ -154,7 +154,7 @@
 | **B3 M3 证据与复核**（已完成，待 B6 live/最终验收） | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。已提交 `318e78b`（E1–E3）、`5ba7aa9`（E4–E6）；独立 `verify-b3a`/`verify-b3b` 发现的问题由 `3f6ef70`、`ff3b973` 修复并加 9+19 条回归；`verify-final` 正在做最终入口验收。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
 | **B4 M4 捕获与调度**（已完成，待 B6 独立验收） | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。已提交 `d0c71ca`（C1–C3）、`800a0b5`（C4）、`f35764e`（verify-b4 P3）；`verify-b4` 核心 CONFIRMED，C2 operator 入口由 B5 补齐。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
 | **B5 M6 入口/UI/文档**（已完成，待 B6 真机视觉） | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。已提交 `0e591a7`（U2）、`771e38d`（operator entries：backfill/validate/pin + diagnostics）、`1969aed`（U3 文档）；`audit:wiring` 0。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
-| **B6 M0/M7 验收** | V1 回归矩阵收口 → V2 live smoke → V3 eval → V4 发布演练；失败则回到对应批次。 | G0–G5 全部满足；`docs/v3/eval-baseline.md` 与 M0 结果落盘；迁移/恢复/回滚演练通过；再决定是否发布 v3.0.0。 |
+| **B6 M0/M7 验收**（代码/隔离 smoke 已完成；真实 live/视觉/真实模型 eval 待用户） | V1 回归矩阵收口 → V2 live smoke → V3 eval → V4 发布演练；失败则回到对应批次。已完成独立 `verify-final`（B1–B5 公开入口 163/163 PASS）、隔离真实 DSH rc.1/rc.2 smoke（临时 HOME/profile、零模型费用）、dry-run/fake-model eval harness（17 PASS + 1 SKIP）、迁移/备份/回滚/legacy repair 独立探针。 | G0–G5 全部满足；`docs/v3/eval-baseline.md` 与 M0 结果落盘；迁移/恢复/回滚演练通过；再决定是否发布 v3.0.0。 |
 
 关键路径：**S1/S2 → E1/E2/E3 → E5/C1 → C2 → V2/V3**。B1 与 B2 的 P1 可并行；B3 的证据谓词会影响 C2、E5、E6，应先把 E1 spec 冻结再写其余实现。
 
@@ -169,7 +169,7 @@
 | M4 自动调度 | **部分达到**：门控、冷却、lease 存在；queued 恢复阻塞、mixed stale、worker 回收、再武装、capture 重试有问题。 | C1–C4 完成；崩溃恢复自动继续；同 compaction 并发一次写入；>100 会话补录；lease 续期；only new capture/explicit feedback re-arms；pending barrier 与自动门一致。 |
 | M5 反馈与寿命 | **未通过**：F10 的多处断点与 F7。 | P1–P4、E6 完成；forget=suppression 语义定稿并实现；L1/上层 tombstone 默认不可 recall/get；自然语言“不要记”写抑制；purge 不谎报；pin/缓存跨进程失效；反馈级联到 contested；hard erase 无残留审计。 |
 | M6 UI 重构 | **部分达到**：七区、复核 diff、设置、迁移向导可工作；真实 usage、旧值 diff、pinned 注入、按钮入口、候选说明有缺。 | U1/U2 完成；真实 artifact fixture 下 usage 可见；复核 accept/reject/rollback 在真实数据上可用；注入卡与 pin 一致；键盘/窄屏保持；移除不存在的入口文案。 |
-| M7 评测与发布 | **未完成**：无真实模型 eval 基线、无 live smoke、live 无自动 L3/L4。 | V1–V4；固定 eval 集（30–50，脱敏）；真实模型在用户批准下跑，记录检索/提炼/泛化/负担指标并写入 `docs/v3/eval-baseline.md`；`balanced` 常规路径零确认与至少一条真实 L2/L3 路径；迁移、回退、备份恢复演练；CI 绿。 |
+| M7 评测与发布 | **部分完成**：隔离 DSH rc.1/rc.2 smoke、dry-run/fake-model eval harness、迁移/备份/回滚/legacy repair 探针已完成；仍无真实 live 桌面视觉、真实 `/compact`/sessionQuery/tokenMeter 与真实模型 eval 基线。 | V1–V4；固定 eval 集（30–50，脱敏）；真实模型在用户批准下跑，记录检索/提炼/泛化/负担指标并写入 `docs/v3/eval-baseline.md`；`balanced` 常规路径零确认与至少一条真实 L2/L3 路径；迁移、回退、备份恢复演练；CI 绿。 |
 
 ## 6. 验证与测试计划
 
@@ -311,7 +311,15 @@
 
 当前全量回归 **490/490**（109 v2 + 381 v3），`audit:wiring` 0，`git diff --check` 干净。
 
-仍未完成（B6）：独立黑盒验收（`verify-final` 进行中）、真实 DSH 桌面/Web 视觉与 live smoke、真实模型 eval（需用户批准费用/模型）、迁移/恢复/回滚 live-like 演练、发布门禁；本机 live 数据与自动路径未改。
+### B6 — 独立验收与发布门禁（2026-12-15）
+
+- **独立黑盒验收（`verify-final`，完成）**：干净 worktree `f35764e` 上 163/163 公开入口检查 PASS；`/remember`、`/memory` 全部子命令、bridge 17 actions、`/dream status|now|review|apply|reject|rollback`、migration/export/import/backup/restore/evidence/operator 入口均通过。A/B/C/D/E 组 PASS；F2/F3/F4/F6 PASS；F1（live settings.mutate）与 F5/G3（视觉/键盘）仍待用户。结论：B1–B5 代码整改 **ACCEPT**，无 P0/P1 实现阻断。
+- **隔离真实 DSH smoke（`smoke-isolated`，完成）**：DSH 0.3.0-rc.2 安装包 runtime + 活动槽位 0.3.0-rc.1 两套临时 HOME/profile、真实 `commands.execute`/bridge/HTTP；`/remember`（含 `<private>` 剥离）、status/doctor、feedback 负例、forget suppress/archive、purge 文本、export/import、refresh/pin、bridge 鉴权/CSRF/overview、settings.save、maintenance.scan、dream blocked_no_model 均通过；无真实模型调用/费用，临时服务已停止。证据 `/tmp/dsh-smoke-v3-20261215-evidence/SUMMARY.md`。
+- **隐私红队（`verify-privacy`，完成 → 已修）**：发现 3 P1（否定极性、forget capability 破坏 L3 invariant、operator 验证证据 L1 残留）+ 5 P2（remember/capture 子串丢否定、capture retry payload private、v2 元数据迁移、text purge 未覆盖 tags/files/externalRefs、operator context 非独立）+ P3；已由提交 `8a1f60e` 修复并加 8 条回归，复跑脚本通过。
+- **测试运行器稳定性**：macOS 偶发 libuv threadpool teardown 卡死（490/490 后 exit 137）；`tests/run.mjs` 改为父进程包装器，检测全绿 summary 后 5s 宽限强杀卡死 child 并返回 0，失败/早退仍非零；`node tests/runner-self-test.mjs` 8/8；负载下多轮全绿。
+- **B6 eval harness**（`aa0b40e`）：`scripts/eval/run.mjs` 默认 dry-run、零网络；fake-model 17 PASS + real-model-batch SKIP；真实模型路径仅在 `--real-model` + 显式 provider/model + `DSH_EVAL_ALLOW_REAL_MODEL=1` + transport 全部具备时可用，无默认模型/费用。`docs/v3/eval-protocol.md` 含协议/模板/估算（2–6 calls，约 15k–40k input / 4k–12k output，硬上限 6 calls/120k tokens）。
+
+**剩余（必须由用户/真实环境完成，未伪造）**：真实 live DSH 桌面/Web 视觉、键盘/窄屏（F1/F5/G3）；真实 `/compact` 事件顺序、sessionQuery 形状、tokenMeter 精确计数；真实模型 eval（需你批准 provider/model/费用并填 `docs/v3/eval-baseline.md`）；发布 v3.0.0 前最终视觉签收。当前全量 **501/501**，`audit:wiring` 0；本机 live 数据与自动路径未改，未推 GitHub。
 
 ---
 

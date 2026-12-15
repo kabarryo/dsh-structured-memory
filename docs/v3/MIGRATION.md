@@ -5,7 +5,7 @@
 
 ## 0. 前置条件
 
-- DSH ≥ 0.3.0-rc.2（源码核对基线），Node ≥ 22.5（`node:sqlite` 硬依赖；缺失会报
+- DSH ≥ 0.3.0-rc.1（源码核对基线 0.3.0-rc.2；隔离 smoke 覆盖 rc.1/rc.2），Node ≥ 22.5（`node:sqlite` 硬依赖；缺失会报
   `coordinator-unavailable`，不会静默降级）。
 - 升级前**退出所有共享 `~/.dsh` 的 DSH 实例**：桌面版、Web 版、其他 A/B 槽位。
   v2 写入不经过 v3 的 SQLite 写事务/CAS；只要还有一个 v2 写者在跑，迁移就可能漏数据。
@@ -137,5 +137,5 @@ checkpoint/弱支撑激活的 L2、无 primary 来源族的 L3、model/未接地
   检索/负担评测脚本（`scripts/eval-v3.mjs`）与流程文档（`docs/v3/EVALUATION.md`）。
 - 记录级 pin 目前只有 `/memory pin|unpin` 命令入口（无面板/桥/模型工具）；捕获回填/重试
   没有 job 级租约（并发可能重复调用模型，但只有一次提交获胜）；真实宿主 live smoke、
-  真实模型 eval 与 v3.0.0 发布仍未完成（截至 HEAD `f35764e` 为 490/490 回归、`audit:wiring`
+  真实模型 eval 与 v3.0.0 发布仍未完成（截至末轮为 501/501 回归、`audit:wiring`
   0，详见 `docs/v3/M0-runtime-verification.md` 与 `docs/v3/EVALUATION.md`）。

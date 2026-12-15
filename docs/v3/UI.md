@@ -129,7 +129,7 @@
 
 - 这是插件 row 配置槽内的面板（非独立页面）；宽屏居中限宽 1180px，窄屏自动收窄。
 - 旧 v2 面板仅保留给 `v3Enabled:false` 或未设置 `v3Enabled` 且无 v3 存储的回退状态。
-- 依赖较新的 Chromium 特性 `color-mix()`（DSH 0.3.0-rc.2 的 Electron/Chromium 支持）；
+- 依赖较新的 Chromium 特性 `color-mix()`（在 DSH 0.3.0-rc.2 的 Electron/Chromium 上验证；最低运行门槛见 README 的 DSH ≥ 0.3.0-rc.1）；
   不支持时以设置的背景/边框 fallback 呈现。
 - 记录级 pin 目前无面板/桥入口（仅 `/memory pin|unpin` 命令）；捕获回填/重试没有 job
   级租约（并发可能重复调用模型，但只有一个提交获胜）；真实浏览器像素级/实时交互与

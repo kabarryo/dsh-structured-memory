@@ -160,7 +160,7 @@ L1:
   B3-B 保护更新/接受/待审 barrier/cursor（`5ba7aa9`，follow-up `ff3b973`）；
   B4 捕获/重试/回填/catch-up/调度恢复（`d0c71ca`、`800a0b5`、`f35764e`）；
   B5 复核/注入卡/诊断/操作员入口（`0e591a7`、`771e38d`）。
-- 回归：`npm test` **490/490**（109 条 v2 兼容 + 381 条 v3；假时钟 + 假 LLM/假宿主，非 live）。
+- 回归：`npm test` **501/501**（112 条 v2 兼容 + 389 条 v3；假时钟 + 假 LLM/假宿主；另完成隔离真实 DSH rc.1/rc.2 smoke，非 live）。
   `npm run audit:wiring`：**0 violations**（命令 3 个、bridge actions 17 个、client post 全部接线）。
 - 已知边界：operator 记录级 pin 仅命令入口（无 bridge/UI/模型工具）；捕获回填/重试**没有
   job 级租约**——并发重试可能重复调用模型，但 ledger CAS 保证只有一次提交获胜。
