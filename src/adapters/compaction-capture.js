@@ -44,7 +44,9 @@ import {
   auditFingerprint,
   scrubValue,
 } from '../schema/privacy.js'
-import { DETAIL_KINDS, makeDetail, normalizeScope, validateRecord } from '../schema/layers.js'
+import {
+  DETAIL_KINDS, makeDetail, normalizeScope, validateRecord, checkVerbatimGrounding,
+} from '../schema/layers.js'
 import {
   startOfLocalDay,
   estimateTokensCjkAware,
@@ -697,6 +699,24 @@ function primaryEligibility(message) {
   return { primary: false, actor: 'agent' }
 }
 
+/**
+ * E2: a candidate may only be primary when its content is a VERBATIM contiguous
+ * normalized substring of the matched shadowed message and the verified quote
+ * covers it (content is a normalized substring of quote), with a minimum
+ * meaningful length. Model-rewritten summaries become checkpoint (non-evidence).
+ */
+function assessCandidateGrounding(candidate, matched) {
+  const messageNorm = normalizeMemoryText(matched?.text ?? '')
+  const contentNorm = normalizeMemoryText(candidate.content)
+  if (contentNorm.length === 0) return { ok: false, reason: 'empty-content' }
+  if (messageNorm.length === 0 || !messageNorm.includes(contentNorm)) {
+    return { ok: false, reason: 'content-not-verbatim-in-message' }
+  }
+  const quoteCheck = checkVerbatimGrounding(candidate.content, candidate.quote)
+  if (!quoteCheck.ok) return { ok: false, reason: quoteCheck.reason }
+  return { ok: true }
+}
+
 function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessionId, cfg, nowMs, revision }) {
   const at = matched !== null && matched !== undefined && Number.isFinite(Number(matched.time)) && matched.time !== null
     ? nowIso(Number(matched.time))
@@ -737,6 +757,12 @@ function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessio
   if (typeof candidate.quote === 'string' && candidate.quote.length > 0) fields.quote = candidate.quote
   if (candidate.files !== undefined) fields.files = candidate.files
   if (candidate.externalRefs !== undefined) fields.externalRefs = candidate.externalRefs
+  if (primary) {
+    // Grounding marker: the store validator re-checks content ⊆ quote and the
+    // quote hash on every commit for newly captured primaries. Legacy captured
+    // primaries without this marker are grandfathered by validateDetail.
+    fields.grounding = { kind: 'verbatim', quoteHash: hashNormalizedText(candidate.quote ?? '') }
+  }
 
   return makeDetail(fields, {
     revision,
@@ -1620,6 +1646,7 @@ export async function captureCompaction(input = {}) {
         const details = []
         const dropped = []
         const suppressedAudit = []
+        const downgraded = []
         let suppressedCount = 0
         const seenContent = new Set()
         for (const candidate of candidates) {
@@ -1643,13 +1670,25 @@ export async function captureCompaction(input = {}) {
           seenContent.add(contentHash)
 
           const eligibility = primaryEligibility(matched)
+          let primary = eligibility.primary
+          let actor = eligibility.actor
+          if (primary) {
+            const grounding = assessCandidateGrounding(candidate, matched)
+            if (!grounding.ok) {
+              // Not verbatim-grounded: store as non-evidence checkpoint and
+              // record why, never primary.
+              primary = false
+              actor = 'agent'
+              downgraded.push({ tmpId: candidate.tmpId, reason: grounding.reason })
+            }
+          }
           let detail
           try {
             detail = buildCandidateDetail({
               candidate,
               matched,
-              primary: eligibility.primary,
-              actor: eligibility.actor,
+              primary,
+              actor,
               comp,
               sessionId,
               cfg,
@@ -1667,7 +1706,7 @@ export async function captureCompaction(input = {}) {
           }
           details.push(detail)
         }
-        return { details, dropped, suppressedAudit, suppressedCount }
+        return { details, dropped, downgraded, suppressedAudit, suppressedCount }
       }, {
         nowMs,
         reason: `capture:compaction:${compactionId}`,
@@ -1694,8 +1733,9 @@ export async function captureCompaction(input = {}) {
       }
     }
 
-    const built = committed.built ?? { details: [], dropped: [], suppressedAudit: [], suppressedCount: 0 }
+    const built = committed.built ?? { details: [], dropped: [], downgraded: [], suppressedAudit: [], suppressedCount: 0 }
     const dropped = Array.isArray(built.dropped) ? built.dropped : []
+    const downgraded = Array.isArray(built.downgraded) ? built.downgraded : []
     const suppressedAudit = Array.isArray(built.suppressedAudit) ? built.suppressedAudit : []
     const suppressedCount = Number(built.suppressedCount) || 0
 
@@ -1748,10 +1788,11 @@ export async function captureCompaction(input = {}) {
       ...baseCtx, status: 'captured', nowMs, baseRevision: revision, payload: {
         ...truncationInfo, candidateCount: rawCandidates.length, detailIds,
         droppedCandidates: dropped.slice(0, 20),
+        downgradedCandidates: downgraded.slice(0, 20),
         suppressedCandidates: suppressedCount,
         suppressionAudit: suppressedAudit.slice(0, 20),
         fallback: false,
-        reason: suppressedCount > 0 ? 'captured-with-suppression' : 'captured',
+        reason: suppressedCount > 0 ? 'captured-with-suppression' : (downgraded.length > 0 ? 'captured-with-downgrades' : 'captured'),
         summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
         model: usedModel.model, provider: usedModel.provider,
         ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
@@ -1767,6 +1808,8 @@ export async function captureCompaction(input = {}) {
       provider: usedModel.provider,
       jobId,
       suppressedCount,
+      downgradedCount: downgraded.length,
+      downgradedCandidates: downgraded.slice(0, 20),
     }
   } catch (error) {
     // Never throw to the caller: live compaction must not be blocked by capture.

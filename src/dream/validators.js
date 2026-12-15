@@ -29,7 +29,8 @@ import {
 import {
   getRecord, evidenceFor, checkCapabilityEvidence, detailSourceFamily,
   validateStore, computeExperienceSupport, computeExperienceConfidence,
-  computeCapabilityConfidence,
+  computeCapabilityConfidence, activationEvidenceForRecord, deriveExperienceContext,
+  statementSupport, isLiveUpperRecord,
 } from '../schema/invariants.js'
 import { findPrivateMarkers, hashNormalizedText, normalizeMemoryText } from '../schema/privacy.js'
 import { validatePatchShape, STAGE_OPS, DREAM_STAGES, PATCH_SCHEMA } from './patch.js'
@@ -107,64 +108,21 @@ function normalizeScopeSafe(ctx, i, raw) {
 }
 
 // ---------------------------------------------------------------------------
-// semantic support (deterministic CJK bigram / ASCII token overlap)
+// semantic support (E2 substantive threshold, shared with invariants.js)
 // ---------------------------------------------------------------------------
 
-function asciiTokens(text) {
-  const out = new Set()
-  const matches = String(text ?? '').toLowerCase().match(/[a-z0-9][a-z0-9_'-]*/g) ?? []
-  for (const token of matches) {
-    if (token.length >= 2) out.add(token)
-  }
-  return out
-}
-
-function cjkBigrams(text) {
-  const out = new Set()
-  const runs = String(text ?? '').match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []
-  for (const run of runs) {
-    const chars = Array.from(run)
-    if (chars.length === 1) out.add(chars[0])
-    for (let i = 0; i + 1 < chars.length; i++) out.add(`${chars[i]}${chars[i + 1]}`)
-  }
-  return out
-}
-
 /**
- * Does the statement have ANY deterministic lexical grounding in the cited L1
- * details (content / title / quote / locators)? Zero overlap is a fatal
- * `unsupported-statement` error for L2 create/update.
+ * Fatal-gate check: does ANY live cited L1 detail substantively support the
+ * statement? (Checkpoint/untrusted details may satisfy this lexical gate but
+ * never count as activation evidence; see keyEvidence below.)
  */
 function statementSupported(statement, detailIds, store) {
-  const normalized = normalizeMemoryText(statement)
-  if (normalized.length === 0) return false
-  const details = detailIds.map((id) => getRecord(store, 'detail', id)).filter(Boolean)
-  if (details.length === 0) return false
-  const pieces = []
-  for (const detail of details) {
-    if (typeof detail.content === 'string') pieces.push(detail.content)
-    if (typeof detail.title === 'string') pieces.push(detail.title)
-    if (typeof detail.quote === 'string') pieces.push(detail.quote)
-    for (const file of detail.files ?? []) if (typeof file?.path === 'string') pieces.push(file.path)
-    for (const ref of detail.externalRefs ?? []) {
-      if (typeof ref === 'string') pieces.push(ref)
-      else if (isPlainObject(ref)) pieces.push(JSON.stringify(ref))
-    }
-  }
-  const evidenceText = pieces.join('\n')
-  const evidenceNorm = normalizeMemoryText(evidenceText)
-  if (evidenceNorm.length === 0) return false
-  if (normalized.length >= 2 && evidenceNorm.includes(normalized)) return true
-  if (evidenceNorm.length >= 2 && normalized.includes(evidenceNorm)) return true
-  const evidenceAscii = asciiTokens(evidenceText)
-  for (const token of asciiTokens(statement)) {
-    if (evidenceAscii.has(token)) return true
-  }
-  const evidenceBigrams = cjkBigrams(evidenceText)
-  for (const bigram of cjkBigrams(statement)) {
-    if (evidenceBigrams.has(bigram)) return true
-  }
-  return false
+  return statementSupport(store, statement, detailIds).any
+}
+
+/** Activation evidence for an L2 candidate/update (supporting primary only). */
+function keyEvidence(store, { statement, derivedFrom, createdRevision }) {
+  return activationEvidenceForRecord(store, 'key', { statement, derivedFrom, createdRevision })
 }
 
 // ---------------------------------------------------------------------------
@@ -221,22 +179,6 @@ export function missingAnchors(oldText, newText) {
 // evidence helpers
 // ---------------------------------------------------------------------------
 
-function evidenceFromDetailIds(store, detailIds) {
-  const details = detailIds.map((id) => getRecord(store, 'detail', id)).filter(Boolean)
-  const primaryDetails = details.filter((detail) => isPrimaryDetail(detail))
-  const families = [...new Set(details.map(detailSourceFamily))].sort()
-  const primaryFamilies = [...new Set(primaryDetails.map(detailSourceFamily))].sort()
-  const untrustedOnly = details.length > 0 && details.every((detail) => detail.trust === 'untrusted')
-  return {
-    details,
-    primaryDetails,
-    families,
-    primaryFamilies,
-    untrustedOnly,
-    checkpointOnly: primaryDetails.length === 0,
-  }
-}
-
 function newestPrimaryMillis(evidence) {
   let max = -Infinity
   for (const detail of evidence?.primaryDetails ?? []) {
@@ -247,13 +189,11 @@ function newestPrimaryMillis(evidence) {
 }
 
 function l3Evidence(store, record) {
-  const temp = { ...store, experiences: [...store.experiences.filter((item) => item.id !== record.id), record] }
-  return evidenceFor(temp, 'experience', record.id)
+  return activationEvidenceForRecord(store, 'experience', record)
 }
 
 function capabilityEvidence(store, record) {
-  const temp = { ...store, capabilities: [...store.capabilities.filter((item) => item.id !== record.id), record] }
-  return evidenceFor(temp, 'capability', record.id)
+  return activationEvidenceForRecord(store, 'capability', record)
 }
 
 function isProtectedRecord(record) {
@@ -271,7 +211,9 @@ function supersedeGate(ctx, { layer, oldRecords, newEvidence, reason, userAccept
   for (const old of oldRecords) {
     if (userAccept) { allowed.push(old); continue }
     if (isProtectedRecord(old)) { blocked.push({ old, reason: 'protected-supersede' }); continue }
-    const oldEv = evidenceFor(ctx.store, layer, old.id)
+    const oldEv = layer === 'key'
+      ? keyEvidence(ctx.store, old)
+      : activationEvidenceForRecord(ctx.store, layer, old)
     const newer = (newEvidence?.primaryDetails?.length ?? 0) > 0 && newestPrimaryMillis(newEvidence) > newestPrimaryMillis(oldEv)
     if (!newer) { blocked.push({ old, reason: 'supersede-not-newer' }); continue }
     if (newText !== undefined && oldTextOf !== undefined) {
@@ -481,56 +423,13 @@ function checkSuppressionGate(ctx, i, opName, opDef) {
   return true
 }
 
-function validateValidationRefs(ctx, i, validations) {
-  let ok = true
-  for (let j = 0; j < validations.length; j++) {
-    const validation = validations[j]
-    const l3 = getRecord(ctx.store, 'experience', validation.l3Id)
-    if (l3 === null) {
-      opError(ctx.errors, i, 'dangling-reference', `ops[${i}].validations[${j}].l3Id references missing experience ${validation.l3Id}`, { field: 'validations' })
-      ok = false
-      continue
-    }
-    if (validation.outcome === 'success' && validation.contextKey === (l3.context?.contextKey ?? null)) {
-      opError(ctx.errors, i, 'validation-context-same', `ops[${i}].validations[${j}] is a success validation in the same context as ${l3.id}; a success migration validation must use a different contextKey`, { field: 'validations' })
-      ok = false
-    }
-  }
-  return ok
-}
-
-function mergeValidations(existing, incoming) {
-  const out = [...(existing ?? [])]
-  const seen = new Set(out.map((item) => `${item.l3Id}|${item.contextKey}|${item.outcome}`))
-  for (const item of incoming ?? []) {
-    const key = `${item.l3Id}|${item.contextKey}|${item.outcome}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ l3Id: item.l3Id, contextKey: item.contextKey, outcome: item.outcome })
-  }
-  return out
-}
-
-function buildCreateContext(ctx, i, raw, scope) {
-  try {
-    const scopeKey = isNonEmptyString(raw?.scopeKey) ? raw.scopeKey.trim() : scopeKeyOf(scope)
-    return normalizeContext({ scopeKey, family: raw?.family })
-  } catch (error) {
-    opError(ctx.errors, i, 'context', `ops[${i}].context is invalid: ${String(error?.message ?? error)}`)
-    return null
-  }
-}
-
-function buildUpdateContext(ctx, i, raw, target, scope) {
-  try {
-    if (raw === undefined) return clone(target.context)
-    const scopeKey = isNonEmptyString(raw?.scopeKey) ? raw.scopeKey.trim() : (target.context?.scopeKey ?? scopeKeyOf(scope ?? target.scope))
-    const family = isNonEmptyString(raw?.family) ? raw.family : target.context?.family
-    return normalizeContext({ scopeKey, family })
-  } catch (error) {
-    opError(ctx.errors, i, 'context', `ops[${i}].context is invalid: ${String(error?.message ?? error)}`)
-    return null
-  }
+/**
+ * E3: L3 context is computed by the plugin from the supporting primary L1
+ * evidence (source families + scopes). Any model-supplied `context` is
+ * ignored; it can never manufacture a second situation/context.
+ */
+function buildDerivedContext(store, derivedFrom) {
+  return deriveExperienceContext(store, { derivedFrom })
 }
 
 // ---------------------------------------------------------------------------
@@ -721,7 +620,7 @@ function opCreateKey(ctx, i, opDef) {
     }
   }
 
-  const ev = evidenceFromDetailIds(ctx.store, derivedFrom)
+  const ev = keyEvidence(ctx.store, { statement, derivedFrom, createdRevision: ctx.createdRevision })
   const primaryOk = ev.primaryDetails.length > 0
   const untrusted = ev.untrustedOnly
   const eligible = primaryOk && !untrusted
@@ -742,7 +641,9 @@ function opCreateKey(ctx, i, opDef) {
   let finalUserAccepted = false
   if (!eligible) {
     decision = 'review'
-    addReason(reasons, untrusted ? 'untrusted-evidence' : 'checkpoint-only-evidence')
+    addReason(reasons, untrusted
+      ? 'untrusted-evidence'
+      : (ev.anyPrimaryDetails > 0 ? 'primary-evidence-not-supporting' : 'checkpoint-only-evidence'))
   }
   if (gate.blocked.length > 0) {
     decision = 'review'
@@ -866,7 +767,7 @@ function opUpdateKey(ctx, i, opDef) {
       if (old.subjectKey === updated.subjectKey && normalizeMemoryText(old.statement) !== normalizeMemoryText(updated.statement)) conflictMap.set(old.id, old)
     }
   }
-  const ev = evidenceFromDetailIds(ctx.store, derivedFrom)
+  const ev = keyEvidence(ctx.store, { statement: updated.statement, derivedFrom, createdRevision: target.createdRevision })
   const targetAccepted = target.userAccepted === true || target.migrationAccepted === true
   const activeOkNoUser = (ev.primaryDetails.length > 0 || targetAccepted) && (!ev.untrustedOnly || targetAccepted)
 
@@ -875,7 +776,9 @@ function opUpdateKey(ctx, i, opDef) {
   let draftStatus = target.status
   if (target.status === 'active' && !activeOkNoUser) {
     decision = 'review'
-    addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'checkpoint-only-evidence')
+    addReason(reasons, ev.untrustedOnly
+      ? 'untrusted-evidence'
+      : (targetAccepted ? 'checkpoint-only-evidence' : (ev.anyPrimaryDetails > 0 ? 'primary-evidence-not-supporting' : 'checkpoint-only-evidence')))
     draftStatus = 'candidate'
   }
   if (target.status === 'active' && conflictMap.size > 0 && !userAccept) {
@@ -1016,8 +919,7 @@ function opCreateExperience(ctx, i, opDef) {
   }
   const scope = normalizeScopeSafe(ctx, i, opDef.scope ?? { level: 'global' })
   if (scope === null) return { decision: 'reject', tmpId }
-  const context = buildCreateContext(ctx, i, opDef.context, scope)
-  if (context === null) return { decision: 'reject', tmpId }
+  const context = buildDerivedContext(ctx.store, derivedFrom)
   const situation = String(opDef.situation).trim()
   const insight = String(opDef.insight).trim()
   const outcome = String(opDef.outcome).trim()
@@ -1064,7 +966,7 @@ function opCreateExperience(ctx, i, opDef) {
   }, { id: recordId, revision: ctx.createdRevision, now: ctx.now, generatedBy: ctx.generatedBy })
   const probe = makeRecordWith('candidate', 'standard')
   const ev = l3Evidence(ctx.store, probe)
-  const eligible = derivedFrom.length >= minL2 && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly
+  const eligible = derivedFrom.length >= minL2 && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
   const gate = supersedeGate(ctx, {
     layer: 'experience',
     oldRecords,
@@ -1079,6 +981,7 @@ function opCreateExperience(ctx, i, opDef) {
   if (!eligible) {
     decision = 'review'
     addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
+    if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
   }
   if (gate.blocked.length > 0) {
     decision = 'review'
@@ -1152,8 +1055,9 @@ function opUpdateExperience(ctx, i, opDef) {
     if (refs.some((id) => isDeadRecord(getRecord(ctx.store, 'key', id)))) return softReject(ctx, i, 'suppressed')
     derivedFrom = uniqStrings([...derivedFrom, ...refs])
   }
-  const context = buildUpdateContext(ctx, i, opDef.context, target, target.scope)
-  if (context === null) return { decision: 'reject' }
+  // E3: model-supplied context updates are ignored; context is derived from
+  // the (possibly extended) supporting primary evidence.
+  const context = buildDerivedContext(ctx.store, derivedFrom)
   const updated = { ...clone(target), ...updates, derivedFrom, context }
 
   const normalizedInsight = normalizeMemoryText(updated.insight ?? '')
@@ -1163,7 +1067,7 @@ function opUpdateExperience(ctx, i, opDef) {
     experience.context?.contextKey === context.contextKey &&
     normalizeMemoryText(experience.insight) === normalizedInsight)
   const ev = l3Evidence(ctx.store, updated)
-  const evidenceOk = derivedFrom.length >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly
+  const evidenceOk = derivedFrom.length >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
 
   const reasons = []
   let decision = 'accept'
@@ -1172,6 +1076,7 @@ function opUpdateExperience(ctx, i, opDef) {
     decision = 'review'
     structural = true
     addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
+    if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
   }
   if (dup !== undefined && !userAccept) {
     decision = 'review'
@@ -1220,9 +1125,9 @@ function opCreateCapability(ctx, i, opDef) {
   if (derivedFrom.some((id) => isDeadRecord(getRecord(ctx.store, 'experience', id)))) return softReject(ctx, i, 'suppressed', { tmpId })
   if (checkSuppressionGate(ctx, i, 'create_capability', opDef)) return { decision: 'reject', reasons: ['suppressed'], tmpId }
   const supersedes = rawSupersedes.filter((id) => !isDeadRecord(getRecord(ctx.store, 'experience', id)))
-  const validations = (opDef.validations ?? []).map((item) => ({ l3Id: item.l3Id, contextKey: item.contextKey, outcome: item.outcome }))
-  if (!validateValidationRefs(ctx, i, validations)) return { decision: 'reject', tmpId }
-  if (validations.some((item) => isDeadRecord(getRecord(ctx.store, 'experience', item.l3Id)))) return softReject(ctx, i, 'suppressed', { tmpId })
+  // E3: model-supplied validations never exist on a new capability. Only the
+  // plugin/operator validation helper may append operator-signed validations.
+  const validations = []
   const oldRecords = supersedes.map((id) => getRecord(ctx.store, 'experience', id))
   let bad = false
   for (const old of oldRecords) {
@@ -1256,12 +1161,7 @@ function opCreateCapability(ctx, i, opDef) {
   const check = checkCapabilityEvidence(ctx.store, probe)
   const ev = capabilityEvidence(ctx.store, probe)
   const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
-  const activeOk = check.ok && !ev.untrustedOnly
-  if (!check.crossContext && !check.migrated) {
-    const detail = check.reasons.filter((item) => item.code === 'capability-no-cross-context').map((item) => item.message).join('; ')
-    opError(errors, i, 'capability-no-cross-context', `ops[${i}]: L4 capability has no cross-context basis (needs >=2 derived L3 contexts or a successful migration validation)${detail ? `: ${detail}` : ''}`, { tmpId })
-    return { decision: 'reject', tmpId }
-  }
+  const autoOk = check.ok && !ev.untrustedOnly
   const gate = supersedeGate(ctx, {
     layer: 'experience',
     oldRecords,
@@ -1273,25 +1173,26 @@ function opCreateCapability(ctx, i, opDef) {
   })
   const reasons = []
   let decision = 'accept'
-  if (!activeOk) {
+  if (!check.structuralOk) {
     decision = 'review'
     addReason(reasons, untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence')
-  } else if (!check.migrated) {
+  } else if (!autoOk) {
     decision = 'review'
-    addReason(reasons, 'l4-no-migration-validation')
+    addReason(reasons, 'l4-no-cross-context')
   }
   if (gate.blocked.length > 0) {
     decision = 'review'
     for (const blocked of gate.blocked) addReason(reasons, blocked.reason)
   }
-  if (userAccept && activeOk) {
+  const canUserActivate = userAccept && check.structuralOk && !ev.untrustedOnly
+  if (canUserActivate) {
     decision = 'accept'
     reasons.length = 0
   }
-  const finalStatus = activeOk ? 'active' : 'candidate'
+  const finalStatus = (autoOk || canUserActivate) ? 'active' : 'candidate'
   const reviewStatus = decision === 'accept' ? finalStatus : 'candidate'
-  const finalUserAccepted = userAccept && activeOk && !check.migrated
-  const trust = ev.untrustedOnly ? 'untrusted' : 'standard'
+  const finalUserAccepted = canUserActivate && !autoOk
+  const trust = untrusted ? 'untrusted' : 'standard'
   const finalRecord = makeRecordWith(finalStatus, trust, finalUserAccepted)
   const draftRecord = makeRecordWith(reviewStatus, trust, false)
 
@@ -1357,18 +1258,15 @@ function opUpdateCapability(ctx, i, opDef) {
     if (refs.some((id) => isDeadRecord(getRecord(ctx.store, 'experience', id)))) return softReject(ctx, i, 'suppressed')
     derivedFrom = uniqStrings([...derivedFrom, ...refs])
   }
-  let validations = [...(target.validations ?? [])]
-  if (opDef.validations !== undefined) {
-    const incoming = opDef.validations.map((item) => ({ l3Id: item.l3Id, contextKey: item.contextKey, outcome: item.outcome }))
-    if (!validateValidationRefs(ctx, i, incoming)) return { decision: 'reject' }
-    if (incoming.some((item) => isDeadRecord(getRecord(ctx.store, 'experience', item.l3Id)))) return softReject(ctx, i, 'suppressed')
-    validations = mergeValidations(validations, incoming)
-  }
+  // E3: update_capability never adds/changes validations; existing operator
+  // validations are preserved untouched. A candidate cannot be promoted by
+  // rewriting validation data (transition uses the same evidence predicate).
+  const validations = [...(target.validations ?? [])]
   const updated = { ...clone(target), ...updates, derivedFrom, validations }
   const check = checkCapabilityEvidence(ctx.store, updated)
   const ev = capabilityEvidence(ctx.store, updated)
   const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
-  const activeOk = check.ok && !ev.untrustedOnly
+  const activeOk = (check.ok || check.manualOk) && !ev.untrustedOnly
 
   const reasons = []
   let decision = 'accept'
@@ -1400,7 +1298,7 @@ function opUpdateCapability(ctx, i, opDef) {
         id: target.id,
         fields: Object.keys(updates),
         derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
-        validationsAdded: validations.length - (target.validations ?? []).length,
+        validationsAdded: 0,
         anchorsDropped: anchorDropped,
       },
     },
@@ -1467,7 +1365,7 @@ function opTransition(ctx, i, opDef, layer) {
   let unacceptable = false
   if (to === 'active' && target.status !== 'active') {
     if (layer === 'key') {
-      const ev = evidenceFromDetailIds(ctx.store, target.derivedFrom ?? [])
+      const ev = keyEvidence(ctx.store, target)
       const accepted = target.userAccepted === true || target.migrationAccepted === true
       const okNoUser = (!ev.untrustedOnly || accepted) && (ev.primaryDetails.length > 0 || accepted)
       if (!okNoUser) {
@@ -1475,18 +1373,21 @@ function opTransition(ctx, i, opDef, layer) {
           acceptUserAccepted = true
         } else {
           decision = 'review'
-          addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'checkpoint-only-evidence')
+          addReason(reasons, ev.untrustedOnly
+            ? 'untrusted-evidence'
+            : (ev.anyPrimaryDetails > 0 ? 'primary-evidence-not-supporting' : 'checkpoint-only-evidence'))
           acceptStatus = target.status
           draftStatus = target.status
         }
       }
     } else if (layer === 'experience') {
       const ev = l3Evidence(ctx.store, target)
-      const ok = (target.derivedFrom?.length ?? 0) >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly
+      const ok = (target.derivedFrom?.length ?? 0) >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
       if (!ok) {
         unacceptable = true
         decision = 'review'
         addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
+        if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
         acceptStatus = target.status
         draftStatus = target.status
       }
@@ -1494,19 +1395,19 @@ function opTransition(ctx, i, opDef, layer) {
       const check = checkCapabilityEvidence(ctx.store, target)
       const ev = capabilityEvidence(ctx.store, target)
       const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
-      const activeOk = check.ok && !ev.untrustedOnly
-      if (!activeOk) {
+      const structuralOk = check.structuralOk && !ev.untrustedOnly
+      if (!structuralOk) {
         unacceptable = true
         decision = 'review'
         addReason(reasons, untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence')
         acceptStatus = target.status
         draftStatus = target.status
-      } else if (!check.hasSuccessMigration) {
+      } else if (!check.ok) {
         if (userAccept) {
           acceptUserAccepted = true
         } else {
           decision = 'review'
-          addReason(reasons, 'l4-no-migration-validation')
+          addReason(reasons, 'l4-no-cross-context')
           acceptStatus = 'active'
           draftStatus = target.status
         }

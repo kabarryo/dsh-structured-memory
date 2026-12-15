@@ -313,9 +313,9 @@ test('v3 B2: forgetting a key keeps a healthy sibling sharing its root visible a
   const env = await makeRepo('dsm-b2-hidden-')
   try {
     const d1 = detail('SECRET-D1 alpha', 's1', 1)
-    const d2 = detail('HEALTHY-D2 beta', 's1', 2)
+    const d2 = detail('The healthy sibling note beta.', 's1', 2)
     const k1 = key('Combined key SECRET-D1 alpha', [d1.id, d2.id], 'SECRET-TITLE-K1')
-    const kUnrelated = key('Unrelated key from d2', [d2.id], 'Unrelated K')
+    const kUnrelated = key('Sibling note beta matters', [d2.id], 'Unrelated K')
     await env.repo.commit((draft) => {
       draft.details.push(d1, d2)
       draft.keys.push(k1, kUnrelated)
@@ -333,7 +333,7 @@ test('v3 B2: forgetting a key keeps a healthy sibling sharing its root visible a
     assertEqual(healthy.found, true, 'healthy sibling still expands')
     assert(!healthy.evidence.details.some((item) => item.id === d2.id), 'hidden shared root is filtered from evidence.details')
     assert(!healthy.evidence.rootDetailIds.includes(d2.id), 'hidden shared root is filtered from rootDetailIds')
-    assert(!JSON.stringify(healthy).includes('HEALTHY-D2'), 'healthy expansion does not leak hidden root text')
+    assert(!JSON.stringify(healthy).includes('The healthy sibling note'), 'healthy expansion does not leak hidden root text')
     const found = await search(env.repo, { query: 'Unrelated', status: 'all', limit: 20 }, {})
     assert(found.items.some((item) => item.id === kUnrelated.id), 'healthy sibling remains searchable')
     const secretSearch = await search(env.repo, { query: 'SECRET-D1', status: 'all', limit: 20 }, {})
@@ -341,7 +341,7 @@ test('v3 B2: forgetting a key keeps a healthy sibling sharing its root visible a
 
     // A descendant created after the forget from the suppressed root is still
     // treated as a revival and hidden (createdRevision > suppression revision).
-    const orphan = key('Orphan revival SECRET-D1 alpha', [d1.id], 'Orphan', { revision: 3 })
+    const orphan = makeKey({ title: 'Orphan', statement: 'Orphan revival SECRET-D1 alpha', kind: 'fact', importance: 4, status: 'candidate', derivedFrom: [d1.id], scope: { level: 'global' }, tags: [] }, { revision: 3, now: NOW })
     await env.repo.commit((draft) => { draft.keys.push(orphan) }, { reason: 'orphan', now: NOW + 200 })
     const after = (await env.repo.readCurrent()).store
     assert(hiddenRecordIds(after).has(orphan.id), 'post-forget descendant of the suppressed root stays hidden')
@@ -355,8 +355,8 @@ test('v3 B2: getMemory filters hidden children (shared experience) and hidden ev
   try {
     const dA = detail('SECRET-A content', 'sA', 1)
     const dB = detail('HEALTHY-B content', 'sB', 1)
-    const kA = key('SECRET-A key', [dA.id], 'SECRET-A KEY TITLE')
-    const kB = key('HEALTHY-B key', [dB.id], 'Healthy B key')
+    const kA = key('SECRET-A content', [dA.id], 'SECRET-A KEY TITLE')
+    const kB = key('HEALTHY-B content', [dB.id], 'Healthy B key')
     const eShared = makeExperience({
       title: 'HIDDEN-EXPERIENCE-TITLE-SECRET',
       situation: 'when testing',
@@ -470,11 +470,11 @@ test('v3 B2: host context cwd appearing late / switching mid-session recomputes 
     const WS_TOKEN = 'WS-TOKEN-XYZ'
     const OTHER_TOKEN = 'OTHER-TOKEN-XYZ'
     const dG = detail('GLOBAL-TOKEN-XYZ global rule', 'seed', 1, { level: 'global' })
-    const kG = key('GLOBAL-TOKEN-XYZ key', [dG.id], 'Global', { scope: { level: 'global' } })
+    const kG = key('GLOBAL-TOKEN-XYZ global rule', [dG.id], 'Global', { scope: { level: 'global' } })
     const dW = detail('WS-TOKEN-XYZ workspace rule', 'seed', 2, { level: 'workspace', path: WS })
-    const kW = key('WS-TOKEN-XYZ key', [dW.id], 'WS', { scope: { level: 'workspace', path: WS } })
+    const kW = key('WS-TOKEN-XYZ workspace rule', [dW.id], 'WS', { scope: { level: 'workspace', path: WS } })
     const dO = detail('OTHER-TOKEN-XYZ other workspace rule', 'seed', 3, { level: 'workspace', path: OTHER })
-    const kO = key('OTHER-TOKEN-XYZ key', [dO.id], 'Other', { scope: { level: 'workspace', path: OTHER } })
+    const kO = key('OTHER-TOKEN-XYZ other workspace rule', [dO.id], 'Other', { scope: { level: 'workspace', path: OTHER } })
     await env.repo.commit((draft) => {
       draft.details.push(dG, dW, dO)
       draft.keys.push(kG, kW, kO)
@@ -534,7 +534,7 @@ test('v3 B2: rollbackDream keeps forgotten content hidden, retains suppressions,
   try {
     const SECRET = 'FORGOTTEN-ROLLBACK-SECRET-1'
     const d = detail(`My secret ${SECRET}`, 's1', 1)
-    const k = key(`Key ${SECRET}`, [d.id], 'Target')
+    const k = key(`My secret ${SECRET}`, [d.id], 'Target')
     await env.repo.commit((draft) => {
       draft.details.push(d)
       draft.keys.push(k)

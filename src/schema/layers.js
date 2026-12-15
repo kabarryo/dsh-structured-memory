@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { sha256Hex, hasPrivateMarker } from './privacy.js'
+import { sha256Hex, hasPrivateMarker, hashNormalizedText, normalizeMemoryText } from './privacy.js'
 import { nowIso, toMillis } from '../util.js'
 
 export const SCHEMA_VERSION = 3
@@ -60,6 +60,32 @@ export const SOURCE_ACTORS = ['user', 'agent', 'tool', 'operator', 'import']
 export const VALIDATION_OUTCOMES = ['success', 'failure']
 export const CONFIDENCE_LEVELS = ['low', 'medium', 'high']
 export const VALIDATION_MODES = ['conservative', 'balanced', 'autonomous']
+
+/**
+ * Minimal meaningful length (normalized characters) for a verbatim-captured
+ * primary L1 record. Short interjections ("好的", "ok") can never be the sole
+ * support of a primary detail.
+ */
+export const MIN_VERBATIM_CHARS = 6
+
+/**
+ * The strongest mechanical E2 rule: captured primary `content` must be a
+ * normalized contiguous substring of the matched source message, and the
+ * verified `quote` must cover it (quote includes content). Returns
+ * `{ok, reason?}`; used by capture and by `validateDetail` for records that
+ * carry the `grounding` marker.
+ */
+export function checkVerbatimGrounding(content, quote) {
+  const normalizedContent = normalizeMemoryText(content)
+  const normalizedQuote = normalizeMemoryText(quote)
+  if (normalizedContent.length === 0) return { ok: false, reason: 'empty-content' }
+  if (normalizedContent.length < MIN_VERBATIM_CHARS) return { ok: false, reason: 'content-too-short' }
+  if (normalizedQuote.length === 0) return { ok: false, reason: 'empty-quote' }
+  if (normalizedQuote.length < normalizedContent.length || !normalizedQuote.includes(normalizedContent)) {
+    return { ok: false, reason: 'quote-does-not-cover-content' }
+  }
+  return { ok: true }
+}
 
 /** Allowed status transitions per layer. */
 const UPPER_TRANSITIONS = {
@@ -316,6 +342,22 @@ export function validateDetail(record, errors) {
     errors.push(err('schema', 'contentHash is required'))
   }
   if (record.quote !== undefined && typeof record.quote !== 'string') errors.push(err('schema', 'quote must be a string'))
+  if (record.grounding !== undefined) {
+    if (!isPlainObject(record.grounding)) {
+      errors.push(err('grounding', 'grounding must be an object'))
+    } else if (record.evidenceGrade !== 'primary') {
+      errors.push(err('grounding', 'only primary details may carry a grounding marker'))
+    } else {
+      if (record.grounding.kind !== 'verbatim') errors.push(err('grounding', 'grounding.kind must be "verbatim"'))
+      if (typeof record.grounding.quoteHash !== 'string' || record.grounding.quoteHash !== hashNormalizedText(record.quote ?? '')) {
+        errors.push(err('grounding', 'grounding.quoteHash must equal sha256(normalize(quote))'))
+      }
+      const groundingCheck = checkVerbatimGrounding(record.content, record.quote)
+      if (!groundingCheck.ok) {
+        errors.push(err('grounding', `captured primary content is not verbatim-grounded: ${groundingCheck.reason}`))
+      }
+    }
+  }
   validateFiles(record.files, errors)
   validateExternalRefs(record.externalRefs, errors)
   if (record.corrects !== undefined) {
@@ -456,6 +498,17 @@ export function validateCapability(record, errors) {
       if (!isLayerId('experience', validation.l3Id)) errors.push(err('schema', `validations[${i}].l3Id must be an experience id`))
       if (!isNonEmptyString(validation.contextKey)) errors.push(err('schema', `validations[${i}].contextKey is required`))
       if (!VALIDATION_OUTCOMES.includes(validation.outcome)) errors.push(err('schema', `validations[${i}].outcome must be success|failure`))
+      if (validation.createdBy !== undefined && validation.createdBy !== 'operator') {
+        errors.push(err('validation-origin', `validations[${i}].createdBy must be "operator" when present; model proposals never count as L4 evidence`))
+      }
+      if (validation.createdBy === 'operator') {
+        if (!isNonEmptyString(validation.evidenceDetailId) || !isLayerId('detail', validation.evidenceDetailId)) {
+          errors.push(err('schema', `validations[${i}].evidenceDetailId must be an operator L1 detail id`))
+        }
+        if (validation.createdAt !== undefined && !isIso(validation.createdAt)) {
+          errors.push(err('schema', `validations[${i}].createdAt must be an ISO timestamp`))
+        }
+      }
     }
   }
   if (record.confidence !== undefined && !CONFIDENCE_LEVELS.includes(record.confidence)) {
@@ -550,6 +603,7 @@ export function makeDetail(fields, opts = {}) {
   for (const extra of ['legacyId', 'legacySummary', 'legacyProfile', 'legacySourceFamily']) {
     if (fields[extra] !== undefined) record[extra] = fields[extra]
   }
+  if (fields.grounding !== undefined) record.grounding = fields.grounding
   return record
 }
 

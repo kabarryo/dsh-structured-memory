@@ -9,8 +9,11 @@
 import {
   LAYERS, LAYER_META, UPPER_LAYERS, VALIDATION_OUTCOMES,
   validateRecord, isLayerId, isPrimaryDetail, err,
+  scopeKeyOf, computeContextKey, checkVerbatimGrounding,
 } from './layers.js'
-import { findPrivateMarkers, normalizeMemoryText } from './privacy.js'
+import {
+  findPrivateMarkers, normalizeMemoryText, hashNormalizedText,
+} from './privacy.js'
 
 export function emptyStore() {
   return { details: [], keys: [], experiences: [], capabilities: [], suppressions: [] }
@@ -69,6 +72,473 @@ export function detailSourceFamily(detail) {
     return `artifact:${key}`
   }
   return `artifact:import#${String(detail.id ?? '')}`
+}
+
+// ---------------------------------------------------------------------------
+// E1/E2: liveness, suppression, substantive support and the single
+// "activation evidence" predicate shared by dream validators + validateStore.
+// ---------------------------------------------------------------------------
+
+const SUPPRESSION_TEXT_FIELDS = Object.freeze([
+  'text', 'content', 'statement', 'quote', 'title', 'situation', 'insight',
+  'action', 'outcome', 'limits', 'principle', 'trigger', 'procedure', 'guardrails',
+])
+
+function normalizeRefLike(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.length > 0 ? raw.sessionId : null
+  const seq = Number.isInteger(raw.seq) ? raw.seq : (Number.isInteger(raw.messageSeq) ? raw.messageSeq : null)
+  if (sessionId === null && seq === null) return null
+  return { sessionId, seq }
+}
+
+function refsMatchLike(a, b) {
+  if (a.sessionId !== null && b.sessionId !== null) {
+    if (a.sessionId !== b.sessionId) return false
+    if (a.seq !== null && b.seq !== null) return a.seq === b.seq
+    return true
+  }
+  if (a.sessionId === null && b.sessionId === null) {
+    return a.seq !== null && b.seq !== null && a.seq === b.seq
+  }
+  return false
+}
+
+function recordRefs(record) {
+  const refs = []
+  if (record === null || typeof record !== 'object') return refs
+  if (record.source !== undefined) {
+    const ref = normalizeRefLike(record.source)
+    if (ref !== null) refs.push(ref)
+  }
+  if (Array.isArray(record.sourceRefs)) {
+    for (const raw of record.sourceRefs) {
+      const ref = normalizeRefLike(raw)
+      if (ref !== null) refs.push(ref)
+    }
+  }
+  if (typeof record.sessionId === 'string' && record.sessionId.length > 0) {
+    refs.push({
+      sessionId: record.sessionId,
+      seq: Number.isInteger(record.seq) ? record.seq : (Number.isInteger(record.messageSeq) ? record.messageSeq : null),
+    })
+  } else if (Number.isInteger(record.seq)) {
+    refs.push({ sessionId: null, seq: record.seq })
+  }
+  return refs
+}
+
+function recordTexts(record) {
+  const texts = []
+  if (record === null || typeof record !== 'object') return texts
+  for (const field of SUPPRESSION_TEXT_FIELDS) {
+    const value = record[field]
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (trimmed.length > 0) texts.push(trimmed)
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim().length > 0) texts.push(item.trim())
+      }
+    }
+  }
+  return texts
+}
+
+/**
+ * Pure suppression check (mirrors lifecycle.isSuppressed without importing
+ * lifecycle.js, which imports this module): hash / subjectKey / sourceRefs.
+ */
+/** Revisions of all suppression entries matching a record (undefined when legacy/no revision). */
+function matchingSuppressionRevisions(store, record) {
+  const suppressions = Array.isArray(store?.suppressions) ? store.suppressions : []
+  if (suppressions.length === 0 || record === null || typeof record !== 'object') return []
+  const texts = recordTexts(record)
+  const hashes = new Set(texts.map((text) => hashNormalizedText(text)))
+  const subjectKey = typeof record.subjectKey === 'string' && record.subjectKey.length > 0 ? record.subjectKey : null
+  const refs = recordRefs(record)
+  const revisions = []
+  for (const entry of suppressions) {
+    if (entry === null || typeof entry !== 'object') continue
+    let matched = false
+    if (typeof entry.normalizedTextHash === 'string' && hashes.has(entry.normalizedTextHash)) matched = true
+    if (subjectKey !== null && typeof entry.subjectKey === 'string' && entry.subjectKey === subjectKey) matched = true
+    if (refs.length > 0 && Array.isArray(entry.sourceRefs)) {
+      for (const raw of entry.sourceRefs) {
+        const wanted = normalizeRefLike(raw)
+        if (wanted === null) continue
+        for (const have of refs) if (refsMatchLike(wanted, have)) matched = true
+      }
+    }
+    if (matched) {
+      const revision = Number(entry.createdRevision)
+      revisions.push(Number.isFinite(revision) ? revision : undefined)
+    }
+  }
+  return revisions
+}
+
+export function isSuppressedRecord(store, record) {
+  return matchingSuppressionRevisions(store, record).length > 0
+}
+
+/** A live detail is recorded/corrected, not tombstoned and not suppressed. */
+export function isLiveDetailRecord(store, detail) {
+  if (detail === null || detail === undefined || typeof detail !== 'object') return false
+  if (detail.tombstoned === true || detail.status === 'archived') return false
+  return !isSuppressedRecord(store, detail)
+}
+
+/**
+ * E1 + B2 shared-root semantics: a suppression created after a record was
+ * written (or a legacy suppression without a revision) hides the suppressed
+ * detail itself but does NOT strip it from the evidence of pre-existing
+ * siblings; only revival attempts created after the suppression lose it.
+ */
+export function isDetailUsableAsEvidence(store, detail, recordRevision) {
+  if (detail === null || detail === undefined || typeof detail !== 'object') return false
+  if (detail.tombstoned === true || detail.status === 'archived') return false
+  const revisions = matchingSuppressionRevisions(store, detail)
+  if (revisions.length === 0) return true
+  if (!Number.isFinite(recordRevision)) return false
+  return revisions.some((revision) => !Number.isFinite(revision) || recordRevision <= revision)
+}
+
+/** A live upper-layer record is active, not tombstoned and not suppressed. */
+export function isLiveUpperRecord(store, layer, record) {
+  if (record === null || record === undefined || typeof record !== 'object') return false
+  if (layer !== 'detail' && record.status !== 'active') return false
+  if (record.tombstoned === true || record.status === 'archived') return false
+  return !isSuppressedRecord(store, record)
+}
+
+/**
+ * Eligible primary evidence: primary + non-untrusted + live + qualified
+ * locator. Captured records carrying a `grounding` marker must also prove
+ * verbatim content/quote grounding; legacy captured primaries (existing live
+ * data) have no marker and stay grandfathered.
+ */
+export function isEligiblePrimaryDetail(store, detail, recordRevision) {
+  if (!isDetailUsableAsEvidence(store, detail, recordRevision)) return false
+  if (detail.evidenceGrade !== 'primary') return false
+  if (detail.trust === 'untrusted') return false
+  if (!isPrimaryDetail(detail)) return false
+  if (detail.source?.compactionId !== undefined && detail.grounding !== undefined) {
+    if (detail.grounding?.kind !== 'verbatim') return false
+    if (detail.grounding.quoteHash !== hashNormalizedText(detail.quote ?? '')) return false
+    if (!checkVerbatimGrounding(detail.content, detail.quote).ok) return false
+  }
+  return true
+}
+
+const ASCII_STOPWORDS = new Set([
+  'the', 'and', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'to', 'of',
+  'in', 'on', 'at', 'for', 'with', 'a', 'an', 'this', 'that', 'these', 'those',
+  'it', 'its', 'as', 'by', 'or', 'from', 'but', 'not', 'no', 'yes', 'user', 'users',
+  'agent', 'assistant', 'you', 'your', 'i', 'we', 'our', 'they', 'their', 'has',
+  'have', 'had', 'do', 'does', 'did', 'will', 'would', 'should', 'could', 'can',
+  'may', 'might', 'so', 'if', 'then', 'than', 'there', 'here', 'about', 'into',
+  'over', 'after', 'before', 'under', 'again', 'also', 'just', 'only', 'very',
+  'more', 'most', 'some', 'any', 'all', 'each', 'every', 'such', 'own', 'same',
+  'too', 'now', 'when', 'where', 'which', 'who', 'whom', 'what', 'how', 'why',
+])
+
+const CJK_STOPWORDS = new Set([
+  '用户', '这个', '那个', '这些', '那些', '我们', '你们', '他们', '她们', '它们',
+  '以及', '或者', '但是', '不过', '因为', '所以', '如果', '那么', '就是', '还是',
+  '可以', '需要', '应该', '已经', '没有', '一个', '一种', '一些', '什么', '怎么',
+  '怎样', '为什么', '这样', '那样', '这里', '那里', '时候', '进行', '通过', '对于',
+  '关于', '并且', '而且', '还有', '然后', '其实', '已经', '自己', '大家',
+])
+
+/** Meaningful (stopword-filtered) ASCII tokens + CJK bigrams of a text. */
+export function meaningfulUnits(text) {
+  const units = new Set()
+  const lower = String(text ?? '').toLowerCase()
+  const ascii = lower.match(/[a-z0-9][a-z0-9_'-]*/g) ?? []
+  for (const token of ascii) {
+    if (token.length >= 2 && !ASCII_STOPWORDS.has(token)) units.add(token)
+  }
+  const runs = lower.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []
+  for (const run of runs) {
+    const chars = Array.from(run)
+    for (let i = 0; i + 1 < chars.length; i++) {
+      const bigram = `${chars[i]}${chars[i + 1]}`
+      if (!CJK_STOPWORDS.has(bigram)) units.add(bigram)
+    }
+  }
+  return units
+}
+
+/**
+ * Substantive support threshold: normalized containment, or >=2 meaningful
+ * units with >=50% statement coverage. A single shared stopword or one CJK
+ * bigram ("用户", "the") never qualifies.
+ */
+export function textSubstantivelySupports(statementText, evidenceText) {
+  const statement = normalizeMemoryText(statementText)
+  const evidence = normalizeMemoryText(evidenceText)
+  if (statement.length === 0 || evidence.length === 0) return false
+  const statementUnits = meaningfulUnits(statement)
+  const evidenceUnits = meaningfulUnits(evidence)
+  if (statementUnits.size < 2 || evidenceUnits.size < 2) return false
+  if (statement.length >= 2 && evidence.includes(statement)) return true
+  if (evidence.length >= 2 && statement.includes(evidence)) return true
+  let overlap = 0
+  for (const unit of statementUnits) if (evidenceUnits.has(unit)) overlap += 1
+  return overlap >= 2 && overlap / statementUnits.size >= 0.5
+}
+
+function detailEvidenceTexts(detail) {
+  const texts = []
+  if (typeof detail?.content === 'string' && detail.content.trim().length > 0) texts.push(detail.content)
+  if (typeof detail?.quote === 'string' && detail.quote.trim().length > 0 && detail.quote !== detail.content) texts.push(detail.quote)
+  return texts
+}
+
+/**
+ * Statement support against a list of cited detail ids.
+ *   - `any`: at least one live cited detail substantively supports the text
+ *     (any grade/trust) — this is the fatal "zero lexical grounding" gate.
+ *   - `primarySupporting`: live, eligible primary details that substantively
+ *     support the text — this is what may auto-activate L2.
+ */
+export function statementSupport(store, statement, detailIds, { recordRevision } = {}) {
+  const ids = uniqIds(detailIds)
+  const cited = ids.map((id) => getRecord(store, 'detail', id)).filter(Boolean)
+  const liveDetails = cited.filter((detail) => isDetailUsableAsEvidence(store, detail, recordRevision))
+  const primaryCandidates = liveDetails.filter((detail) => isEligiblePrimaryDetail(store, detail, recordRevision))
+  const supports = (detail) => detailEvidenceTexts(detail).some((text) => textSubstantivelySupports(statement, text))
+  const primarySupporting = primaryCandidates.filter(supports)
+  const any = liveDetails.some(supports)
+  const inactiveDetailIds = ids.filter((id) => {
+    const detail = getRecord(store, 'detail', id)
+    return detail === null || !isDetailUsableAsEvidence(store, detail, recordRevision)
+  })
+  return {
+    any,
+    primarySupporting,
+    primaryCandidates,
+    liveDetails,
+    citedDetails: cited,
+    inactiveDetailIds,
+  }
+}
+
+function uniqIds(list) {
+  const out = []
+  for (const item of list ?? []) if (typeof item === 'string' && !out.includes(item)) out.push(item)
+  return out
+}
+
+function uniqSorted(list) {
+  return [...new Set(list.filter((item) => typeof item === 'string' && item.length > 0))].sort()
+}
+
+function contextFromDetails(details) {
+  const families = uniqSorted(details.map(detailSourceFamily))
+  const scopeKeys = uniqSorted(details.map((detail) => scopeKeyOf(detail?.scope ?? { level: 'global' })))
+  const family = families.length > 0 ? families.join('|') : 'unrooted'
+  const scopeKey = scopeKeys.length > 0 ? scopeKeys.join('|') : 'global'
+  return { scopeKey, family, contextKey: computeContextKey(scopeKey, family) }
+}
+
+/** Deterministic context for an operator validation from its evidence detail. */
+export function deriveContextFromDetails(store, details) {
+  const live = (details ?? []).filter((detail) => detail !== null && detail !== undefined)
+  return contextFromDetails(live)
+}
+
+function emptyActivationEvidence() {
+  return {
+    detailIds: [],
+    details: [],
+    primaryDetails: [],
+    primaryDetailIds: [],
+    families: [],
+    primaryFamilies: [],
+    checkpointOnly: true,
+    untrustedOnly: false,
+    anyPrimaryDetails: 0,
+    derivedCount: 0,
+    liveDerivedCount: 0,
+    rootedDerivedCount: 0,
+    inactiveDerivedIds: [],
+    unrootedDerivedIds: [],
+    distinctContexts: [],
+  }
+}
+
+/**
+ * Live root details reachable from a record regardless of intermediate
+ * statuses. Used ONLY for the trust classification (`untrustedOnly`) and
+ * audit display; activation counting still uses the live-active walk below.
+ */
+function rawRootDetailList(store, layer, record) {
+  const out = new Map()
+  const addDetails = (detailIds) => {
+    for (const detailId of detailIds ?? []) {
+      const detail = getRecord(store, 'detail', detailId)
+      if (detail !== null && isLiveDetailRecord(store, detail) && !out.has(detail.id)) out.set(detail.id, detail)
+    }
+  }
+  if (layer === 'key') {
+    addDetails(record?.derivedFrom)
+  } else if (layer === 'experience') {
+    for (const keyId of record?.derivedFrom ?? []) {
+      const key = getRecord(store, 'key', keyId)
+      if (key !== null) addDetails(key.derivedFrom)
+    }
+  } else if (layer === 'capability') {
+    for (const experienceId of record?.derivedFrom ?? []) {
+      const experience = getRecord(store, 'experience', experienceId)
+      if (experience === null) continue
+      for (const keyId of experience.derivedFrom ?? []) {
+        const key = getRecord(store, 'key', keyId)
+        if (key !== null) addDetails(key.derivedFrom)
+      }
+    }
+  }
+  return [...out.values()]
+}
+
+/**
+ * The single activation-evidence predicate (E1). It walks ONLY live lower
+ * records (active L2 keys for an L3; active primary-rooted L3s for an L4) and
+ * counts only live, non-suppressed primary non-untrusted details that really
+ * support the lower statement. `evidenceFor` remains the display/audit view.
+ */
+export function activationEvidenceForRecord(store, layer, record) {
+  if (record === null || record === undefined || typeof record !== 'object') return emptyActivationEvidence()
+  if (layer === 'key') {
+    const support = statementSupport(store, record.statement ?? '', record.derivedFrom ?? [], { recordRevision: record.createdRevision })
+    const details = support.liveDetails
+    const primaryDetails = support.primarySupporting
+    return {
+      ...emptyActivationEvidence(),
+      detailIds: details.map((detail) => detail.id),
+      details,
+      primaryDetails,
+      primaryDetailIds: primaryDetails.map((detail) => detail.id),
+      families: uniqSorted(details.map(detailSourceFamily)),
+      primaryFamilies: uniqSorted(primaryDetails.map(detailSourceFamily)),
+      checkpointOnly: primaryDetails.length === 0,
+      untrustedOnly: details.length > 0 && details.every((detail) => detail.trust === 'untrusted'),
+      anyPrimaryDetails: support.primaryCandidates.length,
+      derivedCount: uniqIds(record.derivedFrom).length,
+      liveDerivedCount: details.length,
+      rootedDerivedCount: primaryDetails.length > 0 ? 1 : 0,
+      inactiveDerivedIds: support.inactiveDetailIds,
+    }
+  }
+  if (layer === 'experience') {
+    const derivedIds = uniqIds(record.derivedFrom)
+    const keyRecords = derivedIds.map((id) => getRecord(store, 'key', id)).filter(Boolean)
+    const liveKeys = keyRecords.filter((key) => isLiveUpperRecord(store, 'key', key))
+    const liveKeyIds = new Set(liveKeys.map((key) => key.id))
+    const detailMap = new Map()
+    const primaryMap = new Map()
+    const unrootedDerivedIds = []
+    for (const key of liveKeys) {
+      const ev = activationEvidenceForRecord(store, 'key', key)
+      for (const detail of ev.details) if (!detailMap.has(detail.id)) detailMap.set(detail.id, detail)
+      for (const detail of ev.primaryDetails) if (!primaryMap.has(detail.id)) primaryMap.set(detail.id, detail)
+      if (ev.primaryDetails.length === 0) unrootedDerivedIds.push(key.id)
+    }
+    const details = [...detailMap.values()]
+    const primaryDetails = [...primaryMap.values()]
+    const rawDetails = rawRootDetailList(store, 'experience', record)
+    const untrustedOnly = rawDetails.length > 0 && rawDetails.every((detail) => detail.trust === 'untrusted')
+    return {
+      ...emptyActivationEvidence(),
+      detailIds: details.map((detail) => detail.id),
+      details,
+      primaryDetails,
+      primaryDetailIds: primaryDetails.map((detail) => detail.id),
+      families: uniqSorted(details.map(detailSourceFamily)),
+      primaryFamilies: uniqSorted(primaryDetails.map(detailSourceFamily)),
+      checkpointOnly: primaryDetails.length === 0,
+      untrustedOnly,
+      anyPrimaryDetails: details.filter((detail) => isEligiblePrimaryDetail(store, detail)).length,
+      derivedCount: derivedIds.length,
+      liveDerivedCount: liveKeys.length,
+      rootedDerivedCount: liveKeys.length - unrootedDerivedIds.length,
+      inactiveDerivedIds: derivedIds.filter((id) => !liveKeyIds.has(id)),
+      unrootedDerivedIds,
+    }
+  }
+  if (layer === 'capability') {
+    const derivedIds = uniqIds(record.derivedFrom)
+    const expRecords = derivedIds.map((id) => getRecord(store, 'experience', id)).filter(Boolean)
+    const liveExps = expRecords.filter((experience) => isLiveUpperRecord(store, 'experience', experience))
+    const evMap = new Map()
+    const detailMap = new Map()
+    const primaryMap = new Map()
+    const rootedExps = []
+    for (const experience of liveExps) {
+      const ev = activationEvidenceForRecord(store, 'experience', experience)
+      evMap.set(experience.id, ev)
+      for (const detail of ev.details) if (!detailMap.has(detail.id)) detailMap.set(detail.id, detail)
+      for (const detail of ev.primaryDetails) if (!primaryMap.has(detail.id)) primaryMap.set(detail.id, detail)
+      const rooted = ev.primaryFamilies.length >= 2 && ev.inactiveDerivedIds.length === 0 && ev.liveDerivedCount >= 2 && !ev.untrustedOnly
+      if (rooted) rootedExps.push(experience)
+    }
+    const details = [...detailMap.values()]
+    const primaryDetails = [...primaryMap.values()]
+    const rawDetails = rawRootDetailList(store, 'capability', record)
+    const untrustedOnly = rawDetails.length > 0 && rawDetails.every((detail) => detail.trust === 'untrusted')
+    const distinctContexts = uniqSorted(rootedExps.map((experience) => deriveExperienceContext(store, experience).contextKey))
+    const liveExpIds = new Set(liveExps.map((experience) => experience.id))
+    const rootedIds = new Set(rootedExps.map((experience) => experience.id))
+    return {
+      ...emptyActivationEvidence(),
+      detailIds: details.map((detail) => detail.id),
+      details,
+      primaryDetails,
+      primaryDetailIds: primaryDetails.map((detail) => detail.id),
+      families: uniqSorted(details.map(detailSourceFamily)),
+      primaryFamilies: uniqSorted(primaryDetails.map(detailSourceFamily)),
+      checkpointOnly: primaryDetails.length === 0,
+      untrustedOnly,
+      anyPrimaryDetails: details.filter((detail) => isEligiblePrimaryDetail(store, detail)).length,
+      derivedCount: derivedIds.length,
+      liveDerivedCount: liveExps.length,
+      rootedDerivedCount: rootedExps.length,
+      inactiveDerivedIds: derivedIds.filter((id) => !liveExpIds.has(id)),
+      unrootedDerivedIds: liveExps.filter((experience) => !rootedIds.has(experience.id)).map((experience) => experience.id),
+      distinctContexts,
+    }
+  }
+  return emptyActivationEvidence()
+}
+
+export function activationEvidence(store, layer, id) {
+  const record = getRecord(store, layer, id)
+  if (record === null) return emptyActivationEvidence()
+  return activationEvidenceForRecord(store, layer, record)
+}
+
+/**
+ * Plugin-computed L3 context (E3): derived from the host-verifiable source
+ * families + scopes of the supporting primary L1 details, never from
+ * model-chosen `context.family` / `context.scopeKey`.
+ */
+export function deriveExperienceContext(store, experience) {
+  const ev = activationEvidenceForRecord(store, 'experience', experience)
+  let details = ev.primaryDetails
+  if (ev.primaryFamilies.length === 0 || details.length === 0) {
+    const fallback = []
+    for (const keyId of experience?.derivedFrom ?? []) {
+      const key = getRecord(store, 'key', keyId)
+      if (key === null) continue
+      for (const detailId of key.derivedFrom ?? []) {
+        const detail = getRecord(store, 'detail', detailId)
+        if (detail !== null && isLiveDetailRecord(store, detail)) fallback.push(detail)
+      }
+    }
+    details = fallback
+  }
+  return contextFromDetails(details)
 }
 
 /** Detail ids reachable from an upper-layer record by walking adjacent layers. */
@@ -132,7 +602,7 @@ export function evidenceFor(store, layer, id) {
 
 /** Read-only support projection stored on L3 records. */
 export function computeExperienceSupport(store, experience) {
-  const evidence = evidenceFor(store, 'experience', experience.id)
+  const evidence = activationEvidenceForRecord(store, 'experience', experience)
   return {
     l2Ids: [...(experience.derivedFrom ?? [])],
     detailCount: evidence.details.length,
@@ -156,54 +626,125 @@ export function computeExperienceConfidence(store, experience) {
 }
 
 /**
+ * A signed operator validation counts only when:
+ *   - createdBy === 'operator' (model proposals never qualify),
+ *   - outcome is success/failure, l3Id is an experience in derivedFrom,
+ *   - contextKey is the plugin-derived context of a real operator L1 detail
+ *     referenced by evidenceDetailId (never an arbitrary/model string),
+ *   - that evidence detail is a live, operator-authored primary detail,
+ *   - the validation context differs from the source L3's own context.
+ * Returns `{valid, reason?}`.
+ */
+export function checkOperatorValidation(store, capability, validation) {
+  if (validation === null || typeof validation !== 'object') return { valid: false, reason: 'not-an-object' }
+  if (validation.createdBy !== 'operator') return { valid: false, reason: 'not-operator-signed' }
+  if (validation.outcome !== 'success' && validation.outcome !== 'failure') return { valid: false, reason: 'invalid-outcome' }
+  if (typeof validation.contextKey !== 'string' || validation.contextKey.length === 0) return { valid: false, reason: 'missing-context' }
+  if (!(capability.derivedFrom ?? []).includes(validation.l3Id)) return { valid: false, reason: 'l3-not-derived' }
+  const l3 = getRecord(store, 'experience', validation.l3Id)
+  if (l3 === null) return { valid: false, reason: 'l3-missing' }
+  if (!isLiveUpperRecord(store, 'experience', l3)) return { valid: false, reason: 'l3-not-active' }
+  const l3Evidence = activationEvidenceForRecord(store, 'experience', l3)
+  if (l3Evidence.primaryFamilies.length < 2 || l3Evidence.inactiveDerivedIds.length > 0 || l3Evidence.untrustedOnly) {
+    return { valid: false, reason: 'l3-not-primary-rooted' }
+  }
+  if (typeof validation.evidenceDetailId !== 'string' || validation.evidenceDetailId.length === 0) {
+    return { valid: false, reason: 'missing-evidence-detail' }
+  }
+  const evidenceDetail = getRecord(store, 'detail', validation.evidenceDetailId)
+  if (evidenceDetail === null) return { valid: false, reason: 'evidence-detail-missing' }
+  if (!isEligiblePrimaryDetail(store, evidenceDetail)) return { valid: false, reason: 'evidence-detail-not-primary' }
+  if (evidenceDetail.source?.actor !== 'operator') return { valid: false, reason: 'evidence-not-operator-authored' }
+  const derivedContext = deriveContextFromDetails(store, [evidenceDetail])
+  if (derivedContext.contextKey !== validation.contextKey) return { valid: false, reason: 'context-not-derived-from-evidence' }
+  const l3Context = deriveExperienceContext(store, l3)
+  if (derivedContext.contextKey === l3Context.contextKey) return { valid: false, reason: 'validation-context-same' }
+  return { valid: true }
+}
+
+/**
  * Cross-context check for L4.
- * Valid when either:
- *   (a) >=2 derived L3s from distinct contextKeys, or
- *   (b) >=1 derived L3 + >=1 successful migration validation on a contextKey
- *       different from that L3's own context;
- * and every derived L3 is rooted in primary evidence (not checkpoint-only,
- * not untrusted-only).
+ * Activation basis requires either:
+ *   (a) >=2 derived L3s that are live, active, primary-rooted and have
+ *       >=2 distinct plugin-derived contextKeys; or
+ *   (b) >=1 signed operator success validation for an active primary-rooted
+ *       derived L3, grounded in an operator L1 detail with a different
+ *       plugin-derived context.
+ * Every derived L3 must be live + active + primary-rooted; model-supplied
+ * validations are never counted.
  */
 export function checkCapabilityEvidence(store, capability) {
   const reasons = []
-  const derived = (capability.derivedFrom ?? []).map((id) => getRecord(store, 'experience', id)).filter(Boolean)
-  if (derived.length === 0) reasons.push({ code: 'capability-no-derived', message: 'capability must derive from at least one experience' })
-  for (const l3 of derived) {
-    const evidence = evidenceFor(store, 'experience', l3.id)
-    if (evidence.primaryDetails.length === 0) {
-      reasons.push({ code: 'l3-not-rooted-primary', message: `derived experience ${l3.id} is not rooted in primary evidence` })
-    }
-    if (evidence.untrustedOnly) {
+  const derivedIds = uniqIds(capability.derivedFrom)
+  const derived = derivedIds.map((id) => getRecord(store, 'experience', id))
+  if (derived.length === 0 || derived.every((record) => record === null)) {
+    reasons.push({ code: 'capability-no-derived', message: 'capability must derive from at least one experience' })
+  }
+  const rootedContexts = []
+  let rootedDerived = 0
+  let liveDerived = 0
+  for (let i = 0; i < derivedIds.length; i++) {
+    const l3 = derived[i]
+    if (l3 === null) continue
+    const evidence = activationEvidenceForRecord(store, 'experience', l3)
+    const active = isLiveUpperRecord(store, 'experience', l3)
+    if (active) liveDerived += 1
+    const untrustedL3 = l3.trust === 'untrusted' || evidence.untrustedOnly
+    if (untrustedL3) {
       reasons.push({ code: 'l3-untrusted', message: `derived experience ${l3.id} only derives from untrusted evidence` })
     }
+    if (!active) {
+      reasons.push({ code: 'l3-not-active', message: `derived experience ${l3.id} is not live active` })
+    }
+    if (evidence.inactiveDerivedIds.length > 0) {
+      reasons.push({ code: 'l3-inactive-source', message: `derived experience ${l3.id} still cites non-active/expired L2 keys` })
+    }
+    if (evidence.primaryFamilies.length < 2) {
+      reasons.push({ code: 'l3-not-rooted-primary', message: `derived experience ${l3.id} is not rooted in primary evidence` })
+    }
+    if (active && evidence.primaryFamilies.length >= 2 && evidence.inactiveDerivedIds.length === 0 && evidence.liveDerivedCount >= 2 && !untrustedL3) {
+      rootedDerived += 1
+      rootedContexts.push(deriveExperienceContext(store, l3).contextKey)
+    }
   }
-  const derivedContexts = new Set(derived.map((l3) => l3.context?.contextKey).filter(Boolean))
+  const derivedContexts = new Set(rootedContexts)
   const validations = Array.isArray(capability.validations) ? capability.validations : []
-  const successMigrations = validations.filter((validation) => {
-    if (validation.outcome !== 'success') return false
-    const l3 = getRecord(store, 'experience', validation.l3Id)
-    if (l3 === null) return false
-    return validation.contextKey !== (l3.context?.contextKey ?? null)
-  })
-  const crossContext = derivedContexts.size >= 2
-  const migrated = derived.length >= 1 && successMigrations.length >= 1
-  if (!crossContext && !migrated) {
-    reasons.push({ code: 'capability-no-cross-context', message: 'capability needs L3s from >=2 contexts or a successful migration validation' })
+  const validOperatorValidations = []
+  for (const validation of validations) {
+    const check = checkOperatorValidation(store, capability, validation)
+    if (check.valid) validOperatorValidations.push(validation)
   }
+  const successMigrations = validOperatorValidations.filter((validation) => validation.outcome === 'success')
+  const crossContext = derivedContexts.size >= 2
+  const migrated = successMigrations.length >= 1
+  if (!crossContext && !migrated) {
+    reasons.push({ code: 'capability-no-cross-context', message: 'capability needs >=2 active primary-rooted derived L3s from distinct contexts or an operator-signed successful validation' })
+  }
+  const structuralOk = derivedIds.length > 0 &&
+    rootedDerived === derivedIds.length &&
+    liveDerived === derivedIds.length &&
+    !reasons.some((item) => item.code === 'l3-untrusted' || item.code === 'l3-not-active' || item.code === 'l3-inactive-source' || item.code === 'l3-not-rooted-primary')
+  // Explicit user acceptance is a manual activation basis, but only for a
+  // structurally sound capability (all derived L3 live+active+primary-rooted).
+  const manualOk = structuralOk && capability.userAccepted === true
   return {
-    ok: reasons.length === 0,
+    ok: structuralOk && (crossContext || migrated),
     reasons,
+    structuralOk,
     derivedCount: derived.length,
+    liveDerivedCount: liveDerived,
+    rootedDerivedCount: rootedDerived,
     distinctContexts: derivedContexts.size,
     crossContext,
     migrated,
     hasSuccessMigration: migrated,
+    operatorValidationCount: validOperatorValidations.length,
+    manualOk,
   }
 }
 
 export function computeCapabilityConfidence(store, capability) {
   const evidence = checkCapabilityEvidence(store, capability)
-  const successes = (capability.validations ?? []).filter((validation) => validation.outcome === 'success').length
   if (evidence.hasSuccessMigration && evidence.distinctContexts >= 2) return 'high'
   if (evidence.hasSuccessMigration || evidence.distinctContexts >= 2) return 'medium'
   return 'low'
@@ -296,6 +837,9 @@ export function validateStore(store, options = {}) {
       if (!VALIDATION_OUTCOMES.includes(validation.outcome)) {
         pushError(errors, 'schema', `capability ${capability.id}.validations[${i}] has invalid outcome`, { id: capability.id })
       }
+      if (typeof validation.evidenceDetailId === 'string' && !byLayer.detail.has(validation.evidenceDetailId)) {
+        pushError(errors, 'dangling-reference', `capability ${capability.id}.validations[${i}] references missing detail ${validation.evidenceDetailId}`, { id: capability.id })
+      }
     }
   }
   for (const detail of store.details) {
@@ -309,16 +853,21 @@ export function validateStore(store, options = {}) {
   for (const key of store.keys) {
     if (key.status !== 'active') continue
     activeCounts.key++
-    const evidence = evidenceFor(store, 'key', key.id)
+    const evidence = activationEvidenceForRecord(store, 'key', key)
+    const accepted = key.userAccepted === true || key.migrationAccepted === true
     if (evidence.details.length === 0) {
       pushError(errors, 'active-no-evidence', `active key ${key.id} has no resolvable evidence`, { id: key.id })
       continue
     }
-    if (evidence.untrustedOnly && key.userAccepted !== true && key.migrationAccepted !== true) {
+    if (evidence.untrustedOnly && !accepted) {
       pushError(errors, 'untrusted-active', `active key ${key.id} only derives from untrusted evidence`, { id: key.id })
     }
-    if (evidence.primaryDetails.length === 0 && key.userAccepted !== true && key.migrationAccepted !== true) {
-      pushError(errors, 'checkpoint-only-active', `active key ${key.id} has only checkpoint evidence and is not userAccepted/migrationAccepted`, { id: key.id })
+    if (evidence.primaryDetails.length === 0 && !accepted) {
+      if (evidence.anyPrimaryDetails > 0) {
+        pushError(errors, 'key-primary-evidence-not-supporting', `active key ${key.id} has primary detail(s) that do not substantively support its statement`, { id: key.id })
+      } else {
+        pushError(errors, 'checkpoint-only-active', `active key ${key.id} has only checkpoint evidence and is not userAccepted/migrationAccepted`, { id: key.id })
+      }
     }
   }
   for (const experience of store.experiences) {
@@ -328,12 +877,22 @@ export function validateStore(store, options = {}) {
     if (derived.length < minL2) {
       pushError(errors, 'l3-insufficient-l2', `active experience ${experience.id} cites ${derived.length} L2 (< ${minL2})`, { id: experience.id })
     }
-    const evidence = evidenceFor(store, 'experience', experience.id)
+    const evidence = activationEvidenceForRecord(store, 'experience', experience)
+    if (evidence.inactiveDerivedIds.length > 0) {
+      pushError(errors, 'l3-inactive-source', `active experience ${experience.id} cites non-active or missing L2 keys: ${evidence.inactiveDerivedIds.join(', ')}`, { id: experience.id })
+    }
     if (evidence.primaryFamilies.length < 2) {
       pushError(errors, 'l3-insufficient-families', `active experience ${experience.id} has ${evidence.primaryFamilies.length} primary source families (< 2); checkpoint does not count as an independent source`, { id: experience.id })
     }
     if (evidence.untrustedOnly) {
       pushError(errors, 'untrusted-active', `active experience ${experience.id} only derives from untrusted evidence`, { id: experience.id })
+    }
+    const derivedContext = deriveExperienceContext(store, experience)
+    if (experience.context?.contextKey !== derivedContext.contextKey || experience.context?.family !== derivedContext.family || (experience.context?.scopeKey ?? 'global') !== derivedContext.scopeKey) {
+      // Older/hand-built stores may carry a display context. L4 cross-context
+      // decisions never trust `context` (deriveExperienceContext recomputes it
+      // from primary evidence), so this is visible as a warning only.
+      warnings.push(err('l3-context-not-derived', `experience ${experience.id} context differs from the plugin-derived evidence context (${derivedContext.family}); activation uses the derived context`, { id: experience.id }))
     }
     // Keep the derived support projection honest (it is recomputable and read-only).
     if (experience.support !== undefined) {
@@ -353,9 +912,17 @@ export function validateStore(store, options = {}) {
     activeCounts.capability++
     const check = checkCapabilityEvidence(store, capability)
     for (const reason of check.reasons) {
+      if (reason.code === 'capability-no-cross-context' && check.manualOk) continue
       pushError(errors, reason.code, `active capability ${capability.id}: ${reason.message}`, { id: capability.id })
     }
-    const evidence = evidenceFor(store, 'capability', capability.id)
+    for (let i = 0; i < (capability.validations ?? []).length; i++) {
+      const validation = capability.validations[i]
+      const origin = checkOperatorValidation(store, capability, validation)
+      if (!origin.valid) {
+        pushError(errors, 'capability-unverified-validation', `active capability ${capability.id}.validations[${i}] is not a valid operator-signed evidence-backed validation (${origin.reason})`, { id: capability.id })
+      }
+    }
+    const evidence = activationEvidenceForRecord(store, 'capability', capability)
     if (evidence.untrustedOnly) {
       pushError(errors, 'untrusted-active', `active capability ${capability.id} only derives from untrusted evidence`, { id: capability.id })
     }

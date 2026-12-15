@@ -62,8 +62,10 @@ export const OP_FIELDS = Object.freeze({
   },
   transition_key: { required: ['id', 'to', 'reason'], optional: ['by'] },
   create_experience: {
-    required: ['tmpId', 'situation', 'insight', 'outcome', 'limits', 'context', 'derivedFrom'],
-    optional: ['action', 'title', 'scope', 'tags', 'supersedes'],
+    required: ['tmpId', 'situation', 'insight', 'outcome', 'limits', 'derivedFrom'],
+    // `context` is accepted for backwards compatibility but IGNORED: the
+    // plugin derives the L3 context deterministically from primary evidence.
+    optional: ['action', 'title', 'scope', 'tags', 'supersedes', 'context'],
     derivedFromLayer: 'key',
   },
   update_experience: {
@@ -75,13 +77,15 @@ export const OP_FIELDS = Object.freeze({
   transition_experience: { required: ['id', 'to', 'reason'], optional: ['by'] },
   create_capability: {
     required: ['tmpId', 'principle', 'trigger', 'guardrails', 'limits', 'derivedFrom'],
-    optional: ['procedure', 'validations', 'title', 'scope', 'tags', 'supersedes'],
+    // Model validations are not accepted at all: L4 validation evidence is
+    // operator-signed only (see lifecycle.recordCapabilityValidation).
+    optional: ['procedure', 'title', 'scope', 'tags', 'supersedes'],
     derivedFromLayer: 'experience',
   },
   update_capability: {
     required: ['id'],
-    optional: ['principle', 'trigger', 'guardrails', 'limits', 'procedure', 'validations', 'title', 'scope', 'tags', 'derivedFrom', 'reason'],
-    atLeastOne: ['principle', 'trigger', 'guardrails', 'limits', 'procedure', 'validations', 'title', 'scope', 'tags', 'derivedFrom'],
+    optional: ['principle', 'trigger', 'guardrails', 'limits', 'procedure', 'title', 'scope', 'tags', 'derivedFrom', 'reason'],
+    atLeastOne: ['principle', 'trigger', 'guardrails', 'limits', 'procedure', 'title', 'scope', 'tags', 'derivedFrom'],
     derivedFromLayer: 'experience',
   },
   transition_capability: { required: ['id', 'to', 'reason'], optional: ['by'] },
@@ -381,7 +385,7 @@ function validateOpField(name, key, value, i, errors) {
       checkScope(errors, value, at, i)
       return
     case 'context':
-      checkContext(errors, value, at, i, { requireFamily: name === 'create_experience' })
+      checkContext(errors, value, at, i, { requireFamily: false })
       return
     case 'derivedFrom': {
       const refLayer = OP_FIELDS[name]?.derivedFromLayer ?? null

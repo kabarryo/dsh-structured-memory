@@ -152,6 +152,14 @@ export async function exportBundle(repo, { includeInactive = true, now = Date.no
   for (const record of keys) for (const id of rootDetailIds(store, 'key', record.id)) detailIds.add(id)
   for (const record of experiences) for (const id of rootDetailIds(store, 'experience', record.id)) detailIds.add(id)
   for (const record of capabilities) for (const id of rootDetailIds(store, 'capability', record.id)) detailIds.add(id)
+  // Operator-signed validations are grounded in an operator L1 detail: keep
+  // that evidence in the active view too so the imported validation can still
+  // reference a real detail (never a dangling id).
+  for (const record of capabilities) {
+    for (const validation of Array.isArray(record.validations) ? record.validations : []) {
+      if (typeof validation?.evidenceDetailId === 'string') detailIds.add(validation.evidenceDetailId)
+    }
+  }
   const details = (store.details ?? []).filter((record) => detailIds.has(record.id))
   return buildV3Bundle({
     payload: { details, keys, experiences, capabilities },
@@ -559,7 +567,15 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
     for (const validation of Array.isArray(record.validations) ? record.validations : []) {
       const mappedL3 = idMap.experience.get(validation.l3Id)
       if (mappedL3 === undefined) continue
-      validations.push({ ...clone(validation), l3Id: mappedL3 })
+      const mappedEvidence = typeof validation.evidenceDetailId === 'string' ? idMap.detail.get(validation.evidenceDetailId) : undefined
+      // An operator validation without its grounded evidence detail cannot be
+      // replayed/verified after import; drop it instead of dangling.
+      if (validation.createdBy === 'operator' && mappedEvidence === undefined) continue
+      validations.push({
+        ...clone(validation),
+        l3Id: mappedL3,
+        ...(mappedEvidence !== undefined ? { evidenceDetailId: mappedEvidence } : {}),
+      })
     }
     const capability = {
       ...clone(record),

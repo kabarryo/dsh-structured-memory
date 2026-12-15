@@ -168,12 +168,12 @@ function multiSessionBase() {
     ],
     experiences: [
       experience('e_a', {
-        derivedFrom: ['k_a1', 'k_a2'], family: 'memory-dedup',
+        derivedFrom: ['k_a1', 'k_a2'], family: 'session:sess-a|session:sess-b',
         situation: '长期记忆累积重复时', insight: '按会话来源族归并证据再去重',
         outcome: '避免把同一会话的多次摘要当独立来源', limits: '不适用于无会话来源的导入证据',
       }),
       experience('e_b', {
-        derivedFrom: ['k_b1', 'k_b2'], family: 'memory-write',
+        derivedFrom: ['k_b1', 'k_b2'], family: 'session:sess-c|session:sess-d',
         situation: '整理结果准备写回记忆库时', insight: '先校验再切换版本并保留来源',
         outcome: '避免整理产物污染当前上下文', limits: '不适用于只读查询',
       }),
@@ -584,7 +584,7 @@ test('v3-dream-core: anchor preservation on update/supersede -> review unless re
   checkStore(autoApplied.store)
 
   // dropping a URL anchor with no reason -> review; keeping the URL -> no anchor review
-  const pUrlDrop = patch('integrate', [{ op: 'update_key', id: 'k_api', statement: '接口改为内部网关，超时 30 秒' }])
+  const pUrlDrop = patch('integrate', [{ op: 'update_key', id: 'k_api', statement: '接口地址为 https://internal.example/gateway，超时 30 秒' }])
   const rUrlDrop = validate({ store: base, patch: pUrlDrop })
   assert(rUrlDrop.ok)
   assert(rUrlDrop.ops[0].reasons.includes('anchor-review'), JSON.stringify(rUrlDrop.ops[0].reasons))
@@ -688,10 +688,11 @@ test('v3-dream-core: L3 needs >=minL2Sources keys and >=2 distinct primary sourc
   assertEqual(sameSession.appliedStore.experiences.length, 1)
   assertEqual(sameSession.appliedStore.experiences[0].status, 'candidate')
   assertEqual(sameSession.acceptOnlyStore.experiences.length, 0)
-  // contextKey computed by the plugin
+  // contextKey is computed by the plugin from primary evidence source families (model context is ignored)
   const staged = sameSession.appliedStore.experiences[0]
-  assertEqual(staged.context.contextKey, computeContextKey('global', 'deploy-service'))
-  assertEqual(staged.context.family, 'deploy-service')
+  assertEqual(staged.context.family, 'session:sess-same')
+  assertEqual(staged.context.scopeKey, 'global')
+  assertEqual(staged.context.contextKey, computeContextKey('global', 'session:sess-same'))
   checkStore(sameSession.appliedStore)
 
   // adding a key rooted in a second session gives 2 primary families -> active + accept
@@ -700,7 +701,8 @@ test('v3-dream-core: L3 needs >=minL2Sources keys and >=2 distinct primary sourc
   assertEqual(twoFamilies.ops[0].decision, 'accept')
   assertEqual(twoFamilies.ops[0].status, 'active')
   assertEqual(twoFamilies.appliedStore.experiences[0].status, 'active')
-  assertEqual(twoFamilies.appliedStore.experiences[0].context.contextKey, computeContextKey('global', 'deploy-service'))
+  assertEqual(twoFamilies.appliedStore.experiences[0].context.family, 'session:sess-other|session:sess-same')
+  assertEqual(twoFamilies.appliedStore.experiences[0].context.contextKey, computeContextKey('global', 'session:sess-other|session:sess-same'))
   // computed projections are stored and match the invariants
   const activeSupport = twoFamilies.appliedStore.experiences[0].support
   assert(activeSupport !== undefined, 'active experience must carry a support projection')
@@ -730,7 +732,7 @@ test('v3-dream-core: L3 needs >=minL2Sources keys and >=2 distinct primary sourc
   const existingActive = checkStore({
     ...base,
     experiences: [experience('e_existing', {
-      derivedFrom: ['k_s1', 'k_s3'], family: 'deploy-service',
+      derivedFrom: ['k_s1', 'k_s3'], family: 'session:sess-other|session:sess-same',
       situation: '当部署本地服务时', insight: '先运行迁移脚本并在启动前备份数据库',
       outcome: '部署后服务端口可用且数据可恢复', limits: '不适用于只读查询服务',
     })],
@@ -798,105 +800,62 @@ test('v3-dream-core: migration legacy-profile details never count as primary sou
 // L4 capabilities
 // ---------------------------------------------------------------------------
 
-test('v3-dream-core: L4 cross-context review vs success migration validation accept; fatal without any cross-context basis', async () => {
+test('v3-dream-core: L4 auto-activates only on >=2 real distinct contexts; single-context review/userAccept; model validations rejected', async () => {
   const base = multiSessionBase()
   const eA = base.experiences.find((e) => e.id === 'e_a')
   const eB = base.experiences.find((e) => e.id === 'e_b')
-  const newContextKey = computeContextKey('global', 'fresh-context')
   const capFields = {
     tmpId: 'n1', principle: '跨情境验证前保留为候选，不急于泛化',
     trigger: '当同一经验只在一个情境出现时', guardrails: '不得用同一情境的证据冒充跨情境验证',
     limits: '不适用于已有成功迁移记录的情境', derivedFrom: ['e_a', 'e_b'],
   }
-  // 2 contexts, no migration validation -> candidate + review l4-no-migration-validation
+  // two active, primary-rooted L3s with real distinct plugin-derived contexts -> auto-active in balanced
   const crossRes = validate({ store: base, patch: patch('generalize', [{ op: 'create_capability', ...capFields }]) })
   assert(crossRes.ok, JSON.stringify(crossRes.errors))
-  assertEqual(crossRes.ops[0].decision, 'review')
-  assert(crossRes.ops[0].reasons.includes('l4-no-migration-validation'), JSON.stringify(crossRes.ops[0].reasons))
-  assertEqual(crossRes.ops[0].status, 'candidate')
+  assertEqual(crossRes.ops[0].decision, 'accept')
+  assertEqual(crossRes.ops[0].status, 'active')
   assertEqual(crossRes.appliedStore.capabilities.length, 1)
-  assertEqual(crossRes.appliedStore.capabilities[0].status, 'candidate')
-  assertEqual(crossRes.acceptOnlyStore.capabilities.length, 0)
-  checkStore(crossRes.appliedStore)
-  assertEqual(applyValidatedPatch(base, crossRes).store, base)
-
-  // userAccept: active + userAccepted:true
-  const userRes = validate({ store: base, patch: patch('generalize', [{ op: 'create_capability', ...capFields }]), userAccept: true })
-  assert(userRes.ok, JSON.stringify(userRes.errors))
-  assertEqual(userRes.ops[0].decision, 'accept')
-  assertEqual(userRes.appliedStore.capabilities[0].status, 'active')
-  assertEqual(userRes.appliedStore.capabilities[0].userAccepted, true)
-  checkStore(userRes.appliedStore)
-  assertEqual(applyValidatedPatch(base, userRes).appliedOpIndexes, [0])
-
-  // success migration validation on a different contextKey -> active + accept
-  const migratedRes = validate({
-    store: base,
-    patch: patch('generalize', [{
-      op: 'create_capability', tmpId: 'n2', principle: '先保留候选再跨情境验证',
-      trigger: '当经验只来自单一情境时', guardrails: '不得跳过迁移验证', limits: '已有成功迁移记录时不适用',
-      derivedFrom: ['e_a'],
-      validations: [{ l3Id: 'e_a', contextKey: newContextKey, outcome: 'success' }],
-    }]),
-  })
-  assert(migratedRes.ok, JSON.stringify(migratedRes.errors))
-  assertEqual(migratedRes.ops[0].decision, 'accept')
-  assertEqual(migratedRes.appliedStore.capabilities[0].status, 'active')
-  assertEqual(migratedRes.appliedStore.capabilities[0].confidence, 'medium')
-  assert(typeof migratedRes.appliedStore.capabilities[0].lastValidatedAt === 'string', 'migration validation sets lastValidatedAt')
-  assert(Number.isFinite(Date.parse(migratedRes.appliedStore.capabilities[0].lastValidatedAt)))
-  checkStore(migratedRes.appliedStore)
-  assertEqual(applyValidatedPatch(base, migratedRes).store, migratedRes.appliedStore)
-
-  // the cross-context-only review draft has confidence but no lastValidatedAt (never validated)
+  assertEqual(crossRes.appliedStore.capabilities[0].status, 'active')
+  assertEqual(crossRes.appliedStore.capabilities[0].userAccepted, undefined)
+  assertEqual(crossRes.appliedStore.capabilities[0].validations, [])
   assertEqual(crossRes.appliedStore.capabilities[0].confidence, 'medium')
   assertEqual(crossRes.appliedStore.capabilities[0].lastValidatedAt, undefined)
+  checkStore(crossRes.appliedStore)
+  assertEqual(applyValidatedPatch(base, crossRes).store, crossRes.appliedStore)
 
-  // userAccepted activation is an explicit confirmation: lastValidatedAt is stamped
-  assertEqual(userRes.appliedStore.capabilities[0].userAccepted, true)
-  assert(typeof userRes.appliedStore.capabilities[0].lastValidatedAt === 'string', 'userAccept active capability gets lastValidatedAt')
-  assertEqual(userRes.appliedStore.capabilities[0].confidence, 'medium')
+  // one context only (single active primary-rooted L3) -> candidate + review; userAccept may activate explicitly
+  const oneCtx = { ...capFields, derivedFrom: ['e_a'] }
+  const singleRes = validate({ store: base, patch: patch('generalize', [{ op: 'create_capability', ...oneCtx }]) })
+  assert(singleRes.ok, JSON.stringify(singleRes.errors))
+  assertEqual(singleRes.ops[0].decision, 'review')
+  assert(singleRes.ops[0].reasons.includes('l4-no-cross-context'), JSON.stringify(singleRes.ops[0].reasons))
+  assertEqual(singleRes.appliedStore.capabilities[0].status, 'candidate')
+  checkStore(singleRes.appliedStore)
+  const singleUser = validate({ store: base, patch: patch('generalize', [{ op: 'create_capability', ...oneCtx }]), userAccept: true })
+  assert(singleUser.ok, JSON.stringify(singleUser.errors))
+  assertEqual(singleUser.ops[0].decision, 'accept')
+  assertEqual(singleUser.appliedStore.capabilities[0].status, 'active')
+  assertEqual(singleUser.appliedStore.capabilities[0].userAccepted, true)
+  checkStore(singleUser.appliedStore)
 
-  // success validation in the SAME context as the L3 -> fatal
-  const sameCtx = validate({
+  // model-supplied validations are not part of the patch schema: rejected, never active
+  const modelValidation = validate({
     store: base,
     patch: patch('generalize', [{
-      op: 'create_capability', tmpId: 'n3', principle: '同情境验证不算迁移',
-      trigger: '当经验只来自单一情境时', guardrails: '不得跳过迁移验证', limits: '无',
+      op: 'create_capability', tmpId: 'n2', principle: '模型不能自证迁移验证',
+      trigger: '当经验只来自单一情境时', guardrails: '不得跳过证据', limits: '无',
       derivedFrom: ['e_a'],
-      validations: [{ l3Id: 'e_a', contextKey: eA.context.contextKey, outcome: 'success' }],
+      validations: [{ l3Id: 'e_a', contextKey: computeContextKey('global', 'fabricated'), outcome: 'success' }],
     }]),
   })
-  assertEqual(sameCtx.ok, false)
-  assert(sameCtx.errors.some((e) => e.code === 'validation-context-same'), JSON.stringify(sameCtx.errors))
+  assertEqual(modelValidation.ok, false)
+  assert(modelValidation.errors.some((e) => e.code === 'unknown-field' && e.path?.includes('validations')), JSON.stringify(modelValidation.errors))
+  assertEqual(modelValidation.appliedStore, base)
 
-  // no cross-context basis at all (one L3, no migration validation) -> fatal
-  const noBasis = validate({
-    store: base,
-    patch: patch('generalize', [{
-      op: 'create_capability', tmpId: 'n4', principle: '只有一个情境不能泛化',
-      trigger: '当只有一条经验时', guardrails: '不跨情境不泛化', limits: '无',
-      derivedFrom: ['e_a'],
-    }]),
-  })
-  assertEqual(noBasis.ok, false)
-  assert(noBasis.errors.some((e) => e.code === 'capability-no-cross-context'), JSON.stringify(noBasis.errors))
-
-  // validation l3Id must exist
-  const missingL3 = validate({
-    store: base,
-    patch: patch('generalize', [{
-      op: 'create_capability', tmpId: 'n5', principle: '验证引用必须存在',
-      trigger: '当验证记录存在时', guardrails: '不引用不存在的经验', limits: '无',
-      derivedFrom: ['e_a'],
-      validations: [{ l3Id: 'e_missing', contextKey: newContextKey, outcome: 'success' }],
-    }]),
-  })
-  assertEqual(missingL3.ok, false)
-  assert(missingL3.errors.some((e) => e.code === 'dangling-reference'))
-
-  // sanitity: e_a / e_b contexts really differ
+  // sanity: contexts are derived deterministically from supporting primary evidence (not model families)
   assert(eA.context.contextKey !== eB.context.contextKey)
+  assertEqual(eA.context.family, 'session:sess-a|session:sess-b')
+  assertEqual(eB.context.family, 'session:sess-c|session:sess-d')
 })
 
 test('v3-dream-core: L4 derived from untrusted L3s stays candidate + review, never auto-active', async () => {
@@ -1232,22 +1191,27 @@ test('v3-dream-core: policy conservative/balanced/autonomous decisions and summa
   assert(threw)
 })
 
-test('v3-dream-core: autonomous end-to-end accepts L4-no-migration + anchor update, applies active L4 & keeps protected/untrusted held', async () => {
+test('v3-dream-core: L4 with two real contexts auto-activates (balanced/autonomous); anchor update applied; protected/untrusted held', async () => {
   const base = multiSessionBase()
-  // generalize: cross-context L4 without migration validation -> review in balanced, accept+active in autonomous
+  // generalize: cross-context L4 (two real plugin-derived contexts) -> active in balanced already
   const l4Patch = patch('generalize', [{
     op: 'create_capability', tmpId: 'n1', principle: '先按来源族归并证据再决定是否泛化',
     trigger: '当记忆整理需要跨会话去重时', guardrails: '不得把同一会话的多次摘要当独立来源',
     limits: '不适用于单一来源的导入证据', derivedFrom: ['e_a', 'e_b'],
   }])
   const bal = validate({ store: base, patch: l4Patch })
-  assertEqual(bal.ops[0].decision, 'review')
-  assertEqual(applyValidatedPatch(base, bal).appliedOpIndexes, [])
-  assertEqual(applyValidatedPatch(base, bal).store, base)
+  assertEqual(bal.ops[0].decision, 'accept')
+  assertEqual(bal.ops[0].status, 'active')
+  const balApplied = applyValidatedPatch(base, bal)
+  assertEqual(balApplied.appliedOpIndexes, [0])
+  assertEqual(balApplied.store.capabilities.length, 1)
+  assertEqual(balApplied.store.capabilities[0].status, 'active')
+  assertEqual(balApplied.store.capabilities[0].userAccepted, undefined)
+  checkStore(balApplied.store)
 
   const cons = applyPolicy(bal, 'conservative')
   assertEqual(cons.ops[0].decision, 'review')
-  assert(cons.ops[0].reasons.includes('l4-no-migration-validation'), 'already-review op keeps its reasons under conservative')
+  assert(cons.ops[0].reasons.includes('conservative-step-confirmation'))
   assertEqual(applyValidatedPatch(base, cons).store, base)
 
   const auto = applyPolicy(bal, 'autonomous')
@@ -1326,26 +1290,33 @@ test('v3-dream-core: updating an experience/capability refreshes support/confide
   checkStore(updExp.appliedStore)
   assertEqual(applyValidatedPatch(baseWithout, updExp).store, updExp.appliedStore)
 
-  // update_capability adding a new success validation refreshes confidence + lastValidatedAt
-  const eB = base.experiences.find((e) => e.id === 'e_b')
+  // update_capability cannot add model validations (shape error); this is what
+  // used to promote a candidate L4 via update->transition.
   const baseCap = checkStore({
     ...base,
     capabilities: [capability('c_1', { derivedFrom: ['e_a', 'e_b'], validations: [] })],
   })
   delete baseCap.capabilities[0].confidence
   const newCtx = computeContextKey('global', 'third-context')
-  const updCap = validate({
+  const updCapRejected = validate({
     store: baseCap,
     patch: patch('generalize', [{
       op: 'update_capability', id: 'c_1', validations: [{ l3Id: 'e_a', contextKey: newCtx, outcome: 'success' }], reason: '记录一次成功迁移验证',
     }]),
   })
+  assertEqual(updCapRejected.ok, false)
+  assert(updCapRejected.errors.some((e) => e.code === 'unknown-field'), JSON.stringify(updCapRejected.errors))
+  // a normal content update re-computes confidence from the real cross-context evidence
+  const updCap = validate({
+    store: baseCap,
+    patch: patch('generalize', [{ op: 'update_capability', id: 'c_1', principle: '先验证再切换版本并保留来源', reason: 'clarify principle' }]),
+  })
   assert(updCap.ok, JSON.stringify(updCap.errors))
   assertEqual(updCap.ops[0].decision, 'accept')
   const capAfter = updCap.appliedStore.capabilities.find((c) => c.id === 'c_1')
-  assertEqual(capAfter.validations.length, 1)
-  assertEqual(capAfter.confidence, 'high', 'cross-context + success migration -> high')
-  assert(typeof capAfter.lastValidatedAt === 'string', 'success migration validation stamps lastValidatedAt')
+  assertEqual(capAfter.validations.length, 0)
+  assertEqual(capAfter.confidence, 'medium', 'two real contexts -> medium without an operator validation')
+  assertEqual(capAfter.lastValidatedAt, undefined, 'no operator validation -> no lastValidatedAt')
   checkStore(updCap.appliedStore)
   assertEqual(applyValidatedPatch(baseCap, updCap).store, updCap.appliedStore)
 
@@ -1363,8 +1334,8 @@ test('v3-dream-core: updating an experience/capability refreshes support/confide
   })
   assert(updKey.ok, JSON.stringify(updKey.errors))
   const expTouchedByKey = updKey.appliedStore.experiences.find((e) => e.id === 'e_b')
-  assertEqual(expTouchedByKey.support.primaryDetailCount, 3)
-  assertEqual([...expTouchedByKey.support.primaryFamilies].sort(), ['session:sess-a', 'session:sess-c', 'session:sess-d'])
+  assertEqual(expTouchedByKey.support.primaryDetailCount, 2, 'an added detail unrelated to the key statement must not count as support')
+  assertEqual([...expTouchedByKey.support.primaryFamilies].sort(), ['session:sess-c', 'session:sess-d'])
   checkStore(updKey.appliedStore)
   assertEqual(applyValidatedPatch(baseWithProj, updKey).store, updKey.appliedStore)
 })
@@ -1480,7 +1451,7 @@ test('v3-dream-core: suppression also catches root evidence (L3) and tombstoned/
       detail('d_other2', { content: '用户偏好使用 tmux 复用终端', sessionId: 'sess-v2', at: T1 }),
     ],
     keys: [
-      key('k_vim2', { statement: '用户偏好使用 vim 编辑器', derivedFrom: ['d_vim2'] }),
+      key('k_vim2', { statement: '用户偏好使用 vim 编辑器', derivedFrom: ['d_vim2'], status: 'candidate' }),
       key('k_other2', { statement: '用户偏好使用 tmux 复用终端', derivedFrom: ['d_other2'] }),
     ],
     experiences: [], capabilities: [],
@@ -1677,6 +1648,7 @@ test('v3-dream-core: prompts wrap memory as escaped data, expose only stage inpu
   assert(!distillPrompt.system.includes('create_key'))
   assert(distillPrompt.system.includes('contextKey'), 'distill system must say the plugin computes contextKey')
   assert(distillPrompt.system.includes('NEVER output contextKey') || distillPrompt.system.includes('do not'), 'contextKey warning')
+  assert(distillPrompt.system.includes('derived') || distillPrompt.system.includes('derives'), 'distill system must say context is derived from evidence')
 
   const generalizeInput = buildStageInput({ stage: 'generalize', store: multiSessionBase(), config: cfg(), baseRevision: 7 })
   assert(Array.isArray(generalizeInput.newExperiences) && generalizeInput.newExperiences.length >= 1)

@@ -26,7 +26,7 @@ import {
 export const CAPTURE_SCHEMA = 'dsm.capture.extract/1'
 
 /** Version of this prompt + output contract (bump when the contract changes). */
-export const CAPTURE_PROMPT_VERSION = 'v3.1-capture.1'
+export const CAPTURE_PROMPT_VERSION = 'v3.1-capture.2'
 
 /** Allowed L1 detail kinds (mirrors schema/layers.js DETAIL_KINDS). */
 export const CAPTURE_KINDS = Object.freeze([
@@ -159,11 +159,11 @@ function buildSystemPrompt(config) {
     '',
     'OUTPUT CONTRACT',
     'Return ONLY one JSON object, with no markdown code fences and no text before or after. Exact shape:',
-    '{"schema":"dsm.capture.extract/1","candidates":[{"tmpId":"c1","kind":"observation","content":"self-contained durable statement","title":"short title","quote":"verbatim snippet copied exactly from one shadowed message","messageSeq":12,"files":[{"path":"some/path","action":"read"}],"scope":{"level":"global"},"externalRefs":["url-or-hash-or-path"]}]}',
+    '{"schema":"dsm.capture.extract/1","candidates":[{"tmpId":"c1","kind":"observation","content":"verbatim contiguous excerpt copied exactly from one shadowed user/tool message","title":"short title","quote":"the same verbatim excerpt (or a longer verbatim snippet containing it) copied exactly from that message","messageSeq":12,"files":[{"path":"some/path","action":"read"}],"scope":{"level":"global"},"externalRefs":["url-or-hash-or-path"]}]}',
     `- kind: one of ${kindList}. Default to "observation".`,
-    '- content: the durable memory itself, self-contained and concise (normally <= ' + maxChars + ' characters), in the language of the source material. Do not copy the whole message.',
+    '- content: for a primary candidate, an EXACT contiguous verbatim excerpt (normalized whitespace/case) from ONE shadowed user/tool message, at least 6 normalized characters, in the language of the source material. The plugin re-checks `content` is a contiguous substring of that message and that `quote` covers `content`; if not, the candidate is stored as non-evidence checkpoint. Do not paraphrase or summarize in `content`; do not copy the whole message.',
     '- title: short, specific title (<= 120 characters).',
-    '- quote: exact verbatim snippet copied from ONE shadowed message; required for the candidate to be accepted (see hard rules).',
+    '- quote: exact verbatim snippet copied from ONE shadowed message; must contain the full `content` excerpt for a primary candidate (see hard rules).',
     '- messageSeq: integer seq of the shadowed message that contains the quote. Include it whenever known.',
     '- files: only paths actually present in the quoted material; each item {"path":"...","action":"read"|"modified"}.',
     '- scope: {"level":"global"|"workspace"|"project"|"unscoped"}. Default {"level":"global"}. Only use workspace/project when the material names a concrete path or remote; include {"level":"workspace","path":"..."} or {"level":"project","path":"..."} only then. Use "unscoped" only when the material is explicitly not tied to the current user/workspace.',
@@ -175,6 +175,7 @@ function buildSystemPrompt(config) {
     'HARD RULES — QUOTE VERIFICATION AND EVIDENCE GRADE (the plugin enforces all of these)',
     '1. For every candidate, quote MUST be an exact, contiguous verbatim snippet from ONE shadowed message text (the plugin compares after normalizing whitespace and case). Do not paraphrase or reconstruct the quote from memory.',
     '2. messageSeq MUST be the seq of the same shadowed message that contains the quote. A quote that is not found there (or a messageSeq that does not match the quote) causes the candidate to be discarded. Always include messageSeq when known.',
+    '2a. For PRIMARY evidence, `content` must itself be a verbatim contiguous excerpt of the same shadowed message (at least 6 normalized characters) AND `quote` must contain the whole `content` excerpt. A paraphrase/summary in `content` is downgraded to non-evidence checkpoint. If you only have a summary, the summary is already saved separately as a checkpoint; never present it as primary.',
     '3. Only these shadowed messages can produce PRIMARY evidence:',
     '   - role="user" with source_kind="user": the user\'s own words;',
     '   - role="tool": a real executed tool result (not a plugin memory-tool output), locatable via its seq/toolCallId plus files or externalRefs.',

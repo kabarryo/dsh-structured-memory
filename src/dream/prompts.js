@@ -44,21 +44,20 @@ const OP_SCHEMAS = Object.freeze({
     `{ "op": "transition_key", "id": "k_...", "to": "active|contested|superseded|expired|archived|rejected|candidate", "reason": "<why>", "by": "k_... (required when to=superseded)" }`,
   create_experience:
     `{ "op": "create_experience", "tmpId": "n1", "situation": "<when this applies>", "insight": "<observed lesson>", "outcome": "<why we believe it: success/failure/cost>", ` +
-    `"limits": "<when it does not apply / counterexamples>", "context": { "scopeKey": "<optional, e.g. global>", "family": "<short normalized task/domain label>" }, ` +
-    `"derivedFrom": ["k_..."], "action": "<optional recommended action>", "title": "<optional short label>", "scope": { "level": "global|workspace|project|unscoped" }, "tags": ["..."], "supersedes": ["e_..."] }`,
+    `"limits": "<when it does not apply / counterexamples>", "derivedFrom": ["k_..."], "action": "<optional recommended action>", ` +
+    `"title": "<optional short label>", "scope": { "level": "global|workspace|project|unscoped" }, "tags": ["..."], "supersedes": ["e_..."] }`,
   update_experience:
     `{ "op": "update_experience", "id": "e_...", "situation": "<optional>", "insight": "<optional>", "outcome": "<optional>", "limits": "<optional>", "action": "<optional>", ` +
-    `"title": "<optional>", "scope": { "level": "global|workspace|project|unscoped" }, "tags": ["..."], "context": { "scopeKey": "<optional>", "family": "<optional>" }, "derivedFrom": ["k_..."], "reason": "<optional>" }`,
+    `"title": "<optional>", "scope": { "level": "global|workspace|project|unscoped" }, "tags": ["..."], "derivedFrom": ["k_..."], "reason": "<optional>" }`,
   transition_experience:
     `{ "op": "transition_experience", "id": "e_...", "to": "active|contested|superseded|expired|archived|rejected|candidate", "reason": "<why>", "by": "e_... (required when to=superseded)" }`,
   create_capability:
     `{ "op": "create_capability", "tmpId": "n1", "principle": "<generalized principle>", "trigger": "<when to use / how to recognize the task>", "guardrails": "<boundaries and must-not-violate constraints>", ` +
     `"limits": "<known non-applicable cases>", "derivedFrom": ["e_..."], "procedure": ["<step 1>", "<step 2>"], ` +
-    `"validations": [{ "l3Id": "e_...", "contextKey": "<the OTHER context where it was validated>", "outcome": "success|failure" }], ` +
     `"title": "<optional>", "scope": { "level": "global|workspace|project|unscoped" }, "tags": ["..."], "supersedes": ["c_..."] }`,
   update_capability:
     `{ "op": "update_capability", "id": "c_...", "principle": "<optional>", "trigger": "<optional>", "guardrails": "<optional string or string[]>", "limits": "<optional>", ` +
-    `"procedure": ["..."], "validations": [{ "l3Id": "e_...", "contextKey": "<context>", "outcome": "success|failure" }], "title": "<optional>", "scope": { "level": "..." }, "tags": ["..."], "derivedFrom": ["e_..."], "reason": "<optional>" }`,
+    `"procedure": ["..."], "title": "<optional>", "scope": { "level": "..." }, "tags": ["..."], "derivedFrom": ["e_..."], "reason": "<optional>" }`,
   transition_capability:
     `{ "op": "transition_capability", "id": "c_...", "to": "active|contested|superseded|expired|archived|rejected|candidate", "reason": "<why>", "by": "c_... (required when to=superseded)" }`,
   flag_review:
@@ -95,7 +94,7 @@ Rules:
 - Write one atomic proposition per key. Split multi-fact sentences into separate create_key ops.
 - kind must be one of fact|preference|decision|constraint|state|profile; profile keys require profileSection.
 - derivedFrom must cite existing L1 detail ids (d_...) from the stage input. A new key whose statement has zero lexical overlap with its cited details is rejected.
-- A create_key with primary evidence becomes active. A key supported only by checkpoint details (compaction summaries) or untrusted details stays candidate and goes to review; do not try to bypass that.
+- A create_key becomes active only when at least one cited PRIMARY, non-untrusted detail substantively supports the statement (enough meaningful tokens/bigrams, not a single shared word). A key supported only by checkpoint details (compaction summaries), untrusted details, or a checkpoint plus an unrelated primary detail stays candidate and goes to review; do not try to bypass that.
 - Dedupe: if an existing key already states the same thing, use update_key to append derivedFrom instead of creating a duplicate, or merge_key for confirmed duplicate keys.
 - Conflicts: use subjectKey for the same subject/predicate. If a new statement differs from an active key with the same subjectKey, either supersede it explicitly (create_key with supersedes + reason) or mark contradicts; otherwise the new key is held as contested for review.
 - Auto-supersede is allowed only when the new side has newer primary evidence, the old key is not pin/userAccepted/trusted, and the old statement's anchors (URLs, paths, versions, numbers, hashes, commands) are kept or a reason is given.
@@ -107,16 +106,15 @@ Rules:
 - A create_experience is active only if derivedFrom cites at least minL2Sources existing L2 key ids AND the rooted primary source families are >= 2 distinct families. Multiple summaries/keys from the same session count as ONE family; migration legacy-profile never counts; checkpoint-only evidence never counts. Otherwise it stays candidate for review.
 - derivedFrom must reference existing key ids (k_...) from the stage input. Fewer than minL2Sources keys or a wrong-layer/dangling reference is fatal.
 - situation, insight, outcome and limits are required. action is optional. An insight must be a conditional, testable lesson — not a restatement of one key.
-- context: give a short normalized "family" (task/domain label) and optionally "scopeKey" (defaults to the record scope). The plugin computes contextKey from scopeKey + family. NEVER output contextKey yourself (it is rejected as an unknown field).
+- Context is NOT a model field: the plugin derives the L3 context deterministically from the supporting primary evidence (source families/scopes of the cited keys' evidence) and computes contextKey itself. Do not output "context"; if present it is ignored. NEVER output contextKey yourself (it is rejected as an unknown field).
 - Dedupe: if an existing experience has the same context and the same insight, use update_experience to append derivedFrom instead of creating a duplicate.
 - Do NOT propose key or capability ops in this stage.`,
   generalize: `STAGE: generalize (L3 sustained experience -> L4 generalized capability)
 Goal: abstract an L4 capability from L3 experiences that transfer across contexts.
 Rules:
-- An L4 capability needs either (a) derivedFrom citing >= 2 existing L3 experiences with DIFFERENT contextKeys, or (b) >= 1 derived L3 plus >= 1 successful migration validation (a validations entry with outcome "success" and a contextKey different from that L3's own contextKey). If neither exists the op is fatal.
-- Every derived L3 must itself be rooted in primary evidence and not untrusted-only.
-- validations entries must reference an existing experience id (l3Id) and a contextKey (the context where the capability was applied/validated). For outcome "success" the contextKey MUST differ from that l3Id's own context.contextKey (as shown in the stage input).
-- Without a successful migration validation, a capability stays candidate and goes to review in balanced mode; with one it may become active automatically. user acceptance can activate it later.
+- An L4 capability becomes active automatically ONLY when derivedFrom cites >= 2 existing L3 experiences that are live active, rooted in primary evidence, and have DIFFERENT plugin-derived contextKeys (as shown in the stage input). Every derived L3 must itself be active, rooted in primary evidence, and not untrusted-only.
+- Validations are NOT model-supplied: never output a "validations" field (it is rejected as an unknown field). Only a plugin/operator command may record an operator-signed validation.
+- A capability whose derived L3s all share one context stays candidate and goes to review; user acceptance or an operator validation can activate it later under the same evidence rules.
 - principle, trigger, guardrails and limits are required; procedure is an optional list of concrete steps. Do not just shorten an experience — state the transferable principle and its failure boundaries.
 - Dedupe against existingCapabilities; update or transition instead of creating duplicates.
 - Do NOT propose key or experience ops in this stage.`,

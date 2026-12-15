@@ -132,7 +132,7 @@ function candidateSet(overrides = {}) {
   return [
     {
       tmpId: 'c1', kind: 'constraint',
-      content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
       files: [{ path: 'package.json', action: 'read' }],
       scope: { level: 'global' }, externalRefs: ['package.json'],
@@ -537,7 +537,7 @@ test('v3 capture: a real tool result with artifacts/locators is primary; a memor
     const client = fakeClient([
       {
         tmpId: 't1', kind: 'artifact',
-        content: '项目使用 pnpm 10 且端口为 3080。', title: 'package.json 事实',
+        content: '"packageManager":"pnpm@10.0.0"', title: 'package.json 事实',
         quote: '"packageManager":"pnpm@10.0.0"', messageSeq: 3,
         files: [{ path: 'package.json', action: 'read' }],
         externalRefs: ['package.json'],
@@ -821,8 +821,8 @@ test('v3 capture: <private> is stripped from shadowed messages, candidates, note
     const client = fakeClient([
       {
         tmpId: 'p1', kind: 'observation',
-        content: '<private>candidate secret</private>用户喜欢深色主题。', title: '主题偏好',
-        quote: '我喜欢深色主题', messageSeq: 0,
+        content: '<private>candidate secret</private>我喜欢深色主题', title: '主题偏好',
+        quote: '我喜欢深色主题，请记住。', messageSeq: 0,
       },
     ])
     const result = await runCapture({
@@ -833,7 +833,7 @@ test('v3 capture: <private> is stripped from shadowed messages, candidates, note
     const details = await readDetails(ctx.repo)
     assertEqual(details.length, 1)
     assert(details[0].evidenceGrade === 'primary', 'scrubbed user quote still verifies against scrubbed message')
-    assert(details[0].content.includes('用户喜欢深色主题'))
+    assert(details[0].content.includes('我喜欢深色主题'))
     assert(!details[0].content.includes('candidate secret'))
     assert(!details[0].quote.includes('我的秘密'))
     const storeJson = JSON.stringify(await ctx.repo.readCurrent())
@@ -873,12 +873,12 @@ test('v3 capture: suppressed content is not re-captured; only hash audit is reco
     const client = fakeClient([
       {
         tmpId: 's1', kind: 'constraint',
-        content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+        content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
         quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
       },
       {
         tmpId: 's2', kind: 'artifact',
-        content: '项目使用 pnpm 10 且端口为 3080。', title: 'package.json 事实',
+        content: '"packageManager":"pnpm@10.0.0"', title: 'package.json 事实',
         quote: '"packageManager":"pnpm@10.0.0"', messageSeq: 3,
         files: [{ path: 'package.json', action: 'read' }],
       },
@@ -1006,7 +1006,7 @@ test('v3 capture: catch-up recovers offline compactions via sessionQuery, re-rea
     ])
     const client = fakeClient([{
       tmpId: 'c1', kind: 'constraint',
-      content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
     }])
 
@@ -1067,7 +1067,7 @@ test('v3 capture: catch-up falls back to sessionPersistence.list()/open(id,read)
     ])
     const client = fakeClient([{
       tmpId: 'c1', kind: 'constraint',
-      content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
     }])
 
@@ -1128,7 +1128,7 @@ test('v3 capture: capture limits drop whole shadowed messages and record truncat
     events[1].data.message.content = [{ type: 'text', text: `我建议使用 yarn 来安装依赖。${'x'.repeat(400)}` }]
     const client = fakeClient([{
       tmpId: 'c1', kind: 'constraint',
-      content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
     }])
     const result = await runCapture({ repo: ctx.repo, config: ctx.config, client, events })
@@ -1170,7 +1170,7 @@ test('v3 capture: catch-up uses an onCompaction executor callback when provided 
     const query = fakeSessionQuery([{ id: 'offline_cb', events: offlineEvents }])
     const client = fakeClient([{
       tmpId: 'c1', kind: 'constraint',
-      content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0,
     }])
     const seen = []
@@ -1242,7 +1242,7 @@ test('v3 capture: max-tokens truncation retries with fewer shadowed messages and
     const events = makeEvents()
     const calls = []
     const candidates = [{
-      tmpId: 'c1', kind: 'constraint', content: '用户偏好使用 pnpm 管理依赖。', title: '包管理器偏好',
+      tmpId: 'c1', kind: 'constraint', content: '我偏好 pnpm，不要用 npm。', title: '包管理器偏好',
       quote: '我偏好 pnpm，不要用 npm。', messageSeq: 0, scope: { level: 'global' },
     }]
     const client = {

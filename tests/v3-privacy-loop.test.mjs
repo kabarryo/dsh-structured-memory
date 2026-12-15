@@ -518,10 +518,12 @@ test('v3 privacy: default forget suppresses target + L1 root, hides them from re
     // also hidden (descendant closure), even if it is active.
     // Production writes createdRevision = the revision the record is committed
     // into (the next revision after the forget commit).
-    const orphan = activeKey(`Orphan revival plan ${TOKEN}`, [dForget.id], { title: 'Orphan revival key', revision: 3 })
+    // Under E1 a post-forget record rooted only in a suppressed/tombstoned
+    // detail cannot be active; it is a candidate (and still hidden by closure).
+    const orphan = { ...activeKey(`Orphan revival plan ${TOKEN}`, [dForget.id], { title: 'Orphan revival key', revision: 3 }), status: 'candidate' }
     await env.repo.commit((draft) => { draft.keys.push(orphan) }, { reason: 'seed:orphan-after-forget', now: NOW + 500 })
     store = (await env.repo.readCurrent()).store
-    assertEqual(getRecord(store, 'key', orphan.id).status, 'active', 'orphan fixture is active in the store')
+    assertEqual(getRecord(store, 'key', orphan.id).status, 'candidate', 'orphan revival is only a candidate in the store')
     const orphanSearch = await search(env.repo, { query: TOKEN, status: 'all', limit: 50 }, {})
     assert(!orphanSearch.items.some((item) => item.id === orphan.id), 'hidden descendant is excluded from default search')
     assert(!selectLayerRecords(store, { config: env.config, scopeCtx: {} }).key.some((record) => record.id === orphan.id), 'hidden descendant is not injected')

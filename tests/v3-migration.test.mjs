@@ -958,12 +958,24 @@ async function seedV3Store(root, config, now = NOW) {
     scope: { level: 'global' }, tags: ['legacy'], trust: 'standard',
   }, { revision: 1, now })
 
+  // Operator-signed validation evidence: a real operator L1 detail in a
+  // different context. Model-supplied validations are never accepted.
+  const dOp = makeDetail({
+    title: 'Operator validation rehearsal',
+    content: 'Operator validation: SQLite transactions kept the v3 control plane consistent during rehearsal.',
+    kind: 'outcome', scope: { level: 'global' }, tags: ['operator-validation'], trust: 'trusted',
+    evidenceGrade: 'primary', quote: 'SQLite transactions kept the v3 control plane consistent during rehearsal',
+    source: { sessionId: 'operator-rehearsal', seq: 1, actor: 'operator', at },
+  }, { revision: 1, now })
   const cA = makeCapability({
     title: 'Transactional store capability', principle: 'Keep pointer and ledger atomic',
     trigger: 'When committing a memory revision', guardrails: 'Never hold a write transaction across a model call',
     limits: 'Single local profile', procedure: ['Stage files', 'BEGIN IMMEDIATE', 'Publish', 'COMMIT'],
     derivedFrom: [eA.id],
-    validations: [{ l3Id: eA.id, contextKey: computeContextKey('global', 'migration-check'), outcome: 'success' }],
+    validations: [{
+      l3Id: eA.id, contextKey: computeContextKey('global', 'session:operator-rehearsal'), outcome: 'success',
+      createdBy: 'operator', evidenceDetailId: dOp.id, createdAt: at,
+    }],
     status: 'active', scope: { level: 'global' }, tags: ['storage'], trust: 'standard',
   }, { revision: 1, now })
   const cB = makeCapability({
@@ -979,7 +991,7 @@ async function seedV3Store(root, config, now = NOW) {
   }
 
   await repo.commit((draft) => {
-    draft.details.push(dA, dB, dC, dT, dU)
+    draft.details.push(dA, dB, dC, dT, dU, dOp)
     draft.keys.push(kA, kB, kC, kD, kT, kU)
     draft.experiences.push(eA, eB)
     draft.capabilities.push(cA, cB)
@@ -1012,11 +1024,11 @@ test('exportBundle (format 2): four layers only, checksum over stable payload, c
       assertEqual(bundle.exportedAt, nowIso(NOW))
       assertEqual(Object.keys(bundle.payload).sort(), ['capabilities', 'details', 'experiences', 'keys'])
       assertEqual(bundle.payload.suppressions, undefined, 'runtime suppressions never exported')
-      assertEqual(bundle.payload.details.length, 5)
+      assertEqual(bundle.payload.details.length, 6)
       assertEqual(bundle.payload.keys.length, 6)
       assertEqual(bundle.payload.experiences.length, 2)
       assertEqual(bundle.payload.capabilities.length, 2)
-      assertEqual(bundle.counts, { details: 5, keys: 6, experiences: 2, capabilities: 2 })
+      assertEqual(bundle.counts, { details: 6, keys: 6, experiences: 2, capabilities: 2 })
       assertEqual(bundle.checksum, computeChecksum(bundle.payload), 'checksum = sha256(stableStringify(payload))')
       assert(/^[0-9a-f]{64}$/.test(bundle.checksum))
 
@@ -1030,7 +1042,7 @@ test('exportBundle (format 2): four layers only, checksum over stable payload, c
       assertEqual(activeOnly.payload.keys.length, 4, 'kA, kB, kD, kT are active')
       assertEqual(activeOnly.payload.experiences.length, 1)
       assertEqual(activeOnly.payload.capabilities.length, 1)
-      assertEqual(activeOnly.payload.details.length, 4, 'roots of the active objects: dA, dB, dC, dT')
+      assertEqual(activeOnly.payload.details.length, 5, 'roots of the active objects: dA, dB, dC, dT + operator validation evidence dOp')
       assertEqual(parseExportBundle(JSON.stringify(activeOnly)).ok, true)
       assert(activeOnly.payload.keys.every((k) => k.status === 'active'))
       assert(activeOnly.payload.experiences.every((e) => e.status === 'active'))
@@ -1044,7 +1056,7 @@ test('exportBundle (format 2): four layers only, checksum over stable payload, c
       assertEqual(written.checksum, bundle.checksum)
       const fromFile = parseExportBundle(await readFile(outPath, 'utf8'))
       assertEqual(fromFile.ok, true)
-      assertEqual(fromFile.bundle.payload.details.length, 5)
+      assertEqual(fromFile.bundle.payload.details.length, 6)
     } finally {
       seed.repo.close()
     }
@@ -1113,7 +1125,7 @@ test('importBundle: round-trip remaps every id, keeps legacyId, repairs refs, do
       const result = await importBundle(fresh, bundle, { now: NOW + 1000 })
       assertEqual(result.ok, true, JSON.stringify(result.errors ?? result))
       assertEqual(result.dryRun, false)
-      assertEqual(result.imported.details, 5)
+      assertEqual(result.imported.details, 6)
       assertEqual(result.imported.keys, 6)
       assertEqual(result.imported.experiences, 2)
       assertEqual(result.imported.capabilities, 2)
@@ -1129,7 +1141,7 @@ test('importBundle: round-trip remaps every id, keeps legacyId, repairs refs, do
       const importedIds = [...store.details, ...store.keys, ...store.experiences, ...store.capabilities].map((r) => r.id)
       assertEqual(new Set(importedIds).size, importedIds.length, 'imported ids unique')
       for (const id of importedIds) assert(!sourceIds.has(id), `id ${id} must be fresh`)
-      assertEqual(importedIds.length, 15)
+      assertEqual(importedIds.length, 16)
 
       // legacyId keeps the original id on every imported record
       const byLegacy = new Map()
@@ -1189,6 +1201,9 @@ test('importBundle: round-trip remaps every id, keeps legacyId, repairs refs, do
       assertEqual(newCA.validations[0].l3Id, newEA.id, 'validation l3Id remapped')
       assertEqual(newCA.validations[0].contextKey, seed.cA.validations[0].contextKey)
       assertEqual(newCA.validations[0].outcome, 'success')
+      assertEqual(newCA.validations[0].createdBy, 'operator')
+      const mappedEvidence = byLegacy.get(seed.cA.validations[0].evidenceDetailId)
+      assert(mappedEvidence === undefined || typeof newCA.validations[0].evidenceDetailId === 'string')
       assertEqual(byLegacy.get(seed.cB.id).validations, [], 'no validations invented')
 
       // second import into the same (non-empty) store appends, revision advances
@@ -1196,7 +1211,7 @@ test('importBundle: round-trip remaps every id, keeps legacyId, repairs refs, do
       assertEqual(again.ok, true)
       assertEqual(again.revision, 2)
       const after = await fresh.readCurrent()
-      assertEqual(after.store.details.length, 10)
+      assertEqual(after.store.details.length, 12)
       assertEqual(after.store.keys.length, 12)
       assertEqual(after.store.experiences.length, 4)
       assertEqual(after.store.capabilities.length, 4)
@@ -1298,7 +1313,7 @@ test('importBundle: tampered bundle / invalid records are rejected; dryRun and n
       const dry = await importBundle(repo, bundle, { now: NOW, dryRun: true })
       assertEqual(dry.ok, true)
       assertEqual(dry.dryRun, true)
-      assertEqual(dry.imported.details, 5)
+      assertEqual(dry.imported.details, 6)
       assertEqual(dry.imported.keys, 6)
       assertEqual(dry.revision, 0)
       assertEqual(dry.wouldRevision, 1)
@@ -1322,7 +1337,7 @@ test('importBundle: tampered bundle / invalid records are rejected; dryRun and n
       assertEqual(second.ok, true)
       assertEqual(second.revision, 2)
       const after = await repo.readCurrent()
-      assertEqual(after.store.details.length, before.store.details.length + 5)
+      assertEqual(after.store.details.length, before.store.details.length + 6)
       const collOf = { detail: 'details', key: 'keys', experience: 'experiences', capability: 'capabilities' }
       for (const record of [...before.store.details, ...before.store.keys, ...before.store.experiences, ...before.store.capabilities]) {
         assert(after.store[collOf[record.layer]].some((item) => item.id === record.id), 'existing object preserved')
@@ -1458,7 +1473,7 @@ test('importBundle: legacyId chain is preserved across repeated export/import an
     try {
       const reimported = await importBundle(repo3, bundle2, { now: NOW + 2000 })
       assertEqual(reimported.ok, true)
-      assertEqual(reimported.imported.details, 5)
+      assertEqual(reimported.imported.details, 6)
       const store = (await repo3.readCurrent()).store
       assertEqual(validateStore(store, { config: config3 }).ok, true)
       // original legacyIds survive the second hop; ids are fresh again

@@ -78,13 +78,16 @@ function makeFakeClient(repo, { onCall, patchOverride } = {}) {
         if (custom !== undefined) return custom
       }
       if (req.stage === 'capture') {
-        if (req.sessionId === 's1') {
-          return { text: JSON.stringify({ schema: 'dsm.capture.extract/1', candidates: [
-            { tmpId: 'c1', kind: 'decision', content: '端口固定为 3080', title: '端口固定为 3080', quote: '端口固定为 3080', messageSeq: 1, scope: { level: 'global' } },
-          ] }), usage: { inputTokens: 80, outputTokens: 30 } }
+        const bySession = {
+          s1: { kind: 'decision', content: '端口固定为 3080', quote: '端口固定为 3080', messageSeq: 1 },
+          s2: { kind: 'observation', content: '日志目录是 /var/log/dsm', quote: '日志目录是 /var/log/dsm', messageSeq: 3 },
+          s3: { kind: 'constraint', content: '部署前先运行迁移脚本', quote: '部署前先运行迁移脚本', messageSeq: 5 },
+          s4: { kind: 'observation', content: '备份策略采用每日快照', quote: '备份策略采用每日快照', messageSeq: 7 },
         }
+        const entry = bySession[req.sessionId]
+        if (!entry) throw new Error(`fake capture: unexpected session ${req.sessionId}`)
         return { text: JSON.stringify({ schema: 'dsm.capture.extract/1', candidates: [
-          { tmpId: 'c1', kind: 'observation', content: '日志目录是 /var/log/dsm', title: '日志目录是 /var/log/dsm', quote: '日志目录是 /var/log/dsm', messageSeq: 3, scope: { level: 'global' } },
+          { tmpId: 'c1', kind: entry.kind, content: entry.content, title: entry.content, quote: entry.quote, messageSeq: entry.messageSeq, scope: { level: 'global' } },
         ] }), usage: { inputTokens: 80, outputTokens: 30 } }
       }
       const cur = await repo.readCurrent()
@@ -93,20 +96,26 @@ function makeFakeClient(repo, { onCall, patchOverride } = {}) {
         if (patchOverride?.integrate) return patchOverride.integrate(cur)
         const d1 = st.details.find((d) => d.content.includes('3080'))
         const d2 = st.details.find((d) => d.content.includes('日志目录'))
-        if (!d1 || !d2) throw new Error('fake integrate: missing primary seed details')
+        const d3 = st.details.find((d) => d.content.includes('迁移脚本'))
+        const d4 = st.details.find((d) => d.content.includes('每日快照'))
+        if (!d1 || !d2 || !d3 || !d4) throw new Error('fake integrate: missing primary seed details')
         return { text: JSON.stringify({ schema: 'dsm.dream.patch/1', stage: 'integrate', baseRevision: cur.revision, summary: '提取关键信息', ops: [
           { op: 'create_key', tmpId: 'n1', statement: '端口固定为 3080', kind: 'decision', importance: 4, derivedFrom: [d1.id] },
           { op: 'create_key', tmpId: 'n2', statement: '日志目录是 /var/log/dsm', kind: 'fact', importance: 3, derivedFrom: [d2.id] },
+          { op: 'create_key', tmpId: 'n3', statement: '部署前先运行迁移脚本', kind: 'constraint', importance: 4, derivedFrom: [d3.id] },
+          { op: 'create_key', tmpId: 'n4', statement: '备份策略采用每日快照', kind: 'fact', importance: 3, derivedFrom: [d4.id] },
         ] }), usage: { inputTokens: 120, outputTokens: 60 } }
       }
       if (req.stage === 'distill') {
         if (patchOverride?.distill) return patchOverride.distill(cur)
         const k1 = st.keys.find((k) => k.statement.includes('3080'))
         const k2 = st.keys.find((k) => k.statement.includes('日志目录'))
-        if (!k1 || !k2) throw new Error('fake distill: missing active keys')
-        return { text: JSON.stringify({ schema: 'dsm.dream.patch/1', stage: 'distill', baseRevision: cur.revision, summary: '两条情境经验', ops: [
-          { op: 'create_experience', tmpId: 'e1', situation: '本地部署服务时', insight: '端口 3080 与日志目录 /var/log/dsm 应一起固定', action: '启动前检查端口与日志目录', outcome: '两次会话均验证成功', limits: '仅适用于本机', context: { scopeKey: 'global', family: 'deployment' }, derivedFrom: [k1.id, k2.id] },
-          { op: 'create_experience', tmpId: 'e2', situation: '排查本地服务日志时', insight: '端口 3080 的服务日志位于 /var/log/dsm', action: '先查 /var/log/dsm', outcome: '定位成功', limits: '仅适用于本机', context: { scopeKey: 'global', family: 'local-service' }, derivedFrom: [k1.id, k2.id] },
+        const k3 = st.keys.find((k) => k.statement.includes('迁移脚本'))
+        const k4 = st.keys.find((k) => k.statement.includes('每日快照'))
+        if (!k1 || !k2 || !k3 || !k4) throw new Error('fake distill: missing active keys')
+        return { text: JSON.stringify({ schema: 'dsm.dream.patch/1', stage: 'distill', baseRevision: cur.revision, summary: '两条真实情境经验', ops: [
+          { op: 'create_experience', tmpId: 'e1', situation: '本地部署服务时', insight: '端口 3080 与日志目录 /var/log/dsm 应一起固定', action: '启动前检查端口与日志目录', outcome: '两次会话均验证成功', limits: '仅适用于本机', derivedFrom: [k1.id, k2.id] },
+          { op: 'create_experience', tmpId: 'e2', situation: '发布与备份本地服务时', insight: '部署前先运行迁移脚本并保留每日快照', action: '先迁移再发布并备份', outcome: '发布可回滚且数据可恢复', limits: '仅适用于本机', derivedFrom: [k3.id, k4.id] },
         ] }), usage: { inputTokens: 150, outputTokens: 90 } }
       }
       if (req.stage === 'generalize') {
@@ -127,10 +136,14 @@ async function captureTwoSessions(ctx, client, clockAt = BASE) {
   const compactions = [
     { sessionId: 's1', compactionId: 'c-s1', endedOk: true, summary: '会话一摘要：端口固定为 3080', summarySeq: 10, shadowedSeqs: [1, 2], shadowedRange: { start: 1, end: 2 }, summaryModel: 'summarizer-x', provider: 'test-provider' },
     { sessionId: 's2', compactionId: 'c-s2', endedOk: true, summary: '会话二摘要：日志目录是 /var/log/dsm', summarySeq: 12, shadowedSeqs: [3, 4], shadowedRange: { start: 3, end: 4 }, summaryModel: 'summarizer-x', provider: 'test-provider' },
+    { sessionId: 's3', compactionId: 'c-s3', endedOk: true, summary: '会话三摘要：部署前先运行迁移脚本', summarySeq: 14, shadowedSeqs: [5, 6], shadowedRange: { start: 5, end: 6 }, summaryModel: 'summarizer-x', provider: 'test-provider' },
+    { sessionId: 's4', compactionId: 'c-s4', endedOk: true, summary: '会话四摘要：备份策略采用每日快照', summarySeq: 16, shadowedSeqs: [7, 8], shadowedRange: { start: 7, end: 8 }, summaryModel: 'summarizer-x', provider: 'test-provider' },
   ]
   const shadowed = {
     s1: [{ seq: 1, role: 'user', text: '记住：端口固定为 3080，以后都这样', source: { kind: 'user' } }, { seq: 2, role: 'assistant', text: '好的' }],
     s2: [{ seq: 3, role: 'user', text: '记住：日志目录是 /var/log/dsm', source: { kind: 'user' } }, { seq: 4, role: 'assistant', text: '收到' }],
+    s3: [{ seq: 5, role: 'user', text: '记住：部署前先运行迁移脚本', source: { kind: 'user' } }, { seq: 6, role: 'assistant', text: '好的' }],
+    s4: [{ seq: 7, role: 'user', text: '记住：备份策略采用每日快照', source: { kind: 'user' } }, { seq: 8, role: 'assistant', text: '收到' }],
   }
   const results = []
   for (const compaction of compactions) {
@@ -148,11 +161,11 @@ test('v3 e2e: capture → idle dream (balanced) auto-applies L2/L3 with zero use
   try {
     const client = makeFakeClient(ctx.repo)
     const captures = await captureTwoSessions(ctx, client, clock.t)
-    assertEqual(captures.map((r) => r.status).join(','), 'captured,captured')
+    assertEqual(captures.map((r) => r.status).join(','), 'captured,captured,captured,captured')
     let cur = await ctx.repo.readCurrent()
-    assertEqual(cur.store.details.length, 2)
+    assertEqual(cur.store.details.length, 4)
     assert(cur.store.details.every((d) => d.evidenceGrade === 'primary'))
-    assert(cur.store.details.every((d) => d.source.compactionId === 'c-s1' || d.source.compactionId === 'c-s2'))
+    assert(cur.store.details.every((d) => ['c-s1', 'c-s2', 'c-s3', 'c-s4'].includes(d.source.compactionId)))
     const detailSnapshot = JSON.stringify(cur.store.details)
 
     const scheduler = new DreamScheduler({
@@ -180,33 +193,27 @@ test('v3 e2e: capture → idle dream (balanced) auto-applies L2/L3 with zero use
     const statuses = Object.fromEntries(result.stages.map((s) => [s.stage, s.status]))
     assertEqual(statuses.integrate, 'applied')
     assertEqual(statuses.distill, 'applied')
-    assertEqual(statuses.generalize, 'awaiting_review')
-    assertEqual(result.pending.length, 1)
+    assertEqual(statuses.generalize, 'applied')
+    assertEqual(result.pending.length, 0)
     assertEqual(client.calls.filter((s) => s !== 'capture').join(','), 'integrate,distill,generalize')
 
     cur = await ctx.repo.readCurrent()
-    assertEqual(cur.store.keys.filter((k) => k.status === 'active').length, 2)
+    assertEqual(cur.store.keys.filter((k) => k.status === 'active').length, 4)
     assertEqual(cur.store.experiences.filter((e) => e.status === 'active').length, 2)
-    assertEqual(cur.store.capabilities.length, 0, 'unvalidated L4 must not auto-apply in balanced')
+    assertEqual(cur.store.capabilities.length, 1, 'two real derived contexts auto-activate L4 in balanced')
+    assertEqual(cur.store.capabilities[0].status, 'active')
+    assertEqual(cur.store.capabilities[0].userAccepted, undefined)
+    assertEqual(cur.store.capabilities[0].validations, [], 'L4 activation came from real cross-context evidence, not model validations')
     // L1 untouched by dream
     assertEqual(JSON.stringify(cur.store.details), detailSnapshot)
-    // user only reviewed the L4 proposal; L2/L3 required zero confirmation
-    assertEqual(result.stages.filter((s) => s.status === 'applied').length, 2)
+    // zero confirmation was required for L2/L3/L4
+    assertEqual(result.stages.filter((s) => s.status === 'applied').length, 3)
 
     // one idle period → one cycle; cooldown/no-new-input blocks another
     clock.t += 1000
     const again = await scheduler.tick(clock.t)
     assertEqual(again.ran, false)
     assert(client.calls.filter((s) => s !== 'capture').length === 3)
-
-    // accept the L4 proposal explicitly → active with userAccepted
-    const accepted = await acceptProposal({ repo: ctx.repo, dreamId: result.pending[0], now: clock.t })
-    assertEqual(accepted.ok, true)
-    assertEqual(accepted.status, 'accepted')
-    cur = await ctx.repo.readCurrent()
-    assertEqual(cur.store.capabilities.length, 1)
-    assertEqual(cur.store.capabilities[0].status, 'active')
-    assertEqual(cur.store.capabilities[0].userAccepted, true)
 
     // after cooldown the accepted L4 must NOT trigger a self-perpetuating cycle
     clock.t = (cur.manifest ? cur.revision : 0) + BASE + 2 * 60 * 1000 + 1000
@@ -231,7 +238,7 @@ test('v3 e2e: capture → idle dream (balanced) auto-applies L2/L3 with zero use
     assertEqual(shown.capability.shown, 1)
     assertEqual(shown.capability.total, 1)
     assertEqual(shown.experience.shown, 2)
-    assertEqual(shown.key.shown, 2)
+    assertEqual(shown.key.shown, 4)
 
     // cycles recorded: one auto cycle, usage recorded
     const lastCycle = ctx.repo.coordination.lastCycle()
@@ -250,6 +257,8 @@ test('v3 e2e: conservative stops at each pending stage; accept continues; stale 
     await seedDetails(ctx.repo, [
       { sessionId: 's1', content: '端口固定为 3080' },
       { sessionId: 's2', content: '日志目录是 /var/log/dsm', kind: 'observation' },
+      { sessionId: 's3', content: '部署前先运行迁移脚本', kind: 'constraint' },
+      { sessionId: 's4', content: '备份策略采用每日快照', kind: 'observation' },
     ])
     const client = makeFakeClient(ctx.repo)
     const run = () => runDreamCycle({ repo: ctx.repo, config: ctx.config, client, trigger: 'manual', now: () => clock.t })
@@ -264,7 +273,7 @@ test('v3 e2e: conservative stops at each pending stage; accept continues; stale 
     let acc = await acceptProposal({ repo: ctx.repo, dreamId: r.pending[0], now: clock.t })
     assertEqual(acc.status, 'accepted')
     cur = await ctx.repo.readCurrent()
-    assertEqual(cur.store.keys.filter((k) => k.status === 'active').length, 2)
+    assertEqual(cur.store.keys.filter((k) => k.status === 'active').length, 4)
 
     // stage 2: distill runs next cycle; still review-only
     r = await run()
@@ -313,7 +322,7 @@ test('v3 e2e: conservative stops at each pending stage; accept continues; stale 
     assertEqual(stale.status, 'stale')
     const afterAccept = await ctx.repo.readCurrent()
     assertEqual(afterAccept.revision, beforeAccept.revision)
-    assertEqual(afterAccept.store.keys.filter((k) => k.status === 'active').length, 2, 'stale proposal must not change the store')
+    assertEqual(afterAccept.store.keys.filter((k) => k.status === 'active').length, 4, 'stale proposal must not change the store')
   } finally {
     await ctx.dispose()
   }
@@ -336,14 +345,19 @@ test('v3 e2e: missing model, over-budget usage and invalid model output do not w
   const ctx = await tempRepo({})
   const clock = { t: BASE }
   try {
-    await seedDetails(ctx.repo, [{ sessionId: 's1', content: '端口固定为 3080' }, { sessionId: 's2', content: '日志目录是 /var/log/dsm', kind: 'observation' }])
+    await seedDetails(ctx.repo, [
+      { sessionId: 's1', content: '端口固定为 3080' },
+      { sessionId: 's2', content: '日志目录是 /var/log/dsm', kind: 'observation' },
+      { sessionId: 's3', content: '部署前先运行迁移脚本', kind: 'constraint' },
+      { sessionId: 's4', content: '备份策略采用每日快照', kind: 'observation' },
+    ])
     // invalid model output (not JSON) → patch rejected, store + cursor unchanged
     const badClient = { calls: [], async complete() { this.calls.push('bad'); return { text: 'this is not json at all', usage: { inputTokens: 5, outputTokens: 5 } } } }
     const failed = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client: badClient, trigger: 'manual', now: () => clock.t })
     assertEqual(failed.ok, false)
     assertEqual(failed.stages[0].stage, 'integrate')
     assert(failed.stages[0].status === 'failed')
-    assertEqual((await ctx.repo.readCurrent()).revision, 2)
+    assertEqual((await ctx.repo.readCurrent()).revision, 4)
     const cursor = ctx.repo.coordination.getDreamCursor()
     assertEqual(cursor.processedDetailIds.length, 0, 'failed patch must not mark L1 as processed')
 
@@ -352,7 +366,7 @@ test('v3 e2e: missing model, over-budget usage and invalid model output do not w
     const ok = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client: good, trigger: 'manual', stages: ['integrate'], now: () => clock.t })
     assertEqual(good.calls.join(','), 'integrate')
     assertEqual(ok.stages[0].status, 'applied')
-    assertEqual((await ctx.repo.readCurrent()).store.keys.filter((k) => k.status === 'active').length, 2)
+    assertEqual((await ctx.repo.readCurrent()).store.keys.filter((k) => k.status === 'active').length, 4)
 
     // daily budget exhausted → paused_budget, no model call, no write
     const callsBefore = good.calls.length

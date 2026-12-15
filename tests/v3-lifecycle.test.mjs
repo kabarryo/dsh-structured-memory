@@ -343,9 +343,11 @@ test('feedback useless/expired/corrected: degrades target to contested/expired w
     assertEqual(detail.evidenceGrade, 'primary')
     assertEqual(detail.source.actor, 'operator')
     assertEqual(validateStore(store, { config: env.config }).ok, true)
-    // untouched neighbours
+    // untouched neighbour key stays active; the dependent active L3 is demoted
+    // to contested because one of its supporting keys is no longer active (E1/E6)
     assertEqual(getRecord(store, 'key', seed.kA.id).status, 'active')
-    assertEqual(getRecord(store, 'experience', seed.eA.id).status, 'active')
+    assertEqual(getRecord(store, 'experience', seed.eA.id).status, 'contested')
+    assertEqual(getRecord(store, 'experience', seed.eA.id).needsReview, true)
 
     // expired key -> expired (user-confirmed expiry), correction detail points at its L1 root
     const expired = await feedback(env.repo, { objectId: seed.kA.id, result: 'expired', note: 'This is no longer true.', now: NOW + 1000 })
@@ -636,12 +638,12 @@ async function seedPurgeWorld(env, now = NOW) {
   }, { revision: 2, now })
   const k2 = makeKey({
     title: 'Vault password', statement: `The vault password is ${PURGE_TOKEN}`, kind: 'constraint',
-    importance: 5, subjectKey: 'vault.password', status: 'active', derivedFrom: [d2.id],
+    importance: 5, subjectKey: 'vault.password', status: 'candidate', derivedFrom: [d2.id],
     scope: { level: 'global' }, tags: ['vault'], trust: 'standard',
   }, { revision: 2, now })
   const k3 = makeKey({
-    title: 'Vault rotation with password', statement: `Vault password ${PURGE_TOKEN} rotates every Friday`, kind: 'fact',
-    importance: 4, status: 'active', derivedFrom: [d2.id, d3.id],
+    title: 'Vault rotation with password', statement: `Vault password ${PURGE_TOKEN} rotation happens every Friday`, kind: 'fact',
+    importance: 4, status: 'candidate', derivedFrom: [d2.id, d3.id],
     scope: { level: 'global' }, tags: ['vault'], trust: 'standard',
   }, { revision: 2, now })
   const k4 = makeKey({
@@ -657,7 +659,7 @@ async function seedPurgeWorld(env, now = NOW) {
     outcome: 'Secret rotated safely',
     limits: `Never share ${PURGE_TOKEN}`,
     context: { scopeKey: 'global', family: 'vault' },
-    derivedFrom: [k2.id, k3.id], status: 'active',
+    derivedFrom: [k2.id, k3.id], status: 'candidate',
     scope: { level: 'global' }, tags: ['vault'], trust: 'standard',
   }, { revision: 2, now })
   const c2 = makeCapability({
@@ -690,7 +692,7 @@ async function seedPurgeWorld(env, now = NOW) {
     source: { sessionId: 'sess-public', seq: 3, actor: 'user', at },
   }, { revision: 3, now })
   const k6 = makeKey({
-    title: 'Docs follow release', statement: 'Documentation follows the release', kind: 'fact',
+    title: 'Docs follow release', statement: 'Public follow-up note about documentation', kind: 'fact',
     importance: 3, status: 'active', derivedFrom: [d4.id],
     scope: { level: 'global' }, tags: ['public'], trust: 'standard',
   }, { revision: 3, now })
@@ -975,9 +977,9 @@ test('purgeText: erases every occurrence of the text across layers, older genera
     const at = nowIso(NOW)
     const TOKEN = 'MAGIC-ERASE-TOKEN-55aa'
     const d1 = makeDetail({
-      title: 'Project intro', content: 'Intro note about the project.',
+      title: 'Project intro', content: 'The project is documented in the README.',
       kind: 'observation', scope: { level: 'global' }, tags: ['public'], trust: 'standard',
-      evidenceGrade: 'primary', quote: 'Intro note about the project',
+      evidenceGrade: 'primary', quote: 'The project is documented in the README.',
       source: { sessionId: 'sess-p', seq: 1, actor: 'user', at },
     }, { revision: 1, now: NOW })
     const k1 = makeKey({
@@ -987,7 +989,7 @@ test('purgeText: erases every occurrence of the text across layers, older genera
     await env.repo.commit((draft) => { draft.details.push(d1); draft.keys.push(k1) }, { baseRevision: 0, reason: 'seed:r1', now: NOW })
 
     const d2 = makeDetail({
-      title: 'Secret erase detail', content: `This detail contains ${TOKEN} and must be erased.`,
+      title: 'Secret erase detail', content: `The erase token is ${TOKEN} and must be erased.`,
       kind: 'constraint', scope: { level: 'global' }, tags: ['secret'], trust: 'standard',
       evidenceGrade: 'primary', quote: `${TOKEN} must be erased`,
       source: { sessionId: 'sess-x', seq: 1, actor: 'user', at },
@@ -1193,7 +1195,7 @@ test('purgeText also scrubs the legacy v2 memory dir + memory-backup snapshots w
     assertEqual(revBefore, 3)
 
     const result = await purgeText(env.repo, { text: TOKEN, confirm: true, now: NOW + 1000, config: env.config })
-    assertEqual(result.ok, true, JSON.stringify({ residue: result.residue, legacyV2: result.legacyV2 }))
+    assertEqual(result.ok, true, JSON.stringify(result))
     assertEqual(result.residue, [])
     assertEqual(result.currentValid, true)
     assertEqual(result.revision, 4)
@@ -1329,7 +1331,7 @@ test('purgeObject by objectId also scrubs the matching legacy v2 entries (migrat
       assertEqual(secretKey.legacyId, 'profile:technical:0')
 
       const result = await purgeObject(repo, { objectId: secretKey.id, confirm: true, now: NOW + 1000, config })
-      assertEqual(result.ok, true, JSON.stringify({ residue: result.residue, legacyV2: result.legacyV2 }))
+      assertEqual(result.ok, true, JSON.stringify(result))
       assertEqual(result.residue, [])
       assertEqual(result.revision, 2)
       assertEqual(result.removed.keys, 1)
@@ -1395,12 +1397,12 @@ test('maintenanceScan: reports reviewAfter-due and orphan ids read-only; never a
       source: { sessionId: 'sess-U', seq: 1, actor: 'user', at: nowIso(NOW) },
     }, { revision: 2, now: NOW })
     const kDue = makeKey({
-      title: 'Due key', statement: 'A key whose review date has passed', kind: 'fact',
+      title: 'Due key', statement: 'A detail nothing derives from yet', kind: 'fact',
       importance: 3, status: 'active', derivedFrom: [dUnused.id], reviewAfter: past,
       scope: { level: 'global' }, tags: [], trust: 'standard',
     }, { revision: 2, now: NOW })
     const kFuture = makeKey({
-      title: 'Future key', statement: 'A key whose review date is in the future', kind: 'fact',
+      title: 'Future key', statement: 'User prefers concise structured replies', kind: 'fact',
       importance: 3, status: 'active', derivedFrom: [seed.dA.id], reviewAfter: future,
       scope: { level: 'global' }, tags: [], trust: 'standard',
     }, { revision: 2, now: NOW })

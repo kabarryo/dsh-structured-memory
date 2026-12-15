@@ -24,7 +24,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
-import { nowIso } from './util.js'
+import { nowIso, clone } from './util.js'
 import {
   hashNormalizedText, normalizeMemoryText, sha256Hex, stripPrivateSpans,
 } from './schema/privacy.js'
@@ -33,6 +33,8 @@ import {
 } from './schema/layers.js'
 import {
   allRecords, findRecord, getRecord, rootDetailIds, validateStore,
+  activationEvidenceForRecord, checkCapabilityEvidence, deriveContextFromDetails,
+  deriveExperienceContext, isLiveUpperRecord,
 } from './schema/invariants.js'
 import {
   listGenerationRevisions, removeGeneration, generationDirOf, readGeneration,
@@ -494,6 +496,46 @@ export async function feedback(repo, { objectId, result, note = '', sessionId = 
         target.degradedBy = { feedbackDetailId: detailId, result, at: iso }
         if (newStatus === 'expired') target.expiredAt = iso
       }
+      // A demoted lower record must not leave active upper dependents citing it
+      // as evidence (activation only traverses live active lower layers).
+      // Propagate the demotion to dependent active L3s/L4s as contested so the
+      // store stays valid and they are no longer injected/counted.
+      if (target.status !== 'active') {
+        const degradedBy = { feedbackDetailId: detailId, result, at: iso }
+        const reviewReason = cleanNote.length > 0 ? cleanNote : info.defaultQuote
+        const demoteUpper = (record, layer) => {
+          if (record === null || record.status !== 'active') return false
+          if (!canTransition(layer, record.status, 'contested')) return false
+          record.status = 'contested'
+          record.needsReview = true
+          record.reviewReason = reviewReason
+          record.reviewRequestedAt = iso
+          record.lastFeedbackAt = iso
+          record.degradedBy = { ...degradedBy }
+          return true
+        }
+        let changed = true
+        while (changed) {
+          changed = false
+          for (const experience of draft.experiences ?? []) {
+            const dependent = (experience.derivedFrom ?? []).some((keyId) => {
+              const key = getRecord(draft, 'key', keyId)
+              return key === null || key.status !== 'active'
+            })
+            if (dependent && demoteUpper(experience, 'experience')) changed = true
+          }
+          for (const capability of draft.capabilities ?? []) {
+            const dependent = (capability.derivedFrom ?? []).some((experienceId) => {
+              const experience = getRecord(draft, 'experience', experienceId)
+              return experience === null || experience.status !== 'active'
+            }) || (capability.validations ?? []).some((validation) => {
+              const experience = getRecord(draft, 'experience', validation?.l3Id)
+              return experience === null || experience.status !== 'active'
+            })
+            if (dependent && demoteUpper(capability, 'capability')) changed = true
+          }
+        }
+      }
       outcome = { status: target.status, newStatus }
     }, {
       baseRevision: current.revision,
@@ -513,6 +555,146 @@ export async function feedback(repo, { objectId, result, note = '', sessionId = 
     }
   } catch (error) {
     return errorResult(error, 'feedback-failed')
+  }
+}
+
+/**
+ * Operator-only L4 validation entry (E3).
+ *
+ * This is NOT a model tool and is not reachable through dream patches. It
+ * records an operator-authored primary L1 detail in a real (different)
+ * context, then appends a validation signed with `createdBy: 'operator'` that
+ * points at that evidence detail and carries the plugin-computed contextKey.
+ * The validator (`checkCapabilityEvidence` / `validateStore`) only counts
+ * validations shaped like this; model-supplied `validations` are never
+ * accepted by the patch schema and never activate an L4.
+ *
+ * A successful validation activates a candidate/expired/contested capability
+ * when the same evidence predicate used by the dream validator passes
+ * (all derived L3s active + primary-rooted + scope context distinct). A
+ * failure validation appends evidence and demotes an active capability to
+ * contested.
+ *
+ * @returns {Promise<{ok:boolean, revision?:number, capabilityId?:string, l3Id?:string, outcome?:string, validation?:object, evidenceDetailId?:string, status?:string, code?:string, message?:string}>}
+ */
+export async function recordCapabilityValidation(repo, {
+  capabilityId,
+  l3Id,
+  outcome = 'success',
+  note = '',
+  sessionId = null,
+  now = Date.now(),
+} = {}) {
+  if (outcome !== 'success' && outcome !== 'failure') {
+    return { ok: false, code: 'invalid-outcome', message: 'outcome must be success|failure' }
+  }
+  if (typeof capabilityId !== 'string' || capabilityId.length === 0) {
+    return { ok: false, code: 'invalid-target', message: 'capabilityId is required' }
+  }
+  if (typeof l3Id !== 'string' || l3Id.length === 0) {
+    return { ok: false, code: 'invalid-target', message: 'l3Id is required' }
+  }
+  try {
+    const current = await repo.readCurrent()
+    const capability = getRecord(current.store, 'capability', capabilityId)
+    if (capability === null) {
+      return { ok: false, code: 'not-found', message: `no capability ${capabilityId}` }
+    }
+    if (!(capability.derivedFrom ?? []).includes(l3Id)) {
+      return { ok: false, code: 'l3-not-derived', message: `${l3Id} is not in ${capabilityId}.derivedFrom` }
+    }
+    const l3 = getRecord(current.store, 'experience', l3Id)
+    if (l3 === null) {
+      return { ok: false, code: 'not-found', message: `no experience ${l3Id}` }
+    }
+    if (!isLiveUpperRecord(current.store, 'experience', l3)) {
+      return { ok: false, code: 'l3-not-active', message: `experience ${l3Id} must be active before an operator validation can count` }
+    }
+    const l3Evidence = activationEvidenceForRecord(current.store, 'experience', l3)
+    if (l3Evidence.primaryFamilies.length < 2 || l3Evidence.inactiveDerivedIds.length > 0 || l3Evidence.untrustedOnly) {
+      return { ok: false, code: 'l3-not-rooted', message: `experience ${l3Id} is not rooted in live primary evidence from >=2 source families` }
+    }
+    const cleanNote = stripPrivateSpans(String(note ?? '')).text.trim()
+    const at = nowIso(now)
+    const label = outcome === 'success' ? '成功' : '失败'
+    const baseSummary = oneLine(targetSummary(capability, 'capability'))
+    let content = stripPrivateSpans(
+      `操作员验证（${label}）：能力 ${capabilityId}「${baseSummary}」在独立情境中${outcome === 'success' ? '验证成功' : '验证失败'}${cleanNote.length > 0 ? `。备注：${cleanNote}` : '。'}`,
+    ).text
+    if (content.length > 4000) content = `${content.slice(0, 3999)}…`
+    const detail = makeDetail({
+      title: truncate(`操作员验证（${label}）：${baseSummary || capabilityId}`, 200),
+      content,
+      kind: outcome === 'success' ? 'outcome' : 'failure',
+      scope: isPlainObject(capability.scope) ? { ...capability.scope } : { level: 'global' },
+      tags: ['operator-validation', outcome, `capability:${capabilityId}`],
+      source: {
+        actor: 'operator',
+        at,
+        ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
+      },
+      evidenceGrade: 'primary',
+      quote: content,
+      trust: 'trusted',
+    }, {
+      revision: current.revision + 1,
+      now,
+      generatedBy: { kind: 'operator', sessionId: typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null, dreamId: null },
+    })
+    if (!detail.source.sessionId) detail.source.sessionId = 'operator'
+    const context = deriveContextFromDetails(current.store, [detail])
+    const l3Context = deriveExperienceContext(current.store, l3)
+    if (context.contextKey === l3Context.contextKey) {
+      return {
+        ok: false,
+        code: 'validation-context-same',
+        message: 'operator evidence is in the same plugin-derived context as the source L3; validate from a different session/context',
+      }
+    }
+    const validation = {
+      l3Id,
+      contextKey: context.contextKey,
+      outcome,
+      createdBy: 'operator',
+      evidenceDetailId: detail.id,
+      createdAt: at,
+    }
+    if (cleanNote.length > 0) validation.note = cleanNote
+    let resultingStatus = capability.status
+    const commit = await repo.commit((draft) => {
+      const target = getRecord(draft, 'capability', capabilityId)
+      if (target === null) throw lifecycleError('not-found', `no capability ${capabilityId}`)
+      draft.details.push(clone(detail))
+      if (!Array.isArray(target.validations)) target.validations = []
+      target.validations.push(clone(validation))
+      target.lastValidatedAt = at
+      if (outcome === 'success') {
+        const check = checkCapabilityEvidence(draft, target)
+        if ((target.status === 'candidate' || target.status === 'expired' || target.status === 'contested') && check.structuralOk && check.ok) {
+          target.status = 'active'
+        }
+      } else if (target.status === 'active') {
+        target.status = 'contested'
+      }
+      resultingStatus = target.status
+    }, {
+      baseRevision: current.revision,
+      reason: `operator-validation:${outcome}`,
+      createdBy: 'operator',
+      now,
+    })
+    return {
+      ok: true,
+      revision: commit.revision,
+      capabilityId,
+      l3Id,
+      outcome,
+      validation,
+      evidenceDetailId: detail.id,
+      status: resultingStatus,
+    }
+  } catch (error) {
+    return errorResult(error, 'operator-validation-failed')
   }
 }
 
@@ -1933,7 +2115,12 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
           reason: 'privacy-purge',
         }
         if (subjectKeys.length > 0) entry.subjectKey = subjectKeys[0]
-        if (sourceRefs.length > 0) entry.sourceRefs = sourceRefs.map((ref) => ({ ...ref }))
+        // Only source refs that identify one concrete message (seq present).
+        // A session-only ref (e.g. the synthetic `legacy-profile` session of
+        // migrated profile points) would suppress *every* detail in that
+        // session, leaving healthy migrated keys without evidence.
+        const specificSourceRefs = sourceRefs.filter((ref) => Number.isInteger(ref.seq))
+        if (specificSourceRefs.length > 0) entry.sourceRefs = specificSourceRefs.map((ref) => ({ ...ref }))
         added.push(entry)
       }
       draft.suppressions = kept.concat(added)

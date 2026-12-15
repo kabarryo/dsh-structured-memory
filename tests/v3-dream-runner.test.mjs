@@ -467,16 +467,19 @@ test('selectStageInputs/pendingDreamMaterial: cursor gating, primary-only L2, cr
   const d1 = makeDetail({ title: 'd1', kind: 'decision', content: 'Use SQLite for coordination.', quote: 'Use SQLite for coordination.', evidenceGrade: 'primary', source: { actor: 'user', sessionId: 's1', at: iso(now), seq: 1 } }, { revision: 1, now })
   const d2 = makeDetail({ title: 'd2', kind: 'decision', content: 'Prefer pnpm over npm.', quote: 'Prefer pnpm over npm.', evidenceGrade: 'primary', source: { actor: 'user', sessionId: 's2', at: iso(now), seq: 1 } }, { revision: 1, now })
   const cp = makeDetail({ title: 'cp', kind: 'checkpoint', content: 'Summary says use SQLite.', evidenceGrade: 'checkpoint', source: { actor: 'tool', sessionId: 's3', at: iso(now), seq: 1 } }, { revision: 1, now })
+  const d3 = makeDetail({ title: 'd3', kind: 'decision', content: 'Run node --test for the test suite.', quote: 'Run node --test for the test suite.', evidenceGrade: 'primary', source: { actor: 'user', sessionId: 's3', at: iso(now), seq: 1 } }, { revision: 1, now })
   const kPrimary = makeKey({ title: 'k1', statement: 'Use SQLite for coordination.', kind: 'fact', derivedFrom: [d1.id] }, { revision: 1, now })
   const kCheckpoint = makeKey({ title: 'k2', statement: 'Summary says use SQLite.', kind: 'fact', derivedFrom: [cp.id] }, { revision: 1, now })
   const kPrimary2 = makeKey({ title: 'k3', statement: 'Prefer pnpm over npm.', kind: 'preference', derivedFrom: [d2.id] }, { revision: 1, now })
-  const e1 = makeExperience({ title: 'e1', situation: 's', insight: 'i', outcome: 'o', limits: 'l', context: { scopeKey: 'global', family: 'fam-a' }, derivedFrom: [kPrimary.id, kPrimary2.id], status: 'active' }, { revision: 1, now })
+  const kPrimary3 = makeKey({ title: 'k4', statement: 'Run node --test for the test suite.', kind: 'fact', derivedFrom: [d3.id] }, { revision: 1, now })
+  const e1 = makeExperience({ title: 'e1', situation: 's', insight: 'i', outcome: 'o', limits: 'l', context: { scopeKey: 'global', family: 'session:s1|session:s2' }, derivedFrom: [kPrimary.id, kPrimary2.id], status: 'active' }, { revision: 1, now })
   const store = {
-    details: [d1, d2, cp],
+    details: [d1, d2, cp, d3],
     keys: [
       { ...kPrimary, status: 'active' },
       { ...kCheckpoint, status: 'active', userAccepted: true },
       { ...kPrimary2, status: 'active' },
+      { ...kPrimary3, status: 'active' },
     ],
     experiences: [e1],
     capabilities: [],
@@ -487,31 +490,32 @@ test('selectStageInputs/pendingDreamMaterial: cursor gating, primary-only L2, cr
 
   const integ = selectStageInputs({ stage: 'integrate', store, cursor: emptyCursor, config })
   assertEqual(integ.none, false)
-  assertEqual(integ.newDetails.length, 3)
+  assertEqual(integ.newDetails.length, 4)
 
   const distilled = selectStageInputs({ stage: 'distill', store, cursor: emptyCursor, config })
   assertEqual(distilled.none, false)
-  assertEqual(distilled.newKeys.map((k) => k.id), [kPrimary.id, kPrimary2.id], 'checkpoint-only key (even userAccepted) is not primary-rooted for distill input')
-  assertEqual(distilled.counts.keys, 2)
+  assertEqual(distilled.newKeys.map((k) => k.id), [kPrimary.id, kPrimary2.id, kPrimary3.id], 'checkpoint-only key (even userAccepted) is not primary-rooted for distill input')
+  assertEqual(distilled.counts.keys, 3)
 
   const genNoCross = selectStageInputs({ stage: 'generalize', store, cursor: emptyCursor, config })
   assertEqual(genNoCross.none, true)
   assertEqual(genNoCross.reason, 'no-cross-context')
 
-  // second experience in another context => cross-context basis for generalize
-  const e2 = makeExperience({ title: 'e2', situation: 's', insight: 'i', outcome: 'o', limits: 'l', context: { scopeKey: 'global', family: 'fam-b' }, derivedFrom: [kPrimary.id, kPrimary2.id], status: 'active' }, { revision: 1, now })
+  // second experience rooted in a different evidence source family => real cross-context basis
+  const e2 = makeExperience({ title: 'e2', situation: 's', insight: 'i', outcome: 'o', limits: 'l', context: { scopeKey: 'global', family: 'session:s2|session:s3' }, derivedFrom: [kPrimary2.id, kPrimary3.id], status: 'active' }, { revision: 1, now })
   store.experiences.push(e2)
   const gen = selectStageInputs({ stage: 'generalize', store, cursor: emptyCursor, config })
   assertEqual(gen.none, false)
   assertEqual(gen.newExperiences.length, 2)
-  assertEqual(gen.newExperiences[0].context.contextKey, computeContextKey('global', 'fam-a'))
+  assertEqual(gen.newExperiences.find((e) => e.id === e1.id).context.contextKey, computeContextKey('global', 'session:s1|session:s2'))
+  assertEqual(gen.newExperiences.find((e) => e.id === e2.id).context.contextKey, computeContextKey('global', 'session:s2|session:s3'))
 
   const batch = selectStageInputs({ stage: 'integrate', store, cursor: emptyCursor, config: { batchSize: 2 } })
   assertEqual(batch.newDetails.length, 2)
 
   const processed = {
-    processedDetailIds: [d1.id, d2.id, cp.id],
-    processedKeyIds: [kPrimary.id, kPrimary2.id],
+    processedDetailIds: [d1.id, d2.id, cp.id, d3.id],
+    processedKeyIds: [kPrimary.id, kPrimary2.id, kPrimary3.id],
     processedExperienceIds: [e1.id, e2.id],
   }
   assertEqual(pendingDreamMaterial({ store, cursor: processed, config }).total, 0)
@@ -522,7 +526,7 @@ test('selectStageInputs/pendingDreamMaterial: cursor gating, primary-only L2, cr
   // maintain is always runnable when explicitly requested
   assertEqual(selectStageInputs({ stage: 'maintain', store, cursor: processed, config }).none, false)
 
-  const material = pendingDreamMaterial({ store, cursor: { processedDetailIds: [d1.id, d2.id, cp.id], processedKeyIds: [kPrimary.id, kPrimary2.id], processedExperienceIds: [e1.id] }, config })
+  const material = pendingDreamMaterial({ store, cursor: { processedDetailIds: [d1.id, d2.id, cp.id, d3.id], processedKeyIds: [kPrimary.id, kPrimary2.id, kPrimary3.id], processedExperienceIds: [e1.id] }, config })
   assertEqual(material.counts, { details: 0, keys: 0, experiences: 1 })
   assert(material.signature.startsWith('e:'))
 })
@@ -564,13 +568,18 @@ function fakeClient(handlers = {}) {
   return { client, calls }
 }
 
-async function seedTwoDetails(repo, now) {
+const SEED_TWO_SPECS = [
+  { content: 'User decided: use SQLite for the v3 coordination plane.', sessionId: 'sess-a' },
+  { content: 'User prefers pnpm over npm for plugin dependencies.', sessionId: 'sess-b' },
+]
+const SEED_FOUR_SPECS = [
+  ...SEED_TWO_SPECS,
+  { content: 'User requires migration scripts to run before startup.', sessionId: 'sess-c' },
+  { content: 'User keeps daily database backups in the vault.', sessionId: 'sess-d' },
+]
+async function seedDetails(repo, now, specs) {
   // One commit so the seeded base revision is 1 (subsequent stage commits 2,3,4).
   const { makeDetail } = await import('../src/schema/layers.js')
-  const specs = [
-    { content: 'User decided: use SQLite for the v3 coordination plane.', sessionId: 'sess-a' },
-    { content: 'User prefers pnpm over npm for plugin dependencies.', sessionId: 'sess-b' },
-  ]
   const details = specs.map((spec) => makeDetail({
     title: spec.content.slice(0, 60),
     kind: 'decision',
@@ -581,18 +590,26 @@ async function seedTwoDetails(repo, now) {
   }, { revision: 1, now }))
   const current = await repo.currentRevision()
   const result = await repo.commit((draft) => { draft.details.push(...details) }, {
-    baseRevision: current, reason: 'test:seed-two-details', createdBy: 'operator', now,
+    baseRevision: current, reason: 'test:seed-details', createdBy: 'operator', now,
   })
-  return { a: details[0], b: details[1], revision: result.revision }
+  return { a: details[0], b: details[1], c: details[2], d: details[3], revision: result.revision }
+}
+async function seedTwoDetails(repo, now) {
+  return seedDetails(repo, now, SEED_TWO_SPECS)
+}
+async function seedFourDetails(repo, now) {
+  return seedDetails(repo, now, SEED_FOUR_SPECS)
 }
 
 /** Stage handlers that read the real repo so IDs/tmpId mappings stay correct. */
-function chainHandlers(repo, { withMigrationValidation = true } = {}) {
+function chainHandlers(repo, { singleContextCapability = false } = {}) {
   return {
     async integrate() {
       const { store, revision } = await repo.readCurrent()
       const d1 = store.details.find((detail) => detail.content.includes('SQLite'))
       const d2 = store.details.find((detail) => detail.content.includes('pnpm'))
+      const d3 = store.details.find((detail) => detail.content.includes('migration scripts'))
+      const d4 = store.details.find((detail) => detail.content.includes('daily database backups'))
       const ops = []
       if (d1 && !store.keys.some((key) => key.derivedFrom?.includes(d1.id))) {
         ops.push({
@@ -608,6 +625,20 @@ function chainHandlers(repo, { withMigrationValidation = true } = {}) {
           derivedFrom: [d2.id], tags: ['tooling'],
         })
       }
+      if (d3 && !store.keys.some((key) => key.derivedFrom?.includes(d3.id))) {
+        ops.push({
+          op: 'create_key', tmpId: 'ck3', statement: 'User requires migration scripts to run before startup.', kind: 'constraint',
+          title: 'run migrations before startup', importance: 4,
+          derivedFrom: [d3.id], tags: ['migration'],
+        })
+      }
+      if (d4 && !store.keys.some((key) => key.derivedFrom?.includes(d4.id))) {
+        ops.push({
+          op: 'create_key', tmpId: 'ck4', statement: 'User keeps daily database backups in the vault.', kind: 'fact',
+          title: 'daily database backups', importance: 3,
+          derivedFrom: [d4.id], tags: ['backup'],
+        })
+      }
       return {
         text: patchText('integrate', revision, ops, ops.length > 0 ? 'propose keys from captured details' : 'nothing new to integrate'),
         usage: { inputTokens: 120, outputTokens: 30 },
@@ -617,51 +648,49 @@ function chainHandlers(repo, { withMigrationValidation = true } = {}) {
       const { store, revision } = await repo.readCurrent()
       const k1 = store.keys.find((key) => key.status === 'active' && key.statement.includes('SQLite'))
       const k2 = store.keys.find((key) => key.status === 'active' && key.statement.includes('pnpm'))
+      const k3 = store.keys.find((key) => key.status === 'active' && key.statement.includes('migration scripts'))
+      const k4 = store.keys.find((key) => key.status === 'active' && key.statement.includes('daily database backups'))
       const ops = []
       if (k1 && k2) {
         ops.push({
           op: 'create_experience', tmpId: 'ce1', title: 'v3 storage and package choices',
           situation: 'Designing the v3 memory store', insight: 'SQLite gives transactional control-plane writes while pnpm keeps plugin dependencies reproducible.',
           outcome: 'Both choices were adopted in the v3 plan.', action: 'Use SQLite for coordination and pnpm for dependencies.',
-          limits: 'Applies to this repository only.', context: { scopeKey: 'global', family: 'storage' },
-          derivedFrom: [k1.id, k2.id], tags: ['dream'],
+          limits: 'Applies to this repository only.', derivedFrom: [k1.id, k2.id], tags: ['dream'],
         })
+      }
+      if (k3 && k4) {
         ops.push({
-          op: 'create_experience', tmpId: 'ce2', title: 'tooling choices for v3',
-          situation: 'Setting up the v3 toolchain', insight: 'pnpm plus SQLite keeps the toolchain reproducible and local-first.',
-          outcome: 'Toolchain decisions were kept.', action: 'Use pnpm for dependencies and SQLite for local state.',
-          limits: 'Applies to local plugin development.', context: { scopeKey: 'global', family: 'tooling' },
-          derivedFrom: [k1.id, k2.id], tags: ['dream'],
+          op: 'create_experience', tmpId: 'ce2', title: 'migration and backup discipline',
+          situation: 'Preparing the v3 store for startup', insight: 'Migration scripts and daily backups keep the v3 store recoverable.',
+          outcome: 'Startup migrations and daily backups were adopted.', action: 'Run migration scripts before startup and keep daily backups.',
+          limits: 'Applies to local v3 stores only.', derivedFrom: [k3.id, k4.id], tags: ['dream'],
         })
       }
       return {
-        text: patchText('distill', revision, ops, ops.length > 0 ? 'experience from two accepted keys' : 'nothing new to distill'),
+        text: patchText('distill', revision, ops, ops.length > 0 ? 'experiences from accepted keys' : 'nothing new to distill'),
         usage: { inputTokens: 140, outputTokens: 50 },
       }
     },
     async generalize() {
       const { store, revision } = await repo.readCurrent()
       const active = store.experiences.filter((experience) => experience.status === 'active')
-      const e1 = active.find((experience) => experience.context?.family === 'storage')
-      const e2 = active.find((experience) => experience.context?.family === 'tooling')
+      const e1 = active.find((experience) => experience.insight?.includes('SQLite'))
+      const e2 = active.find((experience) => experience.insight?.toLowerCase().includes('migration scripts'))
       const ops = []
-      if (e1 && e2) {
-        const op = {
+      if (e1 && (e2 || singleContextCapability)) {
+        ops.push({
           op: 'create_capability', tmpId: 'cc1', title: 'Durable decisions need transactional storage',
           principle: 'Prefer transactional control planes for durable coordination state.',
           trigger: 'Choosing storage for shared plugin coordination.',
           guardrails: ['Never hold a write transaction across a model call.'],
           limits: 'For local single-host plugins.',
           procedure: ['Keep the control plane in SQLite.', 'Use pnpm for dependencies.'],
-          derivedFrom: [e1.id, e2.id], tags: ['dream'],
-        }
-        if (withMigrationValidation) {
-          op.validations = [{ l3Id: e1.id, contextKey: e2.context.contextKey, outcome: 'success' }]
-        }
-        ops.push(op)
+          derivedFrom: singleContextCapability ? [e1.id] : [e1.id, e2.id], tags: ['dream'],
+        })
       }
       return {
-        text: patchText('generalize', revision, ops, ops.length > 0 ? 'capability from two contexts' : 'nothing new to generalize'),
+        text: patchText('generalize', revision, ops, ops.length > 0 ? 'capability from real contexts' : 'nothing new to generalize'),
         usage: { inputTokens: 150, outputTokens: 60 },
       }
     },
@@ -750,7 +779,7 @@ test('runner: full integrate→distill→generalize chain auto-applies in balanc
   try {
     const { runDreamCycle } = await runnerModule()
     const now = 1_700_000_000_000
-    const { a, b } = await seedTwoDetails(ctx.repo, now)
+    const { a, b, c, d } = await seedFourDetails(ctx.repo, now)
     const { client, calls } = fakeClient(chainHandlers(ctx.repo))
 
     const result = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, trigger: 'manual', now: () => now })
@@ -782,21 +811,21 @@ test('runner: full integrate→distill→generalize chain auto-applies in balanc
     const current = await ctx.repo.readCurrent()
     assertEqual(current.revision, 4)
     const activeKeys = current.store.keys.filter((key) => key.status === 'active')
-    assertEqual(activeKeys.length, 2)
-    assertEqual(activeKeys.map((key) => key.derivedFrom.length).sort(), [1, 1])
+    assertEqual(activeKeys.length, 4)
+    assertEqual(activeKeys.map((key) => key.derivedFrom.length).sort(), [1, 1, 1, 1])
     const activeExperiences = current.store.experiences.filter((experience) => experience.status === 'active')
     assertEqual(activeExperiences.length, 2)
     const activeCapabilities = current.store.capabilities.filter((capability) => capability.status === 'active')
     assertEqual(activeCapabilities.length, 1)
     assertEqual(activeCapabilities[0].derivedFrom.length, 2)
-    assertEqual(activeCapabilities[0].validations.length, 1)
+    assertEqual(activeCapabilities[0].validations.length, 0, 'model patches never add validations; cross-context evidence activates L4')
     assertEqual(activeCapabilities[0].generatedBy.kind, 'agent')
     assertEqual(activeCapabilities[0].createdRevision, 4)
 
-    // cursor: both details, both keys, both experiences processed
+    // cursor: all details, all keys, both experiences processed
     const cursor = ctx.repo.coordination.getDreamCursor()
-    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id].sort())
-    assertEqual(cursor.processedKeyIds.length, 2)
+    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id, c.id, d.id].sort())
+    assertEqual(cursor.processedKeyIds.length, 4)
     assertEqual(cursor.processedExperienceIds.length, 2)
     assertEqual(cursor.revision, 4)
 
@@ -858,10 +887,10 @@ test('runner: conservative stops at the first pending stage; accepting lets late
   try {
     const { runDreamCycle, acceptProposal } = await runnerModule()
     const now = 1_700_000_000_000
-    const { a, b } = await seedTwoDetails(ctx.repo, now)
-    // No migration validation on the L4 op: the conservative accept is a pure
+    const { a, b, c, d } = await seedFourDetails(ctx.repo, now)
+    // The L4 op cites a single-context L3: the conservative accept is a pure
     // user confirmation and must flag the capability userAccepted.
-    const { client, calls } = fakeClient(chainHandlers(ctx.repo, { withMigrationValidation: false }))
+    const { client, calls } = fakeClient(chainHandlers(ctx.repo, { singleContextCapability: true }))
 
     const r1 = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, now: () => now })
     assertEqual(r1.ok, true)
@@ -877,14 +906,14 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     assertEqual(current.revision, 1, 'pending ops must not change the store')
     assertEqual(current.store.keys.length, 0)
     let cursor = ctx.repo.coordination.getDreamCursor()
-    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id].sort(), 'inputs are processed on pending')
+    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id, c.id, d.id].sort(), 'inputs are processed on pending')
     assertEqual(cursor.processedKeyIds.length, 0, 'pending keys are not marked for distill until accepted')
 
     let pending = listPendingReviews(ctx.root)
     assertEqual(pending.length, 1)
     assertEqual(pending[0].id, r1.stages[0].dreamId)
     assertEqual(pending[0].stage, 'integrate')
-    assertEqual(pending[0].ops.length, 2)
+    assertEqual(pending[0].ops.length, 4)
     assertEqual(pending[0].baseRevision, 1)
     assertEqual(ctx.repo.coordination.getJob(r1.stages[0].dreamId).status, 'awaiting_review')
 
@@ -893,7 +922,7 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     assertEqual(acc1.status, 'accepted')
     assertEqual(acc1.revision, 2)
     current = await ctx.repo.readCurrent()
-    assertEqual(current.store.keys.filter((key) => key.status === 'active').length, 2)
+    assertEqual(current.store.keys.filter((key) => key.status === 'active').length, 4)
     cursor = ctx.repo.coordination.getDreamCursor()
     assertEqual(cursor.processedKeyIds.length, 0, 'accepted L2 stay unprocessed for distill')
     assertEqual(listPendingReviews(ctx.root).length, 0)
@@ -905,7 +934,7 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     assertEqual(calls.map((call) => call.stage), ['integrate', 'distill'])
     assertEqual(r2.appliedRevisions, [])
     cursor = ctx.repo.coordination.getDreamCursor()
-    assertEqual(cursor.processedKeyIds.length, 2)
+    assertEqual(cursor.processedKeyIds.length, 4)
     assertEqual(cursor.processedExperienceIds.length, 0, 'pending L3 not marked for generalize until accepted')
 
     const acc2 = await acceptProposal({ repo: ctx.repo, dreamId: r2.stages[1].dreamId, now: () => now })
@@ -926,7 +955,7 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     current = await ctx.repo.readCurrent()
     const activeCaps = current.store.capabilities.filter((capability) => capability.status === 'active')
     assertEqual(activeCaps.length, 1)
-    assertEqual(activeCaps[0].userAccepted, true, 'user-accepted L4 without migration validation must be flagged userAccepted')
+    assertEqual(activeCaps[0].userAccepted, true, 'user-accepted single-context L4 must be flagged userAccepted')
 
     // cycle 4: nothing left -> skipped, no model call
     const r4 = await runDreamCycle({ repo: ctx.repo, config: ctx.config, client, now: () => now })
@@ -1391,7 +1420,7 @@ test('runner + scheduler: long-running agent guard, cooldown, one cycle per idle
       now: () => clock.t,
       timers: false,
     })
-    await seedTwoDetails(ctx.repo, base)
+    await seedFourDetails(ctx.repo, base)
     await scheduler.noteActivity({ at: base, kind: 'user', sessionId: 'sess-a' })
 
     let r = await scheduler.tick(base + 599_999)

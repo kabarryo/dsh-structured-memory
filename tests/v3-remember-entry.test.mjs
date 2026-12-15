@@ -346,7 +346,7 @@ test('v3 remember: bridge remember fills workspace/project scope from scopeCtx o
     // Scope context stored for the session (e.g. by the event adapter/activity).
     env.runtime.setSessionScope('s-ws', { workspace: WS, project: { root: WS } })
     let response = await bridgePost(env, {
-      action: 'remember', content: '工作区偏好 WORKSPACE-REM-1', scope: 'workspace', sessionId: 's-ws',
+      action: 'remember', content: '工作区偏好 WORKSPACE-REM-1：WORKSPACE-INJECT-REM-1 is a workspace rule', scope: 'workspace', sessionId: 's-ws',
     })
     assertEqual(response.status, 200, response.raw)
     assertEqual(response.json.item.scope, { level: 'workspace', path: WS }, 'workspace path filled from sessionContexts')

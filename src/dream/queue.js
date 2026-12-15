@@ -25,7 +25,10 @@ import { join, dirname } from 'node:path'
 import { dreamsDirOf, locksDirOf } from '../store/generations.js'
 import { startOfLocalDay } from '../util.js'
 import { ensureConfig } from '../config.js'
-import { evidenceFor, getRecord, rootDetailIds } from '../schema/invariants.js'
+import {
+  evidenceFor, getRecord, rootDetailIds, activationEvidenceForRecord,
+  checkCapabilityEvidence, deriveExperienceContext, isLiveUpperRecord,
+} from '../schema/invariants.js'
 import { isSuppressed, isTombstoned } from '../lifecycle.js'
 
 export const DREAM_LOCK_NAME = 'dream.lock'
@@ -461,20 +464,26 @@ function emptySelection(stage, store) {
   }
 }
 
-function hasCrossContextBasis(store, activeExperiences) {
-  const contextKeys = new Set(activeExperiences.map((experience) => experience?.context?.contextKey).filter(Boolean))
+/**
+ * E3: the generalize gate uses the SAME activation predicate as the L4
+ * validator: >=2 live active primary-rooted L3s with distinct plugin-derived
+ * contexts, or an operator-signed successful validation on an active
+ * primary-rooted derived L3. Model-chosen contexts and model validations can
+ * never unlock the gate.
+ */
+function hasCrossContextBasis(store) {
+  const activeExperiences = (store?.experiences ?? []).filter((experience) => isLiveUpperRecord(store, 'experience', experience))
+  const contextKeys = new Set()
+  for (const experience of activeExperiences) {
+    const ev = activationEvidenceForRecord(store, 'experience', experience)
+    if (ev.primaryFamilies.length < 2 || ev.inactiveDerivedIds.length > 0 || ev.untrustedOnly || ev.liveDerivedCount < 2) continue
+    contextKeys.add(deriveExperienceContext(store, experience).contextKey)
+  }
   if (contextKeys.size >= 2) return true
-  // A successful migration validation on a different context is also a valid
-  // L4 basis (see checkCapabilityEvidence).
-  const experiences = store?.experiences ?? []
   for (const capability of store?.capabilities ?? []) {
-    for (const validation of capability?.validations ?? []) {
-      if (validation?.outcome !== 'success') continue
-      const source = experiences.find((experience) => experience?.id === validation.l3Id)
-      if (source !== undefined && validation.contextKey && validation.contextKey !== source.context?.contextKey) {
-        return true
-      }
-    }
+    try {
+      if (checkCapabilityEvidence(store, capability).hasSuccessMigration) return true
+    } catch { /* ignore malformed legacy records */ }
   }
   return false
 }
@@ -527,7 +536,7 @@ export function selectStageInputs({ stage, store, cursor, config = {} } = {}) {
   if (stage === 'distill') {
     const pending = activeKeys
       .filter((key) => !processedKeys.has(key.id))
-      .filter((key) => evidenceFor(store, 'key', key.id).primaryDetails.length > 0)
+      .filter((key) => activationEvidenceForRecord(store, 'key', key).primaryDetails.length > 0)
       .slice(0, batchSize)
     if (pending.length === 0) return { ...emptySelection(stage, store), reason: 'no-new-keys' }
     return {
@@ -546,9 +555,13 @@ export function selectStageInputs({ stage, store, cursor, config = {} } = {}) {
   if (stage === 'generalize') {
     const pending = activeExperiences
       .filter((experience) => !processedExperiences.has(experience.id))
+      .filter((experience) => {
+        const ev = activationEvidenceForRecord(store, 'experience', experience)
+        return ev.primaryFamilies.length >= 2 && ev.inactiveDerivedIds.length === 0 && !ev.untrustedOnly && ev.liveDerivedCount >= 2
+      })
       .slice(0, batchSize)
     if (pending.length === 0) return { ...emptySelection(stage, store), reason: 'no-new-experiences' }
-    if (!hasCrossContextBasis(store, activeExperiences)) {
+    if (!hasCrossContextBasis(store)) {
       return {
         ...emptySelection(stage, store),
         reason: 'no-cross-context',

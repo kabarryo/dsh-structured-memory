@@ -197,20 +197,20 @@ function sampleStore(now = Date.now()) {
   const e1 = makeExperience({
     title: '先验证再切换', situation: '当写入会改变当前记忆上下文时', insight: '整库重写会带来不确定状态',
     outcome: '先写 staging 再原子提交更安全', limits: '不适用于只读查询', action: '构建 staging、校验后切换',
-    context: { scopeKey: 'global', family: 'coding' }, derivedFrom: [k1.id, k2.id], status: 'active',
+    context: { scopeKey: 'global', family: 'session:sess-a|session:sess-b' }, derivedFrom: [k1.id, k2.id], status: 'active',
     confidence: 'high', scope: { level: 'global' }, tags: ['memory'],
   }, { now })
   const e2 = makeExperience({
     title: '中文检索用 trigram 加 LIKE', situation: '当用户用中文短词检索长期记忆时', insight: 'trigram FTS 配合短词 LIKE 召回更完整',
     outcome: '中文检索命中稳定', limits: '单字查询仍可能带来噪声',
-    context: { scopeKey: 'global', family: 'writing' }, derivedFrom: [k3.id, k4.id], status: 'active',
+    context: { scopeKey: 'global', family: 'session:sess-c|session:sess-d' }, derivedFrom: [k3.id, k4.id], status: 'active',
     confidence: 'high', scope: { level: 'global' }, tags: ['search'],
   }, { now })
   const c1 = makeCapability({
     title: '先验证再切换版本', principle: '影响当前上下文的写入先 staging 验证再原子切换。',
     trigger: '当改动会改变长期记忆或当前注入时', guardrails: ['不得半写', '必须可回滚'], limits: '不适用于纯只读查询',
     procedure: ['构建 staging', '校验不变量', '原子切换'], derivedFrom: [e1.id, e2.id],
-    validations: [{ l3Id: e1.id, contextKey: e2.context.contextKey, outcome: 'success' }],
+    validations: [],
     status: 'active', confidence: 'high', scope: { level: 'global' }, tags: ['memory'],
   }, { now })
   return { details: [d1, d2, d3, d4], keys: [k1, k2, k3, k4], experiences: [e1, e2], capabilities: [c1] }
@@ -762,7 +762,7 @@ test('retrieval recall: recallMemory returns cards from the latest revision and 
     assertEqual(byTag.items.map((item) => item.id).sort(), [store.keys[3].id, store.details[3].id].sort())
 
     // latest revision: commit a change, recall/get see it immediately
-    const newKey = makeKey({ title: '新增最新条目', statement: '新增最新条目 latest-recall-token。', kind: 'fact', importance: 4, derivedFrom: [store.details[0].id], status: 'active', scope: { level: 'global' }, tags: ['latest'] }, { now: Date.now() })
+    const newKey = makeKey({ title: '新增最新条目', statement: '用户要求 DSH web 版固定使用 3080 端口 latest-recall-token', kind: 'fact', importance: 4, derivedFrom: [store.details[0].id], status: 'active', scope: { level: 'global' }, tags: ['latest'] }, { now: Date.now() })
     await commitRecords(repo, { keys: [newKey] })
     const after = await recallMemory(repo, { query: 'latest-recall-token', limit: 10 }, {})
     assertEqual(after.revision, 2)
@@ -1296,8 +1296,8 @@ test('retrieval search/inject: unscoped is excluded by default and included with
     const dOtherProj = userDetail('s1', 'scope-visible 其他项目内容', { seq: 4, at, title: '其他项目记录', scope: { level: 'project', path: '/proj/b', remote: 'git@b' }, tags: ['scope'] })
     const dUnscoped = userDetail('s1', 'scope-visible 未定范围内容', { seq: 5, at, title: '未定范围记录', scope: { level: 'unscoped' }, tags: ['scope'] })
     const dOtherWs = userDetail('s1', 'scope-visible 其他工作区内容', { seq: 6, at, title: '其他工作区记录', scope: { level: 'workspace', path: '/ws/b' }, tags: ['scope'] })
-    const kGlobal = makeKey({ title: '全局关键信息', statement: '全局关键信息 scope-key-visible', kind: 'fact', importance: 4, derivedFrom: [dGlobal.id], status: 'active', scope: { level: 'global' }, tags: ['scope'] }, { now })
-    const kUnscoped = makeKey({ title: '未定范围关键信息', statement: '未定范围关键信息 scope-key-visible', kind: 'fact', importance: 4, derivedFrom: [dUnscoped.id], status: 'active', scope: { level: 'unscoped' }, tags: ['scope'] }, { now })
+    const kGlobal = makeKey({ title: '全局关键信息', statement: '全局内容 scope-key-visible', kind: 'fact', importance: 4, derivedFrom: [dGlobal.id], status: 'active', scope: { level: 'global' }, tags: ['scope'] }, { now })
+    const kUnscoped = makeKey({ title: '未定范围关键信息', statement: '未定范围内容 scope-key-visible', kind: 'fact', importance: 4, derivedFrom: [dUnscoped.id], status: 'active', scope: { level: 'unscoped' }, tags: ['scope'] }, { now })
     await commitRecords(repo, {
       details: [dGlobal, dWs, dProj, dOtherProj, dUnscoped, dOtherWs],
       keys: [kGlobal, kUnscoped],
