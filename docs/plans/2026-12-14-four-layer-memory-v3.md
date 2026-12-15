@@ -3,7 +3,10 @@
 > 日期：2026-12-14  
 > 基线：`main` — `e53315b`，版本 `v2.22.0`（peer 范围改动已并入 v3 基线）  
 > 运行环境：DSH `0.3.0-rc.2`，Node 26.15.0，基线测试 `109/109` 通过  
-> 状态：**已实现（v3.0.0，2026-12-15）**。实现映射见
+> 状态：**功能主体已实现，验收未通过；v3.0.0 未发布**（2026-12-15 复核）。
+> 逐条复核与整改任务见
+> [`docs/plans/2026-12-15-v3-audit-remediation.md`](2026-12-15-v3-audit-remediation.md)。
+> 实现映射见
 > [`docs/v3/spec-freeze.md`](../v3/spec-freeze.md)（字段/门槛/默认值）、
 > [`docs/v3/ADR-001-revisions-and-cas.md`](../v3/ADR-001-revisions-and-cas.md)、
 > [`docs/v3/ADR-002-session-pin-and-injection.md`](../v3/ADR-002-session-pin-and-injection.md)、
