@@ -49,25 +49,35 @@ L4、受保护冲突、低置信/未解冲突、隐私硬擦除进入人工流�
 `tests/v3-e2e.test.mjs` 固定了这条零确认路径（假 LLM + 模拟时钟；B3-A 后为无证据不足
 项的正例）。
 
-### 3.1 证据门禁口径（2026-12-15 B3-A，评测必须按此判定）
+### 3.1 证据门禁口径（2026-12-15 B3-A + follow-up / B3-B，评测必须按此判定）
 
 - **统一激活谓词**：只沿 live active 紧邻下层计数；只算 live、未抑制、primary、非
-  untrusted 且**实质支撑**目标的 L1（规范化包含，或无停用词 meaningful units ≥2 且覆盖
-  陈述 units ≥50%）。checkpoint、失效/未激活下层、弱词面重合、untrusted 均不计；
-  `evidenceFor` 仅用于展示，不作激活依据。
+  untrusted 且**实质支撑**目标的 L1。实质支撑 = 证据文本包含**完整**陈述，或共享
+  meaningful units 足够且陈述覆盖 >50%（若证据自身覆盖 ≤50%，陈述覆盖需 ≥75%）；
+  **反向包含**（短证据被长陈述包含）、否定极性不一致、仅共享停用词/一个 CJK bigram
+  或短噪声均不算。checkpoint、失效/未激活下层、untrusted 均不计；`evidenceFor` 仅用于
+  展示，不作激活依据。
 - **L2 / L3 / L4 门槛**：L2 自动 active 需至少一条 primary 支撑 L1；L3 需
-  ≥`minL2Sources` 条 live active L2 且 ≥2 个 primary 来源族；L4 自动 active 仅当全部
-  derived L3 live active+primary-rooted 且来自 ≥2 个插件派生情境，或带一条 operator
-  签发的成功验证。模型 `validations` 被 patch schema 拒绝；模型 `context` 被忽略。
+  ≥`minL2Sources` 条去重、live active L2 且 ≥2 个 primary 来源族；L4 自动 active 仅当
+  全部 derived L3 live active+primary-rooted 且来自 ≥2 个**由 primary 证据来源族派生**
+  的插件情境（scope 不参与；模型 `context` 忽略），或带一条 operator 签发的成功验证。
+  模型 `validations` 被 patch schema 拒绝。
 - **判分输入**：captured primary 的 `content` 必须是 shadowed 消息的逐字连续原文
   （≥6 规范化字符）且 `quote` 覆盖；模型改写/摘要按 checkpoint 计（不得算作 primary
-  证据）。legacy captured primary（无 grounding 标记）按祖父条款。
-- **人工通道**：单情境但结构合格的 L4 可由 `userAccept` 激活并写 `userAccepted`；
-  `userAccept` 不得绕过 L3/L4 结构证据门槛。operator 验证入口目前仅为
-  `recordCapabilityValidation` helper（无命令/工具/面板）。
+  证据）。模型 `remember` 工具的 `content` 也必须被绑定消息/`quote` 覆盖，否则
+  `content-not-grounded`。legacy captured primary（无 grounding 标记）按祖父条款。
+- **人工通道**：单情境但结构合格的 L4 可由 `userAccept` 激活并写
+  `userAccepted`/`acceptedBy:'operator'`/`acceptedAt`；`userAccept` 不得绕过 L3/L4
+  结构证据门槛，也不得把惰性 candidate 算作接受成功（`insufficient-evidence` /
+  `l4-insufficient-evidence`）。operator 验证现有 `/memory validate`、bridge
+  `capabilities.validate` 与 L4 详情面板入口（均非模型工具）。受保护记录
+  （pin/userAccepted/trusted）的语义/scope/证据图修改默认进复核，只有显式接受后生效。
 - **自动常规路径**：balanced 下无证据不足项的 L2/L3 仍应零确认；`useful` feedback 不
-  自动激活；`useless`/`expired`/`corrected` 使目标降级并级联其 active L3/L4 为
-  contested。
+  自动激活；`useless`/`expired`/`corrected` 使目标降级并级联其传递依赖的 active L3/L4
+  为 contested（无关 sibling 不变）。任何 pending stage 停止 cycle；pending 输入保留在
+  cursor 中直到接受/拒绝；存在可接受待审项的未解决复核（含 stale）时自动调度
+  `pending-review`。这些行为应计入负担/稳定性指标（不得把被 pending 留住的输入当作
+  已消费或把不可接受 op 当作可接受）。
 
 ## 4. 模型行为评测（opt-in，须用户选模型）
 
@@ -92,11 +102,11 @@ L4、受保护冲突、低置信/未解冲突、隐私硬擦除进入人工流�
 
 - 离线检索/负担脚本已就绪；**真实模型 eval 尚未运行**（需用户选择模型并承担费用，
   符合“功能涉及模型选择或费用时必须由用户选择”的约束）。
-- 截至 2026-12-15 HEAD `318e78b`：整改轮 B1（`9954b92`）、B2（`2b4312c`、`5cc39a1`、
-  `634caa5`）、B3-A（`318e78b`）已提交；`npm test` **395/395** 通过（109 条 v2 兼容 +
-  286 条 v3，假时钟 + 假 LLM，**不是 live 验收**）；`npm run audit:wiring` 仍有 **3**
-  条 U2（复核 usage/model 读取与 fixture 形状）。B3 其余证据/复核项、B4 捕获/调度与
-  真实宿主 live smoke 尚未完成；**v3.0.0 未发布**。
+- 截至 2026-12-15 HEAD `f35764e`：整改轮 **B1–B5** 已提交，包括 B3-A/B 证据与复核、
+  B4 捕获/调度恢复、B5 复核/注入卡/诊断与操作员入口（`/memory backfill-captures`、
+  `/memory validate`、`/memory pin|unpin`）。`npm test` **490/490** 通过（109 条 v2 兼容 +
+  381 条 v3，假时钟 + 假 LLM/假宿主，**不是 live 验收**）；`npm run audit:wiring`
+  **0 violations**。真实宿主 live smoke 与真实模型 eval 尚未完成；**v3.0.0 未发布**。
 - `docs/v3/M0-runtime-verification.md` 记录了未在真实宿主上验证的项（真实 `/compact`
   时序、tokenMeter 精确用量、双进程 live smoke）。在真实库上运行 live smoke 与真实
   模型 eval 后，把结果补到该文档与本节；不得以单元/集成测试替代 live 记录。

@@ -41,6 +41,43 @@
 迁移幂等：v3 已有数据且 v2 指纹未变时重复运行返回 `migrated:false`，不产生新修订。
 失败（校验/写盘/备份失败）时 `current_revision` 不切换，可重试。
 
+### 1.1 旧库证据自动修复（`legacy-evidence-repair`）
+
+pre-B3-A 版本写入的 store 可能包含按当前证据门槛已不合法的 active 记录（例如仅由
+checkpoint/弱支撑激活的 L2、无 primary 来源族的 L3、model/未接地 `validations` 支撑的 L4）。
+这类库在**下一次 commit 或 rollback 时**由 `Repository` 调用 `repairLegacyStore` 安全修复，
+而不是只读打开时悄悄改写：
+
+- 移除不满足 operator 签名/证据条件的 `validations`；
+- 把不满足当前激活谓词的 active L2/L3/L4 降为 `candidate`，写
+  `candidateReason:'legacy-evidence-repair'` 与 `legacyEvidenceRepair` 记录，并清除旧的
+  `userAccepted`/`acceptedBy`/`acceptedAt`；
+- 重算 support/confidence 投影；
+- 只有修复后整库通过 `validateStore` 才采用修复后的 store，并把 `legacyRepair` 报告写入
+  新修订 manifest；否则保持原样并抛出校验错误（不自动晋升，不修 schema/悬空引用/冲突/
+  隐私等非证据损坏）。
+
+只读路径（`readCurrent`、doctor、导出预览）不改库；如果旧库只在被读取，`/memory doctor`
+仍可能报告旧证据错误，首次写入或回滚生成的新修订才包含修复结果。修复只发生在该 store
+的新修订中，不修改历史代，也不修改 v2 文件。
+
+### 1.2 迁移后的 `capture_pending` / checkpoint-only 回填
+
+迁移或早期运行可能留下 `capture_pending` / 仅写出 checkpoint 的压缩捕获（旧
+`detailId:null` 的 ledger 行也算可重试）。可用操作员入口显式回填：
+
+- 面板「设置与数据 → 回填未捕获的压缩」先「预览待回填压缩」，再「确认回填（调用记忆模型）」；
+- 对话 `/memory backfill-captures [--confirm] [--limit N] [--id <jobId|compactionId>]`
+  （默认 dry-run，列出可重试数、原因、输入来源与估算 tokens；只有 `--confirm` 才写入）；
+- bridge `captures.backfill`（`confirm:true` 才写）。
+
+确认后会用**当前选择的记忆模型**重新抽取并追加 primary L1（旧 checkpoint L1 保持不变，
+新 L1 以 `corrects`/`source.replacesDetailId` 关联），同时 CAS 更新 ledger.detailId；
+失败不写新修订，记录 attempts/error/nextRunAt 并转为 `retry_pending`（达到 maxAttempts
+后 `failed`）。回填不会被 dream/scheduler 自动触发。注意：**重试 job 没有租约**，并发
+重试可能重复调用模型（多花 token），但 ledger CAS 保证只有一次提交获胜，其余返回
+`duplicate`。
+
 ## 2. 迁移后 v2 又被写入（`v2-dirty-after-cutover`）
 
 如果迁移后仍有旧版进程写入 v2 文件，下次启动/doctor 会检测到指纹变化：
@@ -87,7 +124,9 @@
   会重写/删除其中命中的记录）；
 - 审计只保留 hash 与计数，不保留正文。
 - **不擦除** DSH 自己的会话日志（`~/.dsh/sessions`）：那属于宿主数据，需要时请用 DSH 的
-  会话删除功能。普通 `forget` 只做 tombstone/抑制，不物理删除。
+  会话删除功能。普通 `forget` 默认是 **suppress**（tombstone + 持久 suppression，隐藏目标/
+  根证据/子孙并阻止重抽取，不物理删除）；显式 `archive` 仅保留（tombstone+archived，不写
+  suppression，默认检索/注入仍隐藏）。`status:'all'` 不绕过隐藏。
 
 ## 6. 已知限制
 
@@ -96,3 +135,7 @@
   契约测试已覆盖。
 - 模型行为评测（§8.3）需要用户自行选择 `memoryModel` 并 opt-in 运行；仓库只提供离线
   检索/负担评测脚本（`scripts/eval-v3.mjs`）与流程文档（`docs/v3/EVALUATION.md`）。
+- 记录级 pin 目前只有 `/memory pin|unpin` 命令入口（无面板/桥/模型工具）；捕获回填/重试
+  没有 job 级租约（并发可能重复调用模型，但只有一次提交获胜）；真实宿主 live smoke、
+  真实模型 eval 与 v3.0.0 发布仍未完成（截至 HEAD `f35764e` 为 490/490 回归、`audit:wiring`
+  0，详见 `docs/v3/M0-runtime-verification.md` 与 `docs/v3/EVALUATION.md`）。

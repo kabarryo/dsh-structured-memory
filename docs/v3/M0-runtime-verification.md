@@ -33,14 +33,16 @@
 | `systemPrompt.context` 同步 `text(context)` 语义、session id 可得、disposer | **源码已核实** | §6 |
 | 适配器行为（不阻塞、失败不捕获、幂等、lease、pin、catch-up） | **契约测试 20/20 通过** | `tests/v3-dsh-events.test.mjs` |
 | B2 注入/入口/隐私真实路径回归（假宿主 + 真实 runtime/repository，非 live） | **通过**：`v3-runtime-injection` 10、`v3-remember-entry` 7、`v3-b2-followup` 10、`v3-privacy-loop` 7 | §7.3、§9.2 |
+| B3–B5 证据/复核/捕获/调度/操作员回归（假时钟 + 假 LLM/假宿主，非 live） | **通过**：`v3-evidence-adversarial` 13、`v3-b3a-followup` 9、`v3-review-protection` 14、`v3-b3b-followup` 19、`v3-capture-recovery` 19、`v3-scheduler-recovery` 9、`v3-u2-review` 4、`v3-operator-entries` 12；全量 490/490 | §9.5 |
 | 适配器 → 真实 `captureCompaction` / 真实临时 repo 写入 checkpoint | **集成测试通过** | 同测试文件末尾 2 例 |
 | 真实 DSH 上 `/compact` 与压力压缩实跑观察事件顺序 | **未验证（需 live smoke）** | §9 |
 | 真实 tokenMeter 与 12 KiB 注入块精确 token 数对照 | **未验证（非本模块范围）** | §9 |
 | 真实宿主 loopback HTTP Origin/Host/auth 策略 | **未验证（bridge 范围）** | §9 |
 
 结论：**M0 的“源码层规格”已冻结并有证据；依赖实时宿主的 smoke 尚未执行，因此 M0 尚不能整体
-标为通过。** 适配器已按源码语义实现并测试；B2 已补真实路径注入/入口/隐私回归（仍为假宿主 +
-临时 store，不是 live）。下一阶段在真实 0.3.0-rc.2 上执行 §9 的 live 清单即可闭环。
+标为通过。** 适配器已按源码语义实现并测试；B2 已补真实路径注入/入口/隐私回归，B3–B5 已补
+证据/复核/捕获/调度/操作员入口回归（仍为假宿主 + 临时 store，不是 live）。下一阶段在真实
+0.3.0-rc.2 上执行 §9 的 live 清单即可闭环。
 
 ---
 
@@ -581,9 +583,24 @@ buildCompactionRecord({sessionId, startEvent, summaryEvent, endEvent}) -> compac
 - 否则动态 import `./compaction-capture.js` 并调用
   `catchUpCompactions({repo, config, client, sessionQuery, sessionPersistence, now, onCompaction})`；
   透传 lead 的 `onCompaction`，让 `runtime.lastCompaction`/notes/snapshot 在补录后更新，且不会
-  重复抓取（实际由 ledger 幂等保证）。
+  重复抓取（实际由 ledger 幂等保证）。B4-C3 后默认不再截断最新 100 个会话：完整扫描所有
+  列出会话（没有 compaction/end 的会话只做轻量事件类型扫描），显式 `maxSessions`/`limit`
+  才分页并靠持久化 pass cursor（per source）跨调用/重启续扫；瞬时 list/read 错误不写入
+  游标，下一轮重试；成功 ledger 行阻断、`detailId:null` 行仍可重试。
 - 返回规范化 `{recovered, scanned, unavailable, errors, details}`；repo 不可用、import 失败、
   catchUp 抛错均转换成 `errors`，不向 plugin 抛出。
+
+### 7.5 持久化 capture health 与 doctor（B4–B5）
+
+- `runtime.health.capture` 由 `summarizeCaptureHealth` 读取 coordination jobs + 当前 store
+  生成，刷新于捕获/回填/doctor/overview-keeper；`runtime.captureHealth()` 返回该摘要。
+  字段包括 `counts`（total/captured/pending/capturePending/retryPending/failed/
+  legacyPending）、`pendingJobs`/`failedJobs`/`legacyPendingJobs`、`checkpointOnly`、
+  `nullDetailLedger`、`lastError*`；`ok` 仅在无 failed job 时为 true（pending 不使其为
+  false）。因为从 DB/ledger 重建，重启后仍可见，不依赖内存 `lastCompaction`。
+- `runtime.doctor()` 返回 `capture`、`captures` 与 `health.capture`，并保留 invariants/
+  index/backup/dirtyV2/lock/pendingReviews/catchup 等诊断；`overview.evidence` 用真实
+  激活谓词（见 `docs/v3/UI.md`）。以上均为假宿主/临时 store 测试覆盖，**不是 live 验证**。
 
 ---
 
@@ -694,15 +711,21 @@ epoch 本地/第二 runtime 缓存失效、`/remember` 与面板「记住此条�
   §9.3 的第 1、2、5 项（以及后续 bridge 的 7）之前，不应把 M0 标记为整体通过；doctor 的
   `catchup-unavailable` 只覆盖“服务缺失”这一确定情况。
 
-### 9.5 整改轮状态（2026-12-15，HEAD `318e78b`）
+### 9.5 整改轮状态（2026-12-15，HEAD `f35764e`）
 
 - 已提交：B1 存储/备份/迁移（`9954b92`）；B2 隐私/注入/入口（`2b4312c`、`5cc39a1`、
-  `634caa5`）；B3-A 统一激活谓词、primary 逐字 grounding、operator 验证/派生 context 与
-  最小反馈级联（`318e78b`）。
-- 全量 `npm test`：**395/395** 通过（109 条 v2 兼容 + 286 条 v3；假时钟 + 假 LLM + 临时
+  `634caa5`）；B3-A 证据谓词/grounding/operator 验证（`318e78b`，follow-up `3f6ef70`、
+  `33d17e3`）；B3-B 保护更新/接受/pending barrier/cursor/review lock（`5ba7aa9`、
+  `ff3b973`）；B4 捕获原子/重试/回填/全量 catch-up/调度恢复/持久化 health（`d0c71ca`、
+  `800a0b5`、`f35764e`）；B5 复核/注入卡/诊断/操作员入口（`0e591a7`、`771e38d`）。
+- 全量 `npm test`：**490/490** 通过（109 条 v2 兼容 + 381 条 v3；假时钟 + 假 LLM + 临时
   store/假宿主，**不构成 live smoke**）。
-- `npm run audit:wiring` 仍余 **3** 条 U2（复核读取 `patch.model`/`patch.usage` 与 fixture
-  形状），尚未归零。
+- `npm run audit:wiring`：**0 violations**（注册命令 3、bridge actions 17、client post
+  全部接线）。
+- 已知边界：记录级 pin 仅 `/memory pin|unpin` 命令入口（无 bridge/UI/模型工具）；捕获
+  回填/重试**没有 job 级租约**（并发可能重复调用模型，但只有一次提交获胜）；
+  `runtime.health.capture`/`doctor.capture` 的 pending/failed/legacy pending 健康为
+  持久化汇总（非 live 验证）。
 - §9.3 的 live 项（真实 `/compact`/压力压缩、tokenMeter、sessionQuery、双进程、loopback）
   **状态未变，仍未验证**；真实模型 eval 未运行；**v3.0.0 未发布**。逐项进度与验收见
   [`docs/plans/2026-12-15-v3-audit-remediation.md`](../plans/2026-12-15-v3-audit-remediation.md)

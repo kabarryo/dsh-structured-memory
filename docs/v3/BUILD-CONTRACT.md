@@ -7,13 +7,13 @@
 > summaryModel/verbatim:false）。suppression 在 capture 与 dream validators/runner
 > 两侧均已接入。
 >
-> **2026-12-15 整改同步（B1 `9954b92` / B2 `2b4312c`、`5cc39a1`、`634caa5` / B3-A `318e78b`）**：
-> 本文件仍是内部历史契约，最终以 `src/` 与 [`spec-freeze.md`](spec-freeze.md) 为准。已同步：
-> `forgetObject` 默认 `suppress`（`archive` 仅显式保留）；令牌账本不存消息/命中的短语，只存从
-> 剥离 `<private>` 后的公开文本派生的 hash 与 seq/turn/分类，旧 `tokens.messageText` 打开时清理；
-> `/remember` 与 UI「记住此条」直接写 primary L1；注入 pin 真实路径（不回退 latest、
-> 冷启动 `''`、cwd 重算 scope、隐私 epoch 失效）；统一激活证据谓词、primary 逐字 grounding、
-> operator-only `validations`/派生 context、最小反馈级联。B3-B（E4–E6）与 B4 尚未提交，本文未反映。
+> **2026-12-15 最终同步（HEAD `f35764e`；B1 `9954b92` → B5 `0e591a7`、`771e38d`）**：
+> 本文件仍是内部历史契约，最终以 `src/` 与 [`spec-freeze.md`](spec-freeze.md) 为准。已反映
+> B1–B5 已提交行为：存储/迁移/备份、隐私/注入/pin、B3-A 证据与 follow-up（极性/覆盖阈值、
+> remember grounding、来源族派生 context、legacy repair）、B3-B 保护更新/接受/待审 barrier/
+> cursor/review lock、B4 capture 原子/重试/回填/全量 catch-up/持久化 health/scheduler
+> recovery/lease/re-arm、B5 U2 复核/注入卡与 operator 入口/诚实诊断。B6 live smoke 与真实模型
+> eval 尚未完成；v3.0.0 未发布。
 
 This file pins the module interfaces the whole v3 implementation is built
 against. The implementation plan is
@@ -88,8 +88,8 @@ messaging the lead):
   `profileSection`; derivedFrom -> detail ids only (non-empty).
 - L3 `experience`: situation/insight/outcome/limits non-empty; action optional;
   `context = {scopeKey, family, contextKey}` is **plugin-derived** from supporting
-  primary L1 details' source families + scopes (model `context` is ignored);
-  derivedFrom -> key ids.
+  primary L1 details' **source families only** (`scopeKey` fixed `'global'`; model
+  `context` and detail `scope` are ignored); derivedFrom -> key ids.
 - L4 `capability`: principle/trigger/guardrails/limits required; procedure
   optional string[]; `validations` is operator-signed only:
   `{l3Id, contextKey, outcome:'success'|'failure', createdBy:'operator',
@@ -102,9 +102,9 @@ messaging the lead):
     **substantively supports** the statement OR `userAccepted`/`migrationAccepted`;
     untrusted-only not allowed unless accepted.
   - active L3: derivedFrom >= `config.validation.minL2Sources` (default 2) and
-    **all cited keys live active**; primary source families >=2 from supporting
-    primary details (checkpoint never counts); not untrusted; context derived
-    from primary evidence.
+    **all cited keys live active** (distinct ids and liveDerivedCount >= min);
+    primary source families >=2 from supporting primary details (checkpoint never
+    counts); not untrusted; context derived from primary evidence source families.
   - active L4: `checkCapabilityEvidence` — every derived L3 live active and
     primary-rooted (>=2 primary families, no inactive cited key, not untrusted);
     >=2 distinct plugin-derived L3 contextKeys OR >=1 valid operator-signed
@@ -116,6 +116,19 @@ messaging the lead):
   suppressed records, their root L1s and propagated descendants; `status:'all'`
   does not bypass model tools; shared roots do not hide healthy pre-suppression
   siblings. `includeHidden` is operator/audit-only.
+- Protected/acceptance (B3-B): `isProtectedRecord` = `pin === true ||
+  userAccepted === true || trust === 'trusted'`. A protected record's semantic
+  fields, scope change, derivedFrom addition/merge or demotion/supersede requires
+  `userAccept:true` (else review). Any accepted op that produces an active record
+  writes `userAccepted:true, acceptedBy:'operator', acceptedAt`; inert candidates
+  and contested drafts never carry the flags. Pending ops that only store an inert
+  candidate are not acceptable (`insufficient-evidence` / `l4-insufficient-evidence`).
+- Legacy repair (B3-A follow-up): when a pre-B3-A store fails validation on
+  commit/rollback, `repairLegacyStore` strips invalid/model validations, demotes
+  invalid active L2–L4 to `candidate` (`candidateReason:'legacy-evidence-repair'`,
+  clearing old userAccepted fields), recomputes projections, and only replaces the
+  base when the whole store validates; report goes to manifest `legacyRepair`.
+  Read paths do not mutate; no auto-promotion, no repair of schema/refs/conflicts/privacy.
 - L1 immutability is enforced by `Repository.commit` (only status
   `recorded->corrected` is allowed without `allowDetailMutation`).
 
@@ -273,7 +286,8 @@ fatal error (whole patch rejected). Ops:
 - `create_key`: required `tmpId, statement, kind, derivedFrom`; optional
   `title, scope, tags, subjectKey, profileSection, importance,
   supersedes: [keyId], contradicts: [keyId], reason`. derivedFrom = existing
-  detail ids only. (`pin` is no longer a model-supplied field, B3-A.)
+  detail ids only. (`pin` is `notWritable`: an op carrying it is rejected
+  individually with `pin-not-writable`, not as a whole-patch unknown field.)
 - `update_key`: `id` + any of `statement,title,tags,derivedFrom,subjectKey,
   importance,kind,profileSection`, optional `reason`.
 - `merge_key`: `target, from:[keyId], reason?`, optional `derivedFrom`.
@@ -281,8 +295,8 @@ fatal error (whole patch rejected). Ops:
   validity via `canTransition`).
 - `create_experience`: required `tmpId, situation, insight, outcome, limits,
   derivedFrom` (key ids); optional `action,title,scope,tags,supersedes,context`.
-  `context` is accepted for backwards compatibility but **ignored** — the plugin
-  derives it from primary evidence.
+  `context` is shape-checked for backwards compatibility but **ignored** — the
+  plugin derives it from primary evidence; `contextKey` is still rejected.
 - `update_experience`: `id` + optional fields / `derivedFrom` / `reason`.
 - `transition_experience`: `id,to,reason,by?`.
 - `create_capability`: required `tmpId, principle, trigger, guardrails, limits,
@@ -315,11 +329,16 @@ Rules (deterministic; see plan §3.5, §5.5):
   wrong-layer references, invalid status transition, `<private>` marker,
   active budget overflow (`maxActiveActiveTotal`, `maxActivePerLayer`),
   active conflict that cannot be resolved as contested, bad submit of model
-  `contextKey` (model `validations` are rejected by shape).
+  `contextKey` (model `validations` are rejected by shape; model `pin` is
+  rejected as that single op).
 - L2 create: >=1 live primary non-untrusted detail that **substantively supports**
   the statement → active; otherwise candidate + review (`checkpoint-only-evidence`,
   `primary-evidence-not-supporting`, or `untrusted-evidence`). A lone unrelated
   primary cannot "wash" checkpoint text into active. Same subjectKey/statement conflict:
+  substantive support = evidence contains the full statement, or shares >=2
+  meaningful units with >50% statement coverage (if evidence coverage <=50%,
+  statement coverage must be >=75%); reverse containment or a negation-polarity
+  mismatch never supports (B3-A follow-up).
   - exact duplicate normalized statement of an existing key → dedupe into it
     by appending derivedFrom (auto accept, no new id);
   - explicit `supersedes` of active old key: auto supersede only when new side
@@ -330,19 +349,30 @@ Rules (deterministic; see plan §3.5, §5.5):
     new status `contested`, decision `review` (old active untouched).
   - untrusted-only roots: candidate, never active.
 - Evidence thresholds (B3-A): L3 active requires >= `minL2Sources` **live active**
-  L2s (all cited keys active), >=2 distinct **primary** source families from
+  distinct L2s (all cited keys active, liveDerivedCount >= min), >=2 distinct **primary** source families from
   supporting primary evidence, and not untrusted; else candidate + review. L4
   active only when `checkCapabilityEvidence` ok: all derived L3 live active +
-  primary-rooted and >=2 distinct plugin-derived contexts, or an operator-signed
+  primary-rooted and >=2 distinct plugin-derived contexts (from source families
+  only; scope/model context ignored), or an operator-signed
   success validation; else candidate + review (`l4-no-cross-context` /
   `l4-insufficient-evidence` / `untrusted-evidence`). `generalize`/`distill`
   gates and `validateStore` reuse the same predicate; model validations/context
   never count.
 - `userAccept:true`: user confirmation allows active L2 even with checkpoint-only
-  evidence (set `userAccepted:true`), allows superseding protected old keys, and
-  allows active L4 with a structurally sound single context (set `userAccepted:true`);
-  it does **not** bypass structural evidence gates (L3 still needs live active keys
-  and >=2 primary families; L4 still needs all derived L3 primary-rooted).
+  evidence, allows protected updates/supersedes/demotions, and allows active L4
+  with a structurally sound single context; it does **not** bypass structural
+  evidence gates (L3 still needs live active keys and >=2 primary families; L4
+  still needs all derived L3 primary-rooted). Every accepted op that produces an
+  **active** record writes `userAccepted:true, acceptedBy:'operator', acceptedAt`;
+  inert candidates/contested drafts never carry the flags. Under-evidenced L3/L4
+  activation transitions are `reject` (`insufficient-evidence` /
+  `l4-insufficient-evidence`), not acceptable reviews.
+- Protected updates (B3-B/E4): a protected record (`pin`/`userAccepted`/`trusted`)
+  whose semantic fields, scope, derivedFrom applicability, merge target/source or
+  demotion/supersede would change gets `decision:'review'` with `protected-update` /
+  `protected-supersede` / `protected-demotion` unless `userAccept:true`.
+  `merge_key` into a protected target requires confirmation; `create_key pin:true`
+  is rejected; `pin` is operator-only (`/memory pin|unpin`).
 - `update_*`: append/union derivedFrom; re-run evidence rules for the new
   statement/fields; conflicts as above; `merge_key` preserves target id, adds
   `mergedFrom`, unions derivedFrom/tags, marks from keys `superseded` +
@@ -350,11 +380,19 @@ Rules (deterministic; see plan §3.5, §5.5):
   validations and model `context` is ignored. Anchors: if a supersede/update
   drops URL/path/version/number/hash anchors from the old text and has no reason
   → decision review.
+- Contested/candidate reactivation (B3-B/E6): a duplicate create that adds
+  genuinely new live primary support may reactivate a demoted L2/L3 (L3 requires
+  live keys/2 primary families; demoted refs are dropped) and clears
+  `candidateReason`/`degradedBy`/`needsReview` via `reactivationFields`; old
+  evidence re-cited alone does not reactivate. `create_capability` supersedes old
+  capabilities (capability layer), not experiences.
 - `transition_*`: only allowed upper transitions; `to` must be
   superseded/contested/expired/archived/rejected/candidate/active as valid.
   Demoting pin/userAccepted/trusted or superseding them → review (unless
   userAccept). `superseded` needs `by` (existing id of same layer). Reason
-  required.
+  required. Transition to active evaluates the same evidence gates; activating
+  a demoted record drops dead refs and clears demotion metadata; accepted
+  activation writes `userAccepted`/`acceptedBy:'operator'`/`acceptedAt`.
 - After every non-reject op, simulate on `appliedStore` and run
   `validateStore(appliedStore, {config})`; if it fails, map errors to fatal
   patch errors (unless they are the expected review-only conditions already
@@ -380,6 +418,8 @@ export function summarizePolicy(mode, validation) -> {
 ```
 
 - `conservative`: every accept → review (reason `conservative-step-confirmation`).
+  Exception: ops that only store an inert candidate (under-evidenced L3/L4,
+  `autoCandidate`) are applied directly — user acceptance could never activate them.
 - `balanced`: unchanged.
 - `autonomous`: review ops whose reasons are all in
   `AUTONOMOUS_ELIGIBLE_REASONS` (e.g. `low-confidence`, `anchor-review`) become
@@ -426,15 +466,22 @@ export function newDreamId({kind='dream', stage='dream', now=Date.now()}) -> str
 export async function writeDreamArtifacts({root, id, job, base, patch, validation, review}) -> dir
 export async function readDreamArtifacts(root, id) -> {dir, job, base, patch, validation, review} | null
 export async function writeReview(root, id, review) -> void
-export async function listPendingReviews(root) -> [{id, stage, baseRevision, createdAt, summary, ops, validation, review}]
+export async function listPendingReviews(root) -> [{id, stage, baseRevision, createdAt, summary, ops, validation, review, pendingOpIndexes, acceptableOpIndexes, notAcceptableOpIndexes}]
+export function pendingOpAcceptability(review) -> {pendingOpIndexes, acceptableOpIndexes, notAcceptableOpIndexes}
 export function acquireDreamLock({root, holder, ttlMs = 10*60*1000, now = Date.now()}) -> {acquired, owner?, path}
 export function renewDreamLock({root, holder, ttlMs, now}) -> boolean
 export function releaseDreamLock({root, holder}) -> void
 export function inspectDreamLock(root, {now}) -> {held: boolean, owner?: object}
+// Per-proposal review lock (distinct from the compute lock; accept/reject/rollback
+// must work while a cycle runs). Short mkdir lease, waits up to timeoutMs, steals
+// stale/dead-owner locks; returns {acquired:false} -> caller returns status 'busy'.
+export async function acquireReviewLock({root, dreamId, holder, ttlMs = 30000, now = Date.now(), timeoutMs = 5000}) -> {acquired, owner?, path}
+export function releaseReviewLock({root, dreamId, holder}) -> boolean
+export function inspectReviewLock(root, dreamId, {now}) -> {held, owner?, path}
 export async function enqueueJob(repo, {kind='dream', stage=null, trigger='manual', payload={}, maxAttempts=3, now}) -> job
 // uses coordination.insertJob; id in job.id; dreams/<id>/job.json kept in sync by runner
 export class DreamScheduler {
-  constructor({repo, config, runCycle, now = () => Date.now(), timers = true, localAgents})
+  constructor({repo, config, runCycle, now = () => Date.now(), timers = true, localAgents, pollMs = null})
   // runCycle: async ({trigger, stages}) => runDreamCycle result
   async noteActivity({at, kind='turn', sessionId=null}) // coordination.touchActivity + debounce timer
   async noteAgentStatus({agentId, status})               // running/inbox → local active; others remove
@@ -446,17 +493,26 @@ export class DreamScheduler {
 }
 ```
 
-Scheduler gates (plan §5.2): idle if `now - lastActivity >= idleMinutes*60000`
-AND no local running/inbox agents AND no active agent leases in
-coordination.db (other than this process's own expired/current tracking) AND no
-active jobs (`queued`/`running`). Auto trigger also requires: cooldown elapsed
+Scheduler gates (plan §5.2 + B3-B/B4): idle if `now - lastActivity >= idleMinutes*60000`
+AND no local running/inbox agents AND no unexpired agent leases in
+coordination.db AND no **live running** jobs. Queued jobs (including
+crash-recovered ones) are pending work, not blockers: `tick()` first calls
+`recoverInflightJobs`, and `runCycle` claims at most one queued `kind:'dream'`
+job, whose id becomes the first executed stage's dreamId. A running job is
+recovered when its pid is provably dead (even before the lease expires) or its
+lease expired (unknown worker-id formats); live pid+lease is never stolen;
+exhausted attempts -> `failed`. Auto trigger also requires: cooldown elapsed
 (`now - lastCycle.finishedAt >= cooldownMinutes*60000`), `countCyclesSince(
-startOfLocalDay(now)) < maxCyclesPerDay`, and new unprocessed L1 exists
-(dream cursor). One idle period → at most one auto cycle; require fresh
-activity or fresh capture before another (activity epoch + cursor). Manual
-trigger bypasses idle/cooldown/daily cap but still goes through the lock and
-one-writer rule. Timers (when `timers !== false`) must be unref'ed so tests do
-not hang. `start()` schedules; `stop()` clears.
+startOfLocalDay(now)) < maxCyclesPerDay`, unprocessed dream material excluding
+inputs held by pending reviews, **no unresolved pending review with acceptable
+ops (including stale; reason `pending-review`)**, and a fresh-capture re-arm
+watermark (only a newly captured L1 — feedback/operator validation also append
+one — re-arms after an idle period has been used; ordinary activity only delays
+idle; blocked/paused/no-integrate cycles do not consume the watermark). One idle
+period → at most one auto cycle. Manual trigger bypasses idle/cooldown/daily cap
+but still goes through the lock and one-writer rule. Timers (when `timers !==
+false`) must be unref'ed so tests do not hang. `start()` schedules; `stop()`
+clears.
 
 **runner.js**
 
@@ -476,15 +532,19 @@ export async function runDreamCycle({repo, config, client, trigger='manual', sta
   usage: {inputTokens, outputTokens}, error?
 }
 export async function acceptProposal({repo, dreamId, opIndexes=null, now=Date.now}) -> {
-  ok, status: 'accepted'|'partial'|'stale'|'missing'|'error', revision?, errors?
+  ok, status: 'accepted'|'partial'|'stale'|'missing'|'busy'|'error', revision?, errors?
 }
-export async function rejectProposal({repo, dreamId, reason=''}) -> {ok, status}
+export async function rejectProposal({repo, dreamId, reason=''}) -> {ok, status: 'rejected'|'missing'|'conflict'|'busy'|'error', stale?, inputsRetained?, inputIds?}
 export async function rollbackDream({repo, dreamId, now}) -> {ok, revision?}
 ```
 
 Runner responsibilities:
-- startup `recoverInflightJobs()`, lock (dreams one writer), model/budget
-  checks (`requireModel`, daily usage budget), cycle record in coordination.
+- startup `recoverInflightJobs()`, lock (dreams one writer), claim at most one
+  queued dream job (its stages/trigger feed the run; never drain multiple),
+  model/budget checks (`requireModel`, daily usage budget), cycle record in
+  coordination. The job lease is renewed together with the dream lock before/after
+  each model call and by the stage heartbeat (same TTL); losing either aborts
+  without publishing.
 - cursor: `coordination.getDreamCursor()` (`processedDetailIds`,
   `processedKeyIds`, `processedExperienceIds`) — integrate takes unprocessed
   L1s in batches (`config.batchSize`), distill takes unprocessed active L2s
@@ -498,20 +558,32 @@ Runner responsibilities:
   (`job/base/patch/validation/review`) and job row status (`applied`,
   `awaiting_review`, `failed`, ...). Review ops are persisted as a pending
   proposal with `baseRevision` = revision AFTER applying accepted ops; they do
-  NOT change the store. In `conservative` stop the cycle at the first pending
-  stage; in `balanced`/`autonomous` continue with applied changes.
-  Chain in one cycle: integrate → distill → generalize, each at most once;
-  never enqueue another cycle because outputs were created.
+  NOT change the store. **All modes stop at the first pending stage (E5 pending
+  barrier)**; a pending review must stay based on the current revision. Review
+  artifacts record `pendingOpIndexes`, `acceptableOpIndexes`/
+  `notAcceptableOpIndexes`, `inputIds`, `opInputs` (selection input ids per
+  pending op). Chain in one cycle: integrate → distill → generalize, each at most
+  once; never enqueue another cycle because outputs were created.
 - usage recorded via `coordination.addUsage`; daily budgets pause with
   `paused_budget`. Model missing → `blocked_no_model` (never borrow session
   model). LLM failure → stage failed, cursor not advanced for that stage.
-- `acceptProposal`: baseRevision must equal current revision (else
-  `stale`); re-validate the saved ops against current store with
-  `userAccept:true`; apply; commit; mark review accepted; `opIndexes` subset →
-  partial. `rejectProposal`: mark rejected. `rollbackDream`: find the commit
-  revision from artifacts/job → `repo.rollback(revision, {reason})`.
-- mark stage inputs processed in cursor on applied or pending (so the same
-  evidence is not re-proposed), not on failure/blocked_no_model.
+- Every proposal mutation (`acceptProposal`/`rejectProposal`/`rollbackDream`) runs
+  under the per-proposal review lock; lock contention returns `status:'busy'`
+  (`review-locked`). `acceptProposal`: baseRevision must equal current revision
+  (else `stale`); re-validate only the requested pending ops against the current
+  store with `userAccept:true`; reject inert-candidate/structurally unaccepting
+  ops (reported as `insufficient-evidence`/`l4-insufficient-evidence`); apply
+  acceptable ops; commit; mark review accepted. `opIndexes` subset (or some
+  unacceptable ops) → `partial`; never accept suppressed/tombstoned content.
+  `rejectProposal`: mark rejected; a stale rejection retains its inputs for
+  re-proposal, a current rejection consumes them. `rollbackDream`: find the
+  commit revision from artifacts/job → `repo.rollback(revision, {reason})`.
+- cursor advancement (E5): auto-applied/unreferenced inputs advance after the
+  stage; inputs referenced only by pending ops stay unprocessed until accept /
+  reject; `acceptProposal` marks accepted inputs processed, `rejectProposal`
+  marks inputs processed only when not stale. All cursor writers merge against
+  the latest cursor inside one SQLite transaction (`mutateDreamCursor` /
+  `markDreamInputsProcessed`), since runner/accept/reject can interleave.
 
 ### D. `migration-transfer` — `src/store/migration-v2.js`, `src/transfer.js`, `src/lifecycle.js`
 
@@ -569,7 +641,8 @@ export async function importBundle(repo, bundle, {trust = 'untrusted', now = Dat
 // 'checkpoint' + source.actor 'import'; upper objects -> status 'candidate',
 // userAccepted/pin/migrationAccepted cleared; operator validations kept only
 // when the L3 and evidenceDetail refs are remapped (export includes the
-// operator evidence L1). Commit with baseRevision=current. Never writes active L4.
+// operator evidence L1). Primary-only `grounding` markers are dropped on import
+// (imported L1 is checkpoint). Commit with baseRevision=current. Never writes active L4.
 export function parseV2ExportBundle(text) -> {ok, bundle?, errors}
 export async function importV2Bundle(repo, bundle, {now} = {}) // convert v2 export payload via mapV2ToV3 + import
 export async function exportToFile(repo, path, options) // confined by caller; writes JSON
@@ -585,9 +658,11 @@ export async function feedback(repo, {objectId, result, note = '', sessionId = n
 // quote from user feedback note or default statement), then adjust target:
 // useful → verifiedAt/lastValidatedAt=now; useless/expired/corrected →
 // degraded: experience/capability → contested, key → contested/expired with
-// reason. B3-A minimal cascade: if target is no longer active, dependent active
-// L3/L4 records are demoted to contested with needsReview/degradedBy. Never
-// deletes. update target via refs.
+// reason. E6 cascade: if target is no longer active, transitive active dependent
+// L3/L4 records (via derivedFrom OR operator validations) are demoted to
+// contested with needsReview/degradedBy/cascade fields; unrelated siblings stay
+// untouched, protected records are also demoted for safety. The feedback L1
+// records cascadedIds/cascade. Never deletes; useful never activates/cascades.
 export async function forgetObject(repo, {objectId, mode = 'suppress', reason = '', now = Date.now()}) -> {ok, revision, mode, targetLayer, status, archived?, suppressed?, suppressionIds?}
 // default 'suppress': append suppression {id, normalizedTextHash, subjectKey?,
 // sourceRefs?, scope, createdAt, createdRevision, createdBy:'user'} from target
@@ -608,13 +683,31 @@ export async function purgeObject(repo, {objectId | query | text, confirm = fals
 // audit keeps hash/count only. `residue` lists anything left; ok is false when
 // residue remains. `privacy_epoch` is bumped atomically in the commit.
 export async function recordCapabilityValidation(repo, {capabilityId, l3Id, outcome = 'success', note = '', sessionId = null, now = Date.now()}) -> {ok, revision?, validation?, evidenceDetailId?, status?, code?, message?}
-// operator-only helper (not a model tool / command / UI at HEAD): writes a
-// grounded primary operator L1 in a distinct plugin-derived context and appends
-// a signed validation {createdBy:'operator', evidenceDetailId, contextKey,
-// outcome, l3Id, createdAt}. Success may activate candidate/expired/contested
-// L4 when checkCapabilityEvidence passes; failure demotes active L4 to contested.
+// operator-only operation (NOT a model tool or dream patch field). Reached via
+// `/memory validate`, bridge `capabilities.validate` and the L4 detail UI; the
+// programmatic helper writes a grounded primary operator L1 in a distinct
+// plugin-derived context and appends a signed validation {createdBy:'operator',
+// evidenceDetailId, contextKey, outcome, l3Id, createdAt}. Requires capability
+// exists, l3Id in its derivedFrom, source L3 live active + primary-rooted, and
+// evidence context != source L3 context. Success may activate candidate/
+// expired/contested L4 when checkCapabilityEvidence passes; failure demotes
+// active L4 to contested. Returns clear code/message for invalid targets.
 export async function purgeText(repo, {text, confirm, now}) // call purgeObject with text hash
 export async function maintenanceScan(repo, {now, config}) -> {expiredCandidateIds, orphanIds, ...} // reviewAfter due → review flags, never auto delete
+```
+
+**operator-actions.js** (B5)
+
+```js
+export const PINNABLE_LAYERS = Object.freeze(['key', 'experience', 'capability'])
+export async function setRecordPin(repo, {id, pin = true, now = Date.now(), reason = null}) -> {ok, code?, message?, revision?, id?, layer?, pin?, changed?, status?}
+// Command-only record-level pin (no bridge action, no UI button, no model tool).
+// Only active L2/L3/L4 are pinnable; L1 -> layer-not-pinnable; non-active ->
+// record-not-active. pin sets record.pin = true (idempotent no-op keeps revision),
+// unpin deletes it; commit through normal baseRevision CAS + full validation with
+// createdBy:'operator'. Record pin boosts injection priority and marks the record
+// protected (model updates then need review); it is unrelated to session pin.
+export function pinRecord(repo, id, options?) / unpinRecord(repo, id, options?)
 ```
 
 ### E. `capture` — `src/adapters/compaction-capture.js`, `src/capture-intent.js`
@@ -640,32 +733,76 @@ export function extractCompactionEvents(compactionId, events) -> {
 // compactionId; endedOk = compaction/end exists with no error; summary event
 // carries {summary, shadowedSeqs, shadowedRange, provider, model, usage}.
 export async function captureCompaction({repo, config, client = null, compaction,
-  shadowedMessages = [], notes = [], now = Date.now()}) -> {
-  ok, status: 'captured'|'checkpoint'|'duplicate'|'failed-compaction'|'no-summary'|'error',
-  detailIds: [], revision?: number, error?, model?: string
+  shadowedMessages = [], notes = [], now = Date.now(), sessionId = null,
+  timeoutMs?, backfill?: {expectedDetailId: string|null, jobId?, attempt?}}) -> {
+  ok, status: 'captured'|'checkpoint'|'duplicate'|'failed-compaction'|'no-summary'|'error'|'retry-pending',
+  detailIds: [], revision?: number, error?, model?: string|null, fallbackReason?,
+  jobId?, suppressedCount?
 }
-// idempotent by coordination.hasCompaction(sessionId, compactionId); ignores
-// failed compaction; scrubPrivateSpans on summary; if capture model available
-// and enabled → prompt (buildCapturePrompt) → JSON candidates → verify each
-// quote is a substring of a shadowed message (normalized whitespace) and
-// messageSeq matches; primary only for user-authored messages or tool results
-// with locators AND content verbatim-contiguous in the matched message (>=6
-// normalized chars, quote covers content — else downgrade to checkpoint and
-// record `downgraded`); assistant/note/summary/system/memory-injection always
-// checkpoint or dropped; grounded primaries get a `grounding` marker; write L1s
-// in one commit; recordCompaction; job row
-// kind 'capture' status captured/captured-with-downgrades. On no model / budget / client failure or
-// over budget → single checkpoint detail from the summary (with
-// source.compactionId/summarySeq/shadowedSeqs/summaryModel/verbatim:false),
-// status 'checkpoint', job 'capture_pending'. Never throws to caller.
+// B4-C1 atomic once-only ledger + B3-A/B4 grounding:
+//  - ignores failed compaction; scrubPrivateSpans on summary; prompt ->
+//    JSON candidates -> verify each quote is a substring of a shadowed message
+//    (normalized whitespace) and messageSeq matches; primary only for
+//    user-authored messages or tool results with locators AND content
+//    verbatim-contiguous in the matched message (>=6 normalized chars, quote
+//    covers content; over-long content truncated to a verbatim prefix <=
+//    maxRecordChars before grounding, not dropped); else downgrade to checkpoint
+//    and record `downgraded`; assistant/note/summary/system/memory-injection
+//    always checkpoint or dropped; grounded primaries get a `grounding` marker.
+//  - the (sessionId, compactionId) ledger claim is made INSIDE the same
+//    generation commit via coordinationWrite: claimCompaction ON CONFLICT DO
+//    NOTHING / updateCompactionDetail expectedDetailId CAS. A concurrent winner
+//    rolls the loser's commit back -> {ok:true,status:'duplicate'} with no new
+//    revision, no staging, no ledger overwrite. Backfill appends a new primary
+//    L1 (old checkpoint immutable; corrects:[old] + source.replacesDetailId).
+//  - outcomes that write NO L1 detail (no-candidates, all-candidates-suppressed,
+//    summary-suppressed, empty-after-scrub summary, commit error before a detail)
+//    do NOT consume the ledger; they keep a retryable job (scrubbed retryInputs)
+//    and return 'captured' with empty detailIds (or 'retry-pending' under
+//    backfill). Model/budget failure normally falls back to a checkpoint detail
+//    (which does claim the ledger). Legacy ledger rows with detailId NULL are
+//    retryable placeholders, never finished captures.
+//  - fallback on no model / budget / client failure / over budget: one checkpoint
+//    detail from the summary (summarySeq/shadowedSeqs/summaryModel/verbatim:false),
+//    status 'checkpoint', job 'capture_pending'. Never throws to caller.
+export async function retryPendingCaptures({repo, config?, client?, confirm = false, dryRun?,
+  ids?, limit?, budget?, compaction?, summary?, shadowedMessages?, notes?, now?,
+  respectBackoff?, timeoutMs?}) -> {ok, dryRun, total?, retryableCount?, estimatedInputTokens?,
+  pending?: [...], captured?, detailsAppended?, failed?, skipped?, duplicate?, budgetPaused?,
+  remaining?, budget?, results?, error?}
+// C2 operator backfill/retry (default DRY RUN unless confirm === true):
+//  - retryable targets: capture_pending / retry_pending / failed jobs and ledger
+//    rows whose detail is a checkpoint or legacy detailId:null; suppressed/
+//    tombstoned targets, already-primary, max-attempts and backoff are skipped
+//    with a reason; `ids` matches jobId/oldDetailId/compactionId/session:compaction.
+//  - inputs priority: explicit overrides > scrubbed job payload retryInputs >
+//    session log via sessionQuery/sessionPersistence; missing inputs =>
+//    retryable:false reason 'missing-retry-inputs'.
+//  - confirm:true: success appends a primary L1 (corrects/source.replacesDetailId)
+//    and moves ledger.detailId with CAS in the same commit; failure writes no
+//    revision, records attempts/error/nextRunAt (exponential backoff) and
+//    retry_pending/failed at maxAttempts; budget pause does not consume attempts;
+//    concurrent retries may spend duplicate model tokens (NO job-level lease),
+//    but only one commit wins (others duplicate / already-captured).
+//  - never auto-run by dream/scheduler; runtime.backfillCaptures wraps with the
+//    configured memory model, refreshes snapshot/health.
 export async function catchUpCompactions({repo, config, client = null,
-  sessionQuery = null, sessionPersistence = null, now = Date.now(), limit = 100}) -> {
-  recovered: number, scanned: number, unavailable: boolean, errors: [], details: []
+  sessionQuery = null, sessionPersistence = null, now = Date.now(),
+  maxSessions = Infinity, limit = undefined, resetCursor = false, onCompaction = null}) -> {
+  recovered: number, scanned: number, unavailable: boolean, errors: [], details: [], source?: string
 }
-// listSessions → listEvents(sessionId) (event types) → for sessions with
-// compaction/end, readSession(id) → replay compaction pairs → capture those not
-// in compactions ledger. Falls back to sessionPersistence.list()/open(id,'read').
-// Driver/doctor marks 'catchup-unavailable' when both services are absent.
+// C3 full catch-up: no implicit 100-session cap. listSessions → listEvents
+// (event types; cheap skip when no compaction/end) → readSession only for those →
+// replay compaction pairs → capture those not in the ledger (successful detail
+// rows block; null-detail rows stay retryable). Falls back to
+// sessionPersistence.list()/open(id,'read'). `maxSessions` (or legacy `limit`) is
+// an explicit page size; with a page size a persistent pass cursor per source
+// (`capture_cursor:catchup:<source>`) resumes across calls/restarts even for
+// unordered listings, and per-session capture cursors are recorded. Transient
+// list/read errors stay out of the cursor (retried next call); repeated full
+// scans are idempotent via ledger. Driver/doctor marks 'catchup-unavailable'
+// when both services are absent; onCompaction lets startupCatchUp update
+// runtime.lastCompaction.
 export function splitShadowedMessages(sessionId, events, shadowedSeqs) -> [{seq, role, text, source?}]
 // resolve shadowed messages from full session events; skip system/memory
 // injection/assistant self-summary as primary candidates.
@@ -696,8 +833,24 @@ export function registerSessionInjectionContext({ctx, getRepo, getConfig, pins,
 // cwd/workspace/project; late cwd or scope switch recomputes at the same pinned
 // revision; privacy_epoch change clears caches/pins and force-repins.
 export async function startupCatchUp({ctx, getRepo, getConfig, client, now}) -> result
-// uses ctx.get('sessionQuery') / ctx.get('sessionPersistence') via catchUpCompactions.
+// uses ctx.get('sessionQuery') / ctx.get('sessionPersistence') via catchUpCompactions;
+// forwards onCompaction, does a full scan by default, and returns
+// {recovered, scanned, unavailable, errors, details} (no throw to plugin).
 ```
+
+**Runtime health / doctor (B4–B5)**
+
+- `runtime.health.capture` is a persisted summary built from coordination jobs +
+  current store: `counts` (`total/captured/pending/capturePending/retryPending/
+  failed/legacyPending`), `pendingJobs`/`failedJobs`/`legacyPendingJobs`,
+  `checkpointOnly`, `nullDetailLedger`, `lastError*`; `ok = failed===0` (pending
+  alone does not make it false). Refreshed after captures/backfill/doctor; survives
+  restart because it reads the DB/ledger, not `lastCompaction`.
+- `runtime.captureHealth()` returns it; `runtime.doctor()` exposes `capture`,
+  `captures`, and `health.capture` (plus invariants/index/backup/dirtyV2/lock/
+  pendingReviews/catchup). `runtime.health.backup` remains the startup backup state.
+- `overview.evidence` is `buildEvidenceDiagnostics(store, config)` from bridge.js
+  (honest activation-predicate counts; see UI.md).
 
 Agent F must inspect the extracted DSH 0.3.0-rc.2 source under `/tmp/dsh-app/dsh`
 (real runtime API) and write `docs/v3/M0-runtime-verification.md` recording:
@@ -727,8 +880,12 @@ export function installBridge({ctx, getRepo, getConfig, getRuntime, ...}) -> {di
   same-origin loopback request. Reject unknown Host / cross-origin with 403.
 - GET views: `bootstrap`, `overview`, `list` (params layer/status/scope/q/
   sessionId/limit/cursor), `get` (id), `dreams` (jobs + pending reviews),
-  `review` (id diff), `settings` (config + providers/models catalog via host
-  `llm.listProviders/listModels`), `doctor`.
+  `review` (pending ops, real artifact usage/model, old→new diff), `settings`
+  (config + providers/models catalog via host `llm.listProviders/listModels`),
+  `doctor` (includes persisted `capture` health). `overview` includes honest
+  `injection` (pinned only for a real `runtime.getSnapshot(sessionId)` cache;
+  otherwise explicitly unpinned preview/latest) and `evidence` diagnostics built
+  with the real activation predicate.
 - POST actions: `remember` (direct server write, no model; user action),
   `dream.run` {stages?}, `review.accept` {id, opIndexes?}, `review.reject` {id, reason?},
   `feedback` {objectId, result, note?}, `forget` {objectId, mode} (default suppress),
@@ -736,22 +893,48 @@ export function installBridge({ctx, getRepo, getConfig, getRuntime, ...}) -> {di
   `settings.save` {field, value} via `webCtx.get('settings').mutate` (allowed
   field list from config; mirror v2 lines ~3260-3290), `rollback` {dreamId |
   revision}, `migration.run` (only when no v3 current? requires confirm),
-  `maintenance.scan`, `export`, `import.preview`, `import` (15 actions at HEAD;
-  `note` is not a bridge action).
+  `maintenance.scan`, `export`, `import.preview`, `import`,
+  `captures.backfill` {confirm?, limit?, ids?, dryRun?} (dry-run unless body
+  `confirm:true`), `capabilities.validate` {capabilityId, l3Id,
+  outcome:'success'|'failure', note?, sessionId?} (operator-signed validation;
+  NOT a model tool). **17 actions at HEAD**; `note` is not a bridge action and
+  there is **no pin/unpin action** (command-only).
 - Every response JSON `{ok:true, ...}` or `{ok:false, code, message, errors?}`;
   never leak un-reviewed L1 through read-only calls without auth; scrub error
   messages for `<private>`.
 
+**review-view.js** (B5-U2, shared by bridge `review`/`overview`, `/dream review`, UI)
+
+```js
+export function normalizeReviewUsage(raw)
+export function reviewMetaOf(artifact) // model/provider/usage from artifact.job / artifact.validation (payload fallback); never patch.*
+export function buildReviewDiff(artifact, options)
+export async function loadReviewDiff(artifact, repo) // before values from baseRevision generation; fallback current store labelled
+```
+
+`review` meta reads real artifact `job`/`validation` (missing usage renders as
+`—`, never fake 0); pending update diff exposes old→new per field (create old = ∅),
+with `beforeSource` (`baseRevision` / `current` fallback / `unavailable`) and
+ignored fields marked; UI and command share the structure.
+
 **tools.js** — agent tool surface (v3 canonical, via `defineTool`):
-`remember` (requires captureRequestId + quote/messageSeq), `note`, `recall_memory`,
-`get_memory`, `forget_memory` (default suppress; explicit archive; privacy purge
-is operator-only), compat `save_memory`/`load_session_memory`.
+`remember` (requires captureRequestId + quote/messageSeq AND content grounded in
+the bound user message/quote — rewritten summaries rejected `content-not-grounded`),
+`note`, `recall_memory`, `get_memory`, `forget_memory` (default suppress; explicit
+archive; privacy purge is operator-only), compat `save_memory`/`load_session_memory`.
 No model-callable dream trigger. Subagent read-only check like v2
 (`isSubagentAgent` logic: session origin/parent; mirror v2).
 Tool execute returns text content blocks (JSON/readable text) per v2 shape.
 Commands (user): `/remember <文本> [--global|--workspace|--project]` writes a
 primary L1 directly (no token, strips `<private>`, max 20,000 chars; default
-current workspace or global); `/memory ...` as in README/spec-freeze.
+current workspace or global); `/memory status|recall|get|refresh|feedback|forget|
+purge --confirm|migrate --confirm|export|import|doctor|backfill-captures [--confirm]
+[--limit N] [--id <jobId|compactionId>]|validate <capabilityId> <l3Id>
+<success|failure> [--note <text>]|pin <id>|unpin <id>`. `/memory backfill-captures`
+is dry-run by default; pin/unpin are record-level, active L2–L4 only, command-only
+(never bridge/UI/model); validate is operator-only and writes operator L1 +
+validation (success may activate a qualifying L4, failure demotes active to
+contested); none of these are model tools.
 
 ### H. `lead` — `src/plugin.js`, `index.js`, `package.json`, `tests/v3-*.test.mjs`
 integration tests, `README.md`, `skill.js`, `cordis.patch.yml`, `client.js`
@@ -763,9 +946,9 @@ wiring.
   write `tests/v3-<area>.test.mjs`; the runner auto-imports every `*.test.mjs`.
 - Each test has a 10s timeout. Use `mkdtemp` temp dirs; never touch `~/.dsh`.
 - Existing 109 v2 tests must remain green (`npm test`).
-- At HEAD `318e78b` (2026-12-15): `npm test` 395/395 (109 v2 + 286 v3);
-  `npm run audit:wiring` still has 3 U2 violations; live smoke / real-model eval
-  not run; v3.0.0 not released.
+- At HEAD `f35764e` (2026-12-15): `npm test` **490/490** (109 v2 + 381 v3);
+  `npm run audit:wiring` **0 violations**; live smoke / real-model eval not run;
+  v3.0.0 not released.
 - Small child-process tests for cross-process locks/CAS: spawn `node --input-type=module -e ...`
   (remember test runner maps @deepseek-ai stubs only in the test process; use
   plain `node:sqlite` / `src/` modules in children, no stub imports needed).

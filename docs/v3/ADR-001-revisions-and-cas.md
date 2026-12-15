@@ -55,6 +55,20 @@ v2 用“一个可变 JSON 文件 + 旁路 SQLite 索引 + 进程内 promise 锁
    manifest 记录 v2 文件 `fileHashes`，meta 缺失时可从 manifest 修复；metadata-only 重新
    导入生成确定性 variant（原记录/原 ID 保留、幂等），profile 文本变化时旧 active key 被
    supersede/归档；提交前重读 v2 原始字节校验 fingerprint（`checkV2Dirty` 只读）。
+10. **游标与提案并发（B3-B/B4）**：`dream_cursor` 与 capture cursors（`capture_cursor:*`、
+    `capture_cursor:catchup:<source>`）存于协调面 meta。runner、accept、reject 可能交错
+    更新 dream cursor，所有写入都在 SQLite 事务内基于最新值合并（`mutateDreamCursor` /
+    `markDreamInputsProcessed`）；pending op 的输入保留到接受/拒绝后再推进。同一提案的
+    accept/reject/rollback 由 per-proposal `review.lock` 串行化，与 dream 计算锁独立。
+11. **捕获 ledger 与 generation 同事务（B4）**：fresh capture 的 ledger claim 与详情写入在
+    同一个 generation commit 的 `coordinationWrite` 内完成；重复 claim 抛
+    `DuplicateCompactionError` 回滚 → `duplicate`（无新修订/无 staging/不覆盖 ledger）。
+    backfill 用 `expectedDetailId` CAS 把 ledger.detailId 从旧 checkpoint 移到新 primary；
+    legacy `detailId:null` 行可由 CAS 接管/重试。无 detail 的结果不消耗 ledger。回填/重试
+    job 本身**没有租约**：并发重试可能重复调用模型，但只有一次提交获胜。
+12. **旧库证据修复（B3-A follow-up）**：commit/rollback 遇到 pre-B3-A 非法证据时先调用
+    `repairLegacyStore`（仅证据类修复，不自动晋升）；修复后的 store 通过全库校验才采用，
+    报告写入 manifest `legacyRepair`；只读路径不改库。
 
 ## 后果
 

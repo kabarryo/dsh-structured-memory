@@ -41,6 +41,11 @@
 6. **预算口径**：字节为 UTF-8；token 用 CJK-aware 估算（中日韩约 0.7 token/字，
    其他 4 字符/token）；同时报告 DSH 的 `text.length/4` 粗估供对照，不拿它做中文
    预算决策。满预算约 ≤3.0k tokens（插件估算）。
+7. **记录级 pin 与会话 pin 独立（B5）**：`/memory pin <id>` / `unpin` 只对 active
+   L2–L4 写 `pin` 字段（仅命令入口，无 bridge/UI/模型工具；L1 拒绝），提升该记录的
+   注入优先级并标记为受保护记录；模型无法写 pin。会话修订 pin 仍只由首次组装、
+   `/memory refresh` 或隐私 epoch 改变。面板/状态注入卡只有真实会话缓存快照才称
+   「已 pin」，latest/实时预览必须明确标「未 pin」，不能冒充 pinned。
 
 ## 后果
 
