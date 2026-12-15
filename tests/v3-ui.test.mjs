@@ -550,6 +550,94 @@ test('v3 ui: a stale review is flagged, cannot be accepted, and can be rejected/
   assert(!ui.calls.some((call) => call.action === 'review.accept'), 'no accept may be attempted for a stale review')
 })
 
+test('v3 ui: review panel marks un-acceptable ops (证据不足，不可激活), keeps protection visible and sends only acceptable ops', async () => {
+  const ui = loadPanel((fixtures) => {
+    const artifact = fixtures.reviewArtifact.artifact
+    artifact.patch.stage = 'integrate'
+    artifact.patch.ops = [
+      { op: 'update_key', id: 'k_abc123', statement: '更新后的命题', tags: ['rename'] },
+      { op: 'flag_review', id: 'k_abc123', layer: 'key', reason: '需要人工看这条记录' },
+    ]
+    artifact.validation.ops = [
+      { index: 0, op: 'update_key', decision: 'review', reasons: ['protected-update'], protectedTarget: true },
+      { index: 1, op: 'flag_review', decision: 'review', reasons: ['flagged-for-review'] },
+    ]
+    artifact.review.pendingOpIndexes = [0, 1]
+    artifact.review.acceptableOpIndexes = [0]
+    artifact.review.notAcceptableOpIndexes = [1]
+    artifact.review.ops = [
+      { index: 0, op: 'update_key', decision: 'review', reasons: ['protected-update'], protectedTarget: true },
+      { index: 1, op: 'flag_review', decision: 'review', reasons: ['flagged-for-review'] },
+    ]
+    fixtures.reviewArtifact.pendingOpIndexes = [0, 1]
+    fixtures.reviewArtifact.acceptableOpIndexes = [0]
+    fixtures.reviewArtifact.notAcceptableOpIndexes = [1]
+    fixtures.dreams.pendingReviews[0].opCount = 2
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const text = textOf(tree)
+  mustInclude(text, [
+    '可接受 1 项', '不可接受 1 项', '不可接受（证据不足，不可激活）',
+    '受保护记录', '受保护记录的内容修改需人工确认', '证据不足，不可激活',
+  ], 'review acceptability + protection')
+
+  const boxes = findAll(tree, (el) => el.type === 'input' && el.props.type === 'checkbox')
+  assertEqual(boxes.length, 1, 'only the acceptable pending op is selectable')
+  assert(boxes[0].props['aria-label'].includes('op 0'), boxes[0].props['aria-label'])
+
+  const allButton = byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受')[0]
+  assert(allButton, '全部接受 should exist while an op is acceptable')
+  assertEqual(allButton.props.disabled, false)
+  allButton.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const accepts = ui.calls.filter((call) => call.action === 'review.accept')
+  assertEqual(accepts.length, 1)
+  assert(!('opIndexes' in accepts[0].body), '全部接受 relies on the backend to filter acceptable pending ops')
+})
+
+test('v3 ui: a review with no acceptable ops disables accept, explains why and can still be rejected', async () => {
+  const ui = loadPanel((fixtures) => {
+    const artifact = fixtures.reviewArtifact.artifact
+    artifact.patch.stage = 'maintain'
+    artifact.patch.ops = [{ op: 'flag_review', id: 'k_abc123', layer: 'key', reason: '需要人工看这条记录' }]
+    artifact.validation.ops = [{ index: 0, op: 'flag_review', decision: 'review', reasons: ['flagged-for-review'] }]
+    artifact.review.pendingOpIndexes = [0]
+    artifact.review.acceptableOpIndexes = []
+    artifact.review.notAcceptableOpIndexes = [0]
+    artifact.review.ops = [{ index: 0, op: 'flag_review', decision: 'review', reasons: ['flagged-for-review'] }]
+    fixtures.reviewArtifact.pendingOpIndexes = [0]
+    fixtures.reviewArtifact.acceptableOpIndexes = []
+    fixtures.reviewArtifact.notAcceptableOpIndexes = [0]
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const text = textOf(tree)
+  mustInclude(text, [
+    '这条复核没有可接受的 ops（证据不足，不可激活）',
+    '接受按钮已禁用', '不可接受（证据不足，不可激活）', '拒绝并关闭',
+  ], 'un-acceptable review explanation')
+  assertEqual(findAll(tree, (el) => el.type === 'input' && el.props.type === 'checkbox').length, 0, 'an un-acceptable op is not selectable')
+  const allButton = byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受')[0]
+  assert(allButton, '全部接受 button exists but must be disabled')
+  assertEqual(allButton.props.disabled, true, 'accept must be disabled when nothing is acceptable')
+  const selectedButton = byText(tree, (el) => el.props.className === 'dsv-btn soft', '接受所选')[0]
+  assert(selectedButton, '接受所选 exists but must be disabled')
+  assertEqual(selectedButton.props.disabled, true)
+  const reject = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn danger'), '拒绝提案')[0]
+  assert(reject, 'reject must stay available as the legal next action')
+  reject.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert(ui.calls.some((call) => call.action === 'review.reject' && call.body.id === 'dream_gen_1'), 'reject is posted')
+  assert(!ui.calls.some((call) => call.action === 'review.accept'), 'no accept may be attempted')
+})
+
 test('v3 ui: evidence-gate card and overview alert explain zero L3/L4 when all L1 are checkpoint-only', async () => {
   const ui = loadPanel((fixtures) => {
     fixtures.overview.activeCounts.experiences = 0

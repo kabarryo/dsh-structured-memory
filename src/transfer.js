@@ -489,6 +489,8 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
     delete key.pin
     delete key.userAccepted
     delete key.migrationAccepted
+    delete key.acceptedBy
+    delete key.acceptedAt
     if (record.mergedFrom !== undefined) {
       const mapped = remapRefs(record.mergedFrom, 'key', idMap).filter((id) => id !== fresh)
       if (mapped.length > 0) key.mergedFrom = mapped
@@ -548,6 +550,9 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
     delete experience.pin
     delete experience.userAccepted
     delete experience.migrationAccepted
+    delete experience.acceptedBy
+    delete experience.acceptedAt
+    delete experience.candidateReason
     // `support` is a projection of the old store's evidence graph; it is
     // recomputed by the validator when this candidate is later promoted.
     delete experience.support
@@ -592,6 +597,9 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
     delete capability.pin
     delete capability.userAccepted
     delete capability.migrationAccepted
+    delete capability.acceptedBy
+    delete capability.acceptedAt
+    delete capability.candidateReason
     out.capabilities.push(compactObject(capability))
   }
 

@@ -441,8 +441,95 @@ export async function feedback(repo, { objectId, result, note = '', sessionId = 
       const cleanNote = stripPrivateSpans(String(note ?? '')).text
       const summary = oneLine(targetSummary(target, found.layer)) || target.id
       const quote = cleanNote.length > 0 ? cleanNote : info.defaultQuote
+      // ---- adjust target state; never delete, never auto-score ------------
+      let newStatus = target.status
+      target.lastFeedbackAt = iso
+      if (result === 'useful') {
+        // E6: `useful` only stamps verification. It never activates, upgrades,
+        // resurrects or demotes anything downstream.
+        if (found.layer === 'key') target.verifiedAt = iso
+        else target.lastValidatedAt = iso
+        target.lastFeedbackDetailId = detailId
+      } else {
+        let desired
+        if (result === 'expired' && found.layer === 'key') desired = 'expired'
+        else desired = 'contested'
+        if (desired !== target.status && canTransition(found.layer, target.status, desired)) {
+          target.status = desired
+        } else if (result === 'expired' && found.layer === 'key' && canTransition(found.layer, target.status, 'archived')) {
+          target.status = 'archived'
+        }
+        newStatus = target.status
+        target.needsReview = true
+        target.reviewReason = cleanNote.length > 0 ? cleanNote : info.defaultQuote
+        target.reviewRequestedAt = iso
+        target.degradedBy = { feedbackDetailId: detailId, result, at: iso }
+        if (newStatus === 'expired') target.expiredAt = iso
+      }
+
+      // ---- E6: demotion propagates downstream along the derivedFrom closure --
+      // A demoted lower record must not leave active upper dependents citing it
+      // as evidence (activation only traverses live active lower layers). Every
+      // active dependent — transitively, so key -> L3 -> L4 — becomes
+      // `contested` with an audit reason; unrelated siblings stay untouched and
+      // nothing is deleted. Protected records are demoted too (safety first):
+      // unreviewed evidence must never keep supporting injection.
+      const cascaded = []
+      if (result !== 'useful' && target.status !== 'active') {
+        const degradedBy = { feedbackDetailId: detailId, result, at: iso }
+        const reviewReason = cleanNote.length > 0 ? cleanNote : info.defaultQuote
+        const demoteUpper = (record, layer, depth, extra = {}) => {
+          if (record === null || record.status !== 'active') return false
+          if (!canTransition(layer, record.status, 'contested')) return false
+          record.status = 'contested'
+          record.needsReview = true
+          record.reviewReason = reviewReason
+          record.reviewRequestedAt = iso
+          record.lastFeedbackAt = iso
+          record.degradedBy = {
+            ...degradedBy, cascade: true, cascadeDepth: depth,
+            cascadeRootId: objectId, cascadeRootLayer: found.layer, ...extra,
+          }
+          return true
+        }
+        const demotedL3 = new Set()
+        if (found.layer === 'key') {
+          for (const experience of draft.experiences ?? []) {
+            if (experience === null || experience.status !== 'active') continue
+            const dependent = (experience.derivedFrom ?? []).some((keyId) => {
+              const key = getRecord(draft, 'key', keyId)
+              return key === null || key.status !== 'active'
+            })
+            if (!dependent) continue
+            if (!demoteUpper(experience, 'experience', 1)) continue
+            demotedL3.add(experience.id)
+            cascaded.push({ id: experience.id, layer: 'experience', depth: 1 })
+          }
+        }
+        for (const capability of draft.capabilities ?? []) {
+          if (capability === null || capability.status !== 'active') continue
+          const dependencyL3 = (capability.derivedFrom ?? []).find((experienceId) => {
+            const experience = getRecord(draft, 'experience', experienceId)
+            return experience === null || experience.status !== 'active'
+          })
+          const dependencyValidation = (capability.validations ?? []).find((validation) => {
+            const experience = getRecord(draft, 'experience', validation?.l3Id)
+            return experience === null || experience.status !== 'active'
+          })
+          if (dependencyL3 === undefined && dependencyValidation === undefined) continue
+          const via = dependencyL3 ?? dependencyValidation?.l3Id ?? null
+          const depth = demotedL3.size > 0 && via !== null && demotedL3.has(via) ? 2 : 1
+          if (!demoteUpper(capability, 'capability', depth, { cascadeVia: via })) continue
+          cascaded.push({ id: capability.id, layer: 'capability', depth })
+        }
+      }
+
+      // ---- append the feedback L1 (after the cascade so it can be audited) --
+      const cascadeText = cascaded.length > 0
+        ? `。连带将 ${cascaded.length} 条下游记录标记为 contested 待复核（${cascaded.slice(0, 12).map((item) => item.id).join('、')}${cascaded.length > 12 ? ' 等' : ''}）`
+        : ''
       let content = stripPrivateSpans(
-        `用户反馈（${info.label}）：${quote}。目标 ${found.layer} ${objectId}：${truncate(summary, 300)}`,
+        `用户反馈（${info.label}）：${quote}。目标 ${found.layer} ${objectId}：${truncate(summary, 300)}${cascadeText}`,
       ).text
       if (content.length === 0) content = `${info.label}：${quote}`
 
@@ -465,78 +552,24 @@ export async function feedback(repo, { objectId, result, note = '', sessionId = 
         const roots = [...rootDetailIds(draft, found.layer, objectId)]
         if (roots.length > 0) fields.corrects = roots
       }
+      if (cascaded.length > 0) {
+        // Audit trail: the appended L1 records exactly which records were
+        // cascaded (unique ids, no duplicates) and from which root.
+        fields.cascadedIds = cascaded.map((item) => item.id)
+        fields.cascade = { rootId: objectId, rootLayer: found.layer, count: cascaded.length }
+      }
       const detail = makeDetail(fields, {
         revision: nextRevision,
         now,
         id: detailId,
         generatedBy: { kind: 'operator', sessionId: typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null, dreamId: null },
       })
+      if (fields.cascadedIds !== undefined) {
+        detail.cascadedIds = [...fields.cascadedIds]
+        detail.cascade = { ...fields.cascade }
+      }
       draft.details.push(detail)
-
-      // ---- adjust target state; never delete, never auto-score ------------
-      let newStatus = target.status
-      target.lastFeedbackAt = iso
-      if (result === 'useful') {
-        if (found.layer === 'key') target.verifiedAt = iso
-        else target.lastValidatedAt = iso
-        target.lastFeedbackDetailId = detailId
-      } else {
-        let desired
-        if (result === 'expired' && found.layer === 'key') desired = 'expired'
-        else desired = 'contested'
-        if (desired !== target.status && canTransition(found.layer, target.status, desired)) {
-          target.status = desired
-        } else if (result === 'expired' && found.layer === 'key' && canTransition(found.layer, target.status, 'archived')) {
-          target.status = 'archived'
-        }
-        newStatus = target.status
-        target.needsReview = true
-        target.reviewReason = cleanNote.length > 0 ? cleanNote : info.defaultQuote
-        target.reviewRequestedAt = iso
-        target.degradedBy = { feedbackDetailId: detailId, result, at: iso }
-        if (newStatus === 'expired') target.expiredAt = iso
-      }
-      // A demoted lower record must not leave active upper dependents citing it
-      // as evidence (activation only traverses live active lower layers).
-      // Propagate the demotion to dependent active L3s/L4s as contested so the
-      // store stays valid and they are no longer injected/counted.
-      if (target.status !== 'active') {
-        const degradedBy = { feedbackDetailId: detailId, result, at: iso }
-        const reviewReason = cleanNote.length > 0 ? cleanNote : info.defaultQuote
-        const demoteUpper = (record, layer) => {
-          if (record === null || record.status !== 'active') return false
-          if (!canTransition(layer, record.status, 'contested')) return false
-          record.status = 'contested'
-          record.needsReview = true
-          record.reviewReason = reviewReason
-          record.reviewRequestedAt = iso
-          record.lastFeedbackAt = iso
-          record.degradedBy = { ...degradedBy }
-          return true
-        }
-        let changed = true
-        while (changed) {
-          changed = false
-          for (const experience of draft.experiences ?? []) {
-            const dependent = (experience.derivedFrom ?? []).some((keyId) => {
-              const key = getRecord(draft, 'key', keyId)
-              return key === null || key.status !== 'active'
-            })
-            if (dependent && demoteUpper(experience, 'experience')) changed = true
-          }
-          for (const capability of draft.capabilities ?? []) {
-            const dependent = (capability.derivedFrom ?? []).some((experienceId) => {
-              const experience = getRecord(draft, 'experience', experienceId)
-              return experience === null || experience.status !== 'active'
-            }) || (capability.validations ?? []).some((validation) => {
-              const experience = getRecord(draft, 'experience', validation?.l3Id)
-              return experience === null || experience.status !== 'active'
-            })
-            if (dependent && demoteUpper(capability, 'capability')) changed = true
-          }
-        }
-      }
-      outcome = { status: target.status, newStatus }
+      outcome = { status: target.status, newStatus, cascaded }
     }, {
       baseRevision: current.revision,
       reason: `feedback:${result}`,
@@ -552,6 +585,7 @@ export async function feedback(repo, { objectId, result, note = '', sessionId = 
       targetLayer: found.layer,
       newStatus: outcome?.newStatus ?? found.record.status,
       status: outcome?.status ?? found.record.status,
+      cascaded: Array.isArray(outcome?.cascaded) ? outcome.cascaded.map((item) => item.id) : [],
     }
   } catch (error) {
     return errorResult(error, 'feedback-failed')

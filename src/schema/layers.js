@@ -413,6 +413,10 @@ export function validateKey(record, errors) {
   for (const field of ['pin', 'userAccepted', 'migrationAccepted', 'legacyComposite']) {
     if (record[field] !== undefined && typeof record[field] !== 'boolean') errors.push(err('schema', `${field} must be boolean`))
   }
+  if (record.acceptedBy !== undefined && !(record.acceptedBy === 'user' || record.acceptedBy === 'operator')) {
+    errors.push(err('schema', 'acceptedBy must be "user" or "operator"'))
+  }
+  if (record.acceptedAt !== undefined && !isIso(record.acceptedAt)) errors.push(err('schema', 'acceptedAt must be an ISO timestamp'))
   for (const field of ['validFrom', 'verifiedAt', 'reviewAfter']) {
     if (record[field] !== undefined && !isIso(record[field])) errors.push(err('schema', `${field} must be an ISO timestamp`))
   }
@@ -464,6 +468,14 @@ export function validateExperience(record, errors) {
   if (record.confidence !== undefined && !CONFIDENCE_LEVELS.includes(record.confidence)) {
     errors.push(err('schema', 'confidence must be low|medium|high'))
   }
+  if (record.userAccepted !== undefined && typeof record.userAccepted !== 'boolean') {
+    errors.push(err('schema', 'userAccepted must be boolean'))
+  }
+  if (record.pin !== undefined && typeof record.pin !== 'boolean') errors.push(err('schema', 'pin must be boolean'))
+  if (record.acceptedBy !== undefined && !(record.acceptedBy === 'user' || record.acceptedBy === 'operator')) {
+    errors.push(err('schema', 'acceptedBy must be "user" or "operator"'))
+  }
+  if (record.acceptedAt !== undefined && !isIso(record.acceptedAt)) errors.push(err('schema', 'acceptedAt must be an ISO timestamp'))
 }
 
 export function validateCapability(record, errors) {
@@ -514,6 +526,14 @@ export function validateCapability(record, errors) {
   if (record.confidence !== undefined && !CONFIDENCE_LEVELS.includes(record.confidence)) {
     errors.push(err('schema', 'confidence must be low|medium|high'))
   }
+  if (record.userAccepted !== undefined && typeof record.userAccepted !== 'boolean') {
+    errors.push(err('schema', 'userAccepted must be boolean'))
+  }
+  if (record.pin !== undefined && typeof record.pin !== 'boolean') errors.push(err('schema', 'pin must be boolean'))
+  if (record.acceptedBy !== undefined && !(record.acceptedBy === 'user' || record.acceptedBy === 'operator')) {
+    errors.push(err('schema', 'acceptedBy must be "user" or "operator"'))
+  }
+  if (record.acceptedAt !== undefined && !isIso(record.acceptedAt)) errors.push(err('schema', 'acceptedAt must be an ISO timestamp'))
   if (record.lastValidatedAt !== undefined && !isIso(record.lastValidatedAt)) {
     errors.push(err('schema', 'lastValidatedAt must be an ISO timestamp'))
   }
@@ -556,6 +576,18 @@ export function canTransition(layer, from, to) {
   if (from === to) return true
   const table = TRANSITIONS[layer]
   return table !== undefined && Array.isArray(table[from]) && table[from].includes(to)
+}
+
+/**
+ * A record is protected when an operator pinned it, the user explicitly
+ * accepted it, or it was imported/migrated as trusted. Protected records may
+ * never have their semantic content silently rewritten or be automatically
+ * demoted/superseded by a dream: such ops always go to human review, and only
+ * an explicit user acceptance may accept them. `pin` stays an operator/fixture
+ * capability — dream model ops cannot set it.
+ */
+export function isProtectedRecord(record) {
+  return record?.pin === true || record?.userAccepted === true || record?.trust === 'trusted'
 }
 
 export function assertTransition(layer, from, to) {
@@ -645,6 +677,11 @@ export function makeExperience(fields, opts = {}) {
   if (fields.action !== undefined) record.action = fields.action
   if (fields.support !== undefined) record.support = fields.support
   if (fields.confidence !== undefined) record.confidence = fields.confidence
+  if (fields.pin !== undefined) record.pin = fields.pin
+  if (fields.userAccepted !== undefined) record.userAccepted = fields.userAccepted
+  if (fields.acceptedBy !== undefined) record.acceptedBy = fields.acceptedBy
+  if (fields.acceptedAt !== undefined) record.acceptedAt = fields.acceptedAt
+  if (fields.candidateReason !== undefined) record.candidateReason = fields.candidateReason
   if (fields.legacyId !== undefined) record.legacyId = fields.legacyId
   return record
 }
@@ -661,6 +698,11 @@ export function makeCapability(fields, opts = {}) {
   if (fields.procedure !== undefined) record.procedure = fields.procedure
   if (fields.confidence !== undefined) record.confidence = fields.confidence
   if (fields.lastValidatedAt !== undefined) record.lastValidatedAt = fields.lastValidatedAt
+  if (fields.pin !== undefined) record.pin = fields.pin
+  if (fields.userAccepted !== undefined) record.userAccepted = fields.userAccepted
+  if (fields.acceptedBy !== undefined) record.acceptedBy = fields.acceptedBy
+  if (fields.acceptedAt !== undefined) record.acceptedAt = fields.acceptedAt
+  if (fields.candidateReason !== undefined) record.candidateReason = fields.candidateReason
   if (fields.legacyId !== undefined) record.legacyId = fields.legacyId
   return record
 }

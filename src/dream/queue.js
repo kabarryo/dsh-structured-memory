@@ -176,6 +176,27 @@ export async function writeReview(root, id, review) {
   await writeJsonAtomic(join(dir, 'review.json'), review)
 }
 
+/**
+ * Which pending ops an explicit user acceptance would actually apply (E4).
+ * Legacy artifacts without `acceptableOpIndexes` are treated as fully
+ * acceptable (backwards compatible with reviews written before E4).
+ */
+export function pendingOpAcceptability(review) {
+  const pending = Array.isArray(review?.pendingOpIndexes)
+    ? [...review.pendingOpIndexes]
+    : ((Array.isArray(review?.ops) ? review.ops : []).filter((op) => op?.decision === 'review').map((op) => op.index))
+  const pendingSet = new Set(pending)
+  const declared = Array.isArray(review?.acceptableOpIndexes)
+    ? review.acceptableOpIndexes.filter((index) => pendingSet.has(index))
+    : null
+  const acceptableOpIndexes = declared === null ? [...pending] : [...new Set(declared)]
+  return {
+    pendingOpIndexes: pending,
+    acceptableOpIndexes,
+    notAcceptableOpIndexes: pending.filter((index) => !acceptableOpIndexes.includes(index)),
+  }
+}
+
 function pendingReviewEntry(id, artifacts) {
   const review = artifacts.review
   if (review === null || typeof review !== 'object') return null
@@ -196,6 +217,7 @@ function pendingReviewEntry(id, artifacts) {
     createdAt: review.createdAt ?? artifacts.job?.createdAt ?? null,
     summary: review.summary ?? artifacts.patch?.summary ?? '',
     ops: allOps.filter((op) => pendingSet.has(op?.index)),
+    ...pendingOpAcceptability(review),
     validation: artifacts.validation,
     review,
   }
@@ -605,13 +627,18 @@ export function selectStageInputs({ stage, store, cursor, config = {} } = {}) {
  * there is anything new to dream about (new L1, accepted-but-unprocessed L2, or
  * unprocessed L3 with a cross-context basis).
  */
-export function pendingDreamMaterial({ store, cursor, config } = {}) {
+export function pendingDreamMaterial({ store, cursor, config, excludeInputIds = null } = {}) {
   const integrate = selectStageInputs({ stage: 'integrate', store, cursor, config })
   const distill = selectStageInputs({ stage: 'distill', store, cursor, config })
   const generalize = selectStageInputs({ stage: 'generalize', store, cursor, config })
-  const detailIds = integrate.newDetails.map((item) => item.id)
-  const keyIds = distill.newKeys.map((item) => item.id)
-  const experienceIds = generalize.newExperiences.map((item) => item.id)
+  // E5: inputs already backing an unresolved review stay unprocessed but are
+  // not "new material" either — re-proposing them would duplicate the review.
+  const exclude = excludeInputIds instanceof Set
+    ? excludeInputIds
+    : new Set(Array.isArray(excludeInputIds) ? excludeInputIds : [])
+  const detailIds = integrate.newDetails.map((item) => item.id).filter((id) => !exclude.has(id))
+  const keyIds = distill.newKeys.map((item) => item.id).filter((id) => !exclude.has(id))
+  const experienceIds = generalize.newExperiences.map((item) => item.id).filter((id) => !exclude.has(id))
   const signature = [
     ...detailIds.map((id) => `d:${id}`),
     ...keyIds.map((id) => `k:${id}`),
@@ -923,6 +950,22 @@ export class DreamScheduler {
     const activeJobs = coordination.activeJobCount()
     const idle = lastActivityAt === 0 || (at - lastActivityAt) >= idleMs
 
+    // E5: every unresolved review (pending/partial, including stale ones whose
+    // baseRevision no longer matches current) blocks the auto dream until the
+    // user resolves it. Reviews that cannot be accepted at all (e.g. a
+    // flag_review-only maintain proposal) do not block forever — only reviews
+    // with at least one acceptable op are actionable.
+    let pendingReviews = []
+    try {
+      pendingReviews = listPendingReviews(root)
+    } catch { pendingReviews = [] }
+    const actionablePending = pendingReviews.filter((item) => (item.acceptableOpIndexes?.length ?? 0) > 0).length
+    const heldInputIds = new Set()
+    for (const item of pendingReviews) {
+      const ids = item.review?.inputIds
+      if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string') heldInputIds.add(id)
+    }
+
     let store = null
     let cursor = null
     let material = { detailIds: [], keyIds: [], experienceIds: [], counts: { details: 0, keys: 0, experiences: 0 }, total: 0, signature: '' }
@@ -930,7 +973,7 @@ export class DreamScheduler {
     try {
       store = (await this.repo.readCurrent()).store
       cursor = coordination.getDreamCursor()
-      material = pendingDreamMaterial({ store, cursor, config })
+      material = pendingDreamMaterial({ store, cursor, config, excludeInputIds: heldInputIds })
     } catch (error) {
       materialError = error instanceof Error ? error.message : String(error)
     }
@@ -953,16 +996,6 @@ export class DreamScheduler {
       freshIdleSignal = activityFresh || materialFresh
     }
     const lockHeld = inspectDreamLock(root, { now: at }).held
-    // A new auto cycle commits a new revision, which would make every currently
-    // actionable (baseRevision === current) pending proposal stale. Leave those
-    // for the user instead of silently invalidating their review queue.
-    let actionablePending = 0
-    try {
-      const currentRevision = Number(coordination.getCurrent().revision)
-      actionablePending = listPendingReviews(root)
-        .filter((review) => Number(review.baseRevision) === currentRevision)
-        .length
-    } catch { actionablePending = 0 }
 
     let reason = 'ready'
     if (config.autoDream !== true) reason = 'auto-disabled'
@@ -973,8 +1006,8 @@ export class DreamScheduler {
     else if (!idle) reason = 'not-idle'
     else if (cooldownUntil !== null && at < cooldownUntil) reason = 'cooldown'
     else if (cyclesToday >= maxCyclesPerDay) reason = 'daily-cap'
-    else if (material.total === 0) reason = 'no-new-input'
     else if (actionablePending > 0) reason = 'pending-review'
+    else if (material.total === 0) reason = 'no-new-input'
     else if (!freshIdleSignal) reason = 'idle-period-used'
     else if (lockHeld) reason = 'locked'
 
@@ -996,6 +1029,9 @@ export class DreamScheduler {
       material,
       materialError,
       actionablePending,
+      pendingReviewCount: pendingReviews.length,
+      pendingReviewIds: pendingReviews.map((item) => item.id),
+      heldInputIds: [...heldInputIds],
       lastAuto,
       lockHeld,
     }
@@ -1083,6 +1119,8 @@ export class DreamScheduler {
       localAgents: state.localAgentIds,
       activeLeases: state.leases.length,
       activeJobs: state.activeJobs,
+      pendingReviewCount: state.pendingReviewCount,
+      actionablePending: state.actionablePending,
       unprocessed: state.material.counts,
       unprocessedDetails: state.material.counts.details,
       unprocessedKeys: state.material.counts.keys,

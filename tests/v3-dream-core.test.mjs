@@ -679,15 +679,19 @@ test('v3-dream-core: L3 needs >=minL2Sources keys and >=2 distinct primary sourc
     outcome: '部署后服务端口可用且数据可恢复', limits: '不适用于只读查询服务',
     context: { family: 'deploy-service' }, derivedFrom,
   })
-  // same-session keys: 2 keys but only ONE primary source family (sess-same) -> candidate + review
+  // same-session keys: 2 keys but only ONE primary source family (sess-same) ->
+  // the candidate is stored directly (candidate, inert); user acceptance could
+  // never activate it, so it must NOT become a pending review (E4/A8).
   const sameSession = validate({ store: base, patch: patch('distill', [makeOp(['k_s1', 'k_s2'])]) })
   assert(sameSession.ok, JSON.stringify(sameSession.errors))
-  assertEqual(sameSession.ops[0].decision, 'review')
+  assertEqual(sameSession.ops[0].decision, 'accept')
   assert(sameSession.ops[0].reasons.includes('low-confidence'), JSON.stringify(sameSession.ops[0].reasons))
   assertEqual(sameSession.ops[0].status, 'candidate')
+  assertEqual(sameSession.review.length, 0, 'no un-acceptable pending review is created')
   assertEqual(sameSession.appliedStore.experiences.length, 1)
   assertEqual(sameSession.appliedStore.experiences[0].status, 'candidate')
-  assertEqual(sameSession.acceptOnlyStore.experiences.length, 0)
+  assertEqual(sameSession.appliedStore.experiences[0].candidateReason, 'insufficient-evidence')
+  assertEqual(sameSession.acceptOnlyStore.experiences.length, 1, 'the accepted simulation stores the same candidate')
   // contextKey is computed by the plugin from primary evidence source families (model context is ignored)
   const staged = sameSession.appliedStore.experiences[0]
   assertEqual(staged.context.family, 'session:sess-same')
@@ -749,8 +753,10 @@ test('v3-dream-core: L3 needs >=minL2Sources keys and >=2 distinct primary sourc
   // userAccept cannot make an under-evidenced L3 active (store invariant)
   const userSame = validate({ store: base, patch: patch('distill', [makeOp(['k_s1', 'k_s2'])]), userAccept: true })
   assert(userSame.ok)
-  assertEqual(userSame.ops[0].decision, 'review')
+  assertEqual(userSame.ops[0].decision, 'accept', 'under-evidenced candidate is stored directly, never user-activated')
   assertEqual(userSame.appliedStore.experiences[0].status, 'candidate')
+  assertEqual(userSame.appliedStore.experiences[0].userAccepted, undefined)
+  assertEqual(userSame.review.length, 0)
 })
 
 test('v3-dream-core: migration legacy-profile details never count as primary source families', async () => {
@@ -782,18 +788,22 @@ test('v3-dream-core: migration legacy-profile details never count as primary sou
   }])
   const res = validate({ store: base, patch: p })
   assert(res.ok, JSON.stringify(res.errors))
-  assertEqual(res.ops[0].decision, 'review')
+  assertEqual(res.ops[0].decision, 'accept', 'an un-activatable candidate is stored, not queued for review')
   assertEqual(res.ops[0].status, 'candidate')
   assert(res.ops[0].reasons.includes('low-confidence'), JSON.stringify(res.ops[0].reasons))
+  assertEqual(res.review.length, 0)
   assertEqual(res.appliedStore.experiences[0].status, 'candidate')
   assertEqual(res.appliedStore.experiences[0].trust, 'standard')
+  assertEqual(res.appliedStore.experiences[0].candidateReason, 'insufficient-evidence')
   checkStore(res.appliedStore)
   // the evidence families of the draft experience stay legacy-profile only
   assertEqual(evidenceFor(res.appliedStore, 'experience', res.appliedStore.experiences[0].id).primaryFamilies, [])
-  // userAccept cannot promote it (still under-evidenced structurally)
+  // userAccept cannot promote it (still under-evidenced structurally); it just
+  // stores the same candidate — never active.
   const accepted = validate({ store: base, patch: p, userAccept: true })
-  assertEqual(accepted.ops[0].decision, 'review')
+  assertEqual(accepted.ops[0].decision, 'accept')
   assertEqual(accepted.appliedStore.experiences[0].status, 'candidate')
+  assertEqual(accepted.appliedStore.experiences[0].userAccepted, undefined)
 })
 
 // ---------------------------------------------------------------------------
@@ -881,21 +891,24 @@ test('v3-dream-core: L4 derived from untrusted L3s stays candidate + review, nev
   }])
   const res = validate({ store: base, patch: p })
   assert(res.ok, JSON.stringify(res.errors))
-  assertEqual(res.ops[0].decision, 'review')
+  assertEqual(res.ops[0].decision, 'accept', 'structurally un-activatable L4 is stored as candidate, not queued')
   assert(res.ops[0].reasons.includes('untrusted-evidence'), JSON.stringify(res.ops[0].reasons))
   assertEqual(res.ops[0].status, 'candidate')
+  assertEqual(res.review.length, 0)
   assertEqual(res.appliedStore.capabilities[0].status, 'candidate')
   assertEqual(res.appliedStore.capabilities[0].trust, 'untrusted')
-  assertEqual(res.acceptOnlyStore.capabilities.length, 0)
+  assertEqual(res.appliedStore.capabilities[0].candidateReason, 'untrusted-evidence')
+  assertEqual(res.acceptOnlyStore.capabilities.length, 1)
   checkStore(res.appliedStore)
-  // autonomous still refuses (untrusted-evidence not eligible)
+  // autonomous cannot activate it either (it is already only a candidate)
   const auto = applyPolicy(res, 'autonomous')
-  assertEqual(auto.ops[0].decision, 'review')
-  assertEqual(applyValidatedPatch(base, auto).store, base)
+  assertEqual(auto.ops[0].decision, 'accept')
+  assertEqual(applyValidatedPatch(base, auto).store.capabilities[0].status, 'candidate')
   // userAccept cannot override a structurally invalid active L4 (checkCapabilityEvidence fails)
   const userRes = validate({ store: base, patch: p, userAccept: true })
-  assertEqual(userRes.ops[0].decision, 'review')
+  assertEqual(userRes.ops[0].decision, 'accept')
   assertEqual(userRes.appliedStore.capabilities[0].status, 'candidate')
+  assertEqual(userRes.appliedStore.capabilities[0].userAccepted, undefined)
 })
 
 // ---------------------------------------------------------------------------

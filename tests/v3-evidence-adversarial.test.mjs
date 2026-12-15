@@ -276,14 +276,18 @@ test('E1 adversarial: L3 activation counts only live active keys and supporting 
   // expired + rejected + candidate keys must not vote: stays candidate/review
   const dead = validate({ ...base, experiences: [] }, patch('distill', [makeOp(['k_exp', 'k_rej'])]))
   assert(dead.ok, JSON.stringify(dead.errors))
-  assertEqual(dead.ops[0].decision, 'review')
+  // E4: no user action could activate this candidate, so it is stored as an
+  // inert candidate instead of an un-acceptable pending review.
+  assertEqual(dead.ops[0].decision, 'accept')
   assertEqual(dead.ops[0].status, 'candidate')
   assert(dead.ops[0].reasons.includes('l3-inactive-source'), JSON.stringify(dead.ops[0].reasons))
+  assertEqual(dead.review.length, 0)
+  assertEqual(dead.appliedStore.experiences[0].candidateReason, 'insufficient-evidence')
 
   // one live key + one expired key: still not enough live families
   const partial = validate({ ...base, experiences: [] }, patch('distill', [makeOp(['k_a', 'k_exp'])]))
   assert(partial.ok, JSON.stringify(partial.errors))
-  assertEqual(partial.ops[0].decision, 'review')
+  assertEqual(partial.ops[0].decision, 'accept')
   assertEqual(partial.ops[0].status, 'candidate')
   assert(partial.ops[0].reasons.includes('l3-inactive-source'), JSON.stringify(partial.ops[0].reasons))
   assert(partial.ops[0].reasons.includes('low-confidence'), JSON.stringify(partial.ops[0].reasons))
@@ -333,8 +337,11 @@ test('E1 adversarial: L3 activation counts only live active keys and supporting 
   })
   const cpL3 = validate(cpStore, patch('distill', [makeOp(['k_cp1', 'k_cp2'])]))
   assert(cpL3.ok, JSON.stringify(cpL3.errors))
-  assertEqual(cpL3.ops[0].decision, 'review')
+  // E4: user acceptance cannot turn checkpoint-only keys into primary families,
+  // so the inert candidate is stored instead of opening an un-acceptable review.
+  assertEqual(cpL3.ops[0].decision, 'accept')
   assertEqual(cpL3.ops[0].status, 'candidate')
+  assertEqual(cpL3.review.length, 0)
   assertEqual(activationEvidence(cpL3.appliedStore, 'experience', cpL3.appliedStore.experiences[0].id).primaryFamilies, [])
 
   // untrusted-only keys never activate
@@ -351,8 +358,12 @@ test('E1 adversarial: L3 activation counts only live active keys and supporting 
   })
   const uL3 = validate(untrustedStore, patch('distill', [makeOp(['k_u1', 'k_u2'])]))
   assert(uL3.ok, JSON.stringify(uL3.errors))
-  assertEqual(uL3.ops[0].decision, 'review')
+  // E4: untrusted-only evidence can never be user-activated into an L3, so the
+  // candidate is stored (inert) instead of an un-acceptable review.
+  assertEqual(uL3.ops[0].decision, 'accept')
   assertEqual(uL3.ops[0].status, 'candidate')
+  assertEqual(uL3.review.length, 0)
+  assertEqual(uL3.appliedStore.experiences[0].trust, 'untrusted')
 })
 
 test('E1/E3 adversarial: model-chosen context cannot create a second situation; derived contexts are evidence-based', () => {
@@ -485,7 +496,10 @@ test('E3 adversarial: model validations are rejected by the patch schema and nev
     { op: 'transition_capability', id: 'c_bad', to: 'active', reason: 'user accepted' },
   ]), { userAccept: true })
   assert(badAccept.ok, JSON.stringify(badAccept.errors))
-  assertEqual(badAccept.ops[0].decision, 'review')
+  // E4: a structurally invalid L4 activation can never be user-accepted, so it
+  // is a rejected op (clear audit) instead of an un-acceptable pending review.
+  assertEqual(badAccept.ops[0].decision, 'reject')
+  assert(badAccept.ops[0].reasons.includes('l4-insufficient-evidence'), JSON.stringify(badAccept.ops[0].reasons))
   assertEqual(badAccept.appliedStore.capabilities.find((c) => c.id === 'c_bad').status, 'candidate')
 })
 
@@ -522,8 +536,12 @@ test('E3: L4 auto-activation requires >=2 live primary-rooted derived L3s with d
     derivedFrom: ['e_expired', 'e_candidate'],
   }]))
   assert(deadDerived.ok, JSON.stringify(deadDerived.errors))
-  assertEqual(deadDerived.ops[0].decision, 'review')
+  // E4: structurally un-activatable L4 is stored as an inert candidate (no user
+  // action could activate it, so it must not become an un-acceptable review).
+  assertEqual(deadDerived.ops[0].decision, 'accept')
   assertEqual(deadDerived.appliedStore.capabilities[0].status, 'candidate')
+  assertEqual(deadDerived.appliedStore.capabilities[0].candidateReason, 'insufficient-evidence')
+  assertEqual(deadDerived.review.length, 0)
 })
 
 test('E3: generalize gate uses the activation predicate; candidate/fake validations cannot unlock it', () => {

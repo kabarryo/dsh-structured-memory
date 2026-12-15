@@ -24,7 +24,7 @@ import { clone, nowIso, toMillis } from '../util.js'
 import {
   KEY_KINDS, PROFILE_SECTIONS, LAYER_META, canTransition, isLayerId,
   normalizeScope, normalizeContext, scopeKeyOf, makeKey, makeExperience,
-  makeCapability, newId, isPrimaryDetail, layerOfId,
+  makeCapability, newId, isPrimaryDetail, layerOfId, isProtectedRecord,
 } from '../schema/layers.js'
 import {
   getRecord, evidenceFor, checkCapabilityEvidence, detailSourceFamily,
@@ -196,8 +196,34 @@ function capabilityEvidence(store, record) {
   return activationEvidenceForRecord(store, 'capability', record)
 }
 
-function isProtectedRecord(record) {
-  return record?.pin === true || record?.userAccepted === true || record?.trust === 'trusted'
+/**
+ * E4: semantic content fields per layer. A protected record (pin /
+ * userAccepted / trust trusted) may not have these changed without human
+ * review; metadata, evidence additions and no-op writes are not semantic.
+ */
+const SEMANTIC_FIELDS = Object.freeze({
+  key: ['statement', 'title', 'kind', 'subjectKey', 'profileSection'],
+  experience: ['situation', 'insight', 'outcome', 'limits', 'action', 'title'],
+  capability: ['principle', 'trigger', 'guardrails', 'limits', 'procedure', 'title'],
+})
+
+function sameFieldValue(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return false
+    return a.length === b.length && a.every((item, index) => item === b[index])
+  }
+  return a === b
+}
+
+/** True when `updates` would actually change a semantic content field of `target`. */
+function semanticChange(target, updates, layer) {
+  const fields = SEMANTIC_FIELDS[layer] ?? []
+  return fields.some((field) => updates[field] !== undefined && !sameFieldValue(updates[field], target[field]))
+}
+
+/** E4: flag written on a record the user explicitly accepted in review. */
+function userAcceptedFields(ctx) {
+  return { userAccepted: true, acceptedBy: 'user', acceptedAt: nowIso(ctx.now) }
 }
 
 /**
@@ -567,6 +593,16 @@ function opCreateKey(ctx, i, opDef) {
   if (!ok) return { decision: 'reject', tmpId }
   if (derivedFrom.some((id) => isDeadRecord(getRecord(ctx.store, 'detail', id)))) return softReject(ctx, i, 'suppressed', { tmpId })
   if (checkSuppressionGate(ctx, i, 'create_key', opDef)) return { decision: 'reject', reasons: ['suppressed'], tmpId }
+  // E4 (F5): `pin` is operator/UI-only. A model op may not create a pinned
+  // record; the offending op is rejected (audit-visible) and never applied.
+  if (opDef.pin === true) {
+    ctx.warnings.push({
+      code: 'pin-not-writable',
+      opIndex: i,
+      message: 'create_key cannot set pin: pin is an operator-only capability',
+    })
+    return { decision: 'reject', reasons: ['pin-not-writable'], tmpId }
+  }
   // refs to dead (tombstoned/archived) old keys are ignored and never changed
   const supersedes = rawSupersedes.filter((id) => !isDeadRecord(getRecord(ctx.store, 'key', id)))
   const contradicts = rawContradicts.filter((id) => !isDeadRecord(getRecord(ctx.store, 'key', id)))
@@ -680,12 +716,11 @@ function opCreateKey(ctx, i, opDef) {
       importance: opDef.importance ?? 3,
       subjectKey: opDef.subjectKey,
       profileSection: opDef.profileSection,
-      pin: opDef.pin === true ? true : undefined,
       contradicts: contradictsList,
       trust: untrusted ? 'untrusted' : 'standard',
     }
     const record = makeKey(fields, { id: recordId, revision: ctx.createdRevision, now: ctx.now, generatedBy: ctx.generatedBy })
-    if (accepted) record.userAccepted = true
+    if (accepted) Object.assign(record, userAcceptedFields(ctx))
     return record
   }
   const draftContradicts = uniqStrings([
@@ -791,6 +826,13 @@ function opUpdateKey(ctx, i, opDef) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
+  // E4 (F5): a protected record may never have its semantic content rewritten
+  // automatically. Only explicit user acceptance confirms such an update.
+  const targetProtected = isProtectedRecord(target)
+  if (targetProtected && semanticChange(target, updates, 'key') && !userAccept) {
+    decision = 'review'
+    addReason(reasons, 'protected-update')
+  }
   if (userAccept) {
     decision = 'accept'
     reasons.length = 0
@@ -799,7 +841,7 @@ function opUpdateKey(ctx, i, opDef) {
   if (target.status === 'active') {
     if (userAccept) {
       finalFields.status = 'active'
-      if (!activeOkNoUser) finalFields.userAccepted = true
+      if (!activeOkNoUser || targetProtected) Object.assign(finalFields, userAcceptedFields(ctx))
     } else if (!activeOkNoUser) {
       finalFields.status = 'candidate'
     } else if (conflictMap.size > 0) {
@@ -822,6 +864,7 @@ function opUpdateKey(ctx, i, opDef) {
     decision,
     reasons,
     targetId: target.id,
+    ...(targetProtected ? { protectedTarget: true } : {}),
     status: decision === 'accept' ? finalStatus : reviewStatus,
     changes: {
       update: {
@@ -829,6 +872,7 @@ function opUpdateKey(ctx, i, opDef) {
         fields: Object.keys(updates),
         derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
         anchorsDropped: anchorDropped,
+        protectedTarget: targetProtected,
       },
       superseded: decision === 'accept' ? [...conflictMap.keys()] : [],
     },
@@ -893,6 +937,7 @@ function opMergeKey(ctx, i, opDef) {
     decision,
     reasons,
     targetId: target.id,
+    ...(protectedFrom.length > 0 || isProtectedRecord(target) ? { protectedTarget: true } : {}),
     status: target.status,
     changes: {
       merge: { target: target.id, from: fromIds, mergedFrom, derivedFrom: extraDerived, tags: mergedTags, anchorsDropped: dropped },
@@ -978,29 +1023,43 @@ function opCreateExperience(ctx, i, opDef) {
   })
   const reasons = []
   let decision = 'accept'
+ // it does waive supersede/anchor reviews when the L3 itself is eligible.
+  // E4/A8: user confirmation can NEVER make an under-evidenced L3 active
+  // (store invariant). Evidence insufficiency alone therefore must not open a
+  // pending review — that created the `nothing-acceptable` dead end. The
+  // candidate is stored directly and flagged `candidateReason`; candidates are
+  // inert (never injected, never evidence).
   if (!eligible) {
-    decision = 'review'
     addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
     if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
   }
   if (gate.blocked.length > 0) {
-    decision = 'review'
+    // Only an eligible L3 can supersede older records, so only then does a
+    // blocked supersede/anchor gate need explicit user confirmation. An
+    // under-evidenced candidate supersedes nothing; keep the reasons for audit.
+    if (eligible) decision = 'review'
     for (const blocked of gate.blocked) addReason(reasons, blocked.reason)
   }
-  // user confirmation cannot make an under-evidenced L3 active (store invariant);
-  // it does waive supersede/anchor reviews when the L3 itself is eligible.
   if (userAccept && eligible) {
     decision = 'accept'
     reasons.length = 0
   }
   const finalStatus = eligible ? 'active' : 'candidate'
   const reviewStatus = eligible && decision === 'review' ? 'candidate' : finalStatus
+  const userAccepted = finalStatus === 'active' && ctx.userAccept === true && decision === 'accept'
   const trust = ev.untrustedOnly ? 'untrusted' : 'standard'
-  const finalRecord = makeRecordWith(finalStatus, trust)
-  const draftRecord = makeRecordWith(reviewStatus, trust)
+  const withAcceptance = (record, accepted, candidate) => {
+    if (accepted) Object.assign(record, userAcceptedFields(ctx))
+    if (candidate) record.candidateReason = ev.untrustedOnly ? 'untrusted-evidence' : 'insufficient-evidence'
+    return record
+  }
+  const finalRecord = withAcceptance(makeRecordWith(finalStatus, trust), userAccepted, !eligible)
+  const draftRecord = withAcceptance(makeRecordWith(reviewStatus, trust), false, !eligible)
 
   const acceptEffects = [{ kind: 'append', collection: 'experiences', record: finalRecord, tmpId }]
-  const supersedeInAccept = decision === 'accept' ? oldRecords : gate.allowed
+  const supersedeInAccept = decision !== 'accept'
+    ? gate.allowed
+    : (finalStatus === 'active' ? oldRecords : [])
   for (const old of supersedeInAccept) {
     acceptEffects.push({ kind: 'set', collection: 'experiences', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
   }
@@ -1020,8 +1079,9 @@ function opCreateExperience(ctx, i, opDef) {
     changes: {
       create: { collection: 'experiences', id: recordId, tmpId, status: finalStatus, contextKey: context.contextKey },
       primaryFamilies: ev.primaryFamilies,
-      superseded: decision === 'accept' ? oldRecords.map((old) => old.id) : gate.allowed.map((old) => old.id),
+      superseded: decision === 'accept' ? supersedeInAccept.map((old) => old.id) : gate.allowed.map((old) => old.id),
       draftStatus: reviewStatus,
+      autoCandidate: finalStatus === 'candidate' && decision === 'accept',
     },
     effects: { accept: acceptEffects, review: decision === 'accept' ? acceptEffects : reviewEffects },
   }
@@ -1071,12 +1131,16 @@ function opUpdateExperience(ctx, i, opDef) {
 
   const reasons = []
   let decision = 'accept'
-  let structural = false
   if (target.status === 'active' && !evidenceOk) {
-    decision = 'review'
-    structural = true
-    addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
-    if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
+    // E4/A8: no user action can activate an under-evidenced L3, and silently
+    // demoting a live record on a model rewrite is unsafe. Reject this op (the
+    // active record stays untouched) instead of opening an un-acceptable review.
+    ctx.warnings.push({
+      code: 'l3-evidence-regression',
+      opIndex: i,
+      message: `ops[${i}] would demote active experience ${target.id}: activation evidence is no longer satisfied`,
+    })
+    return { decision: 'reject', reasons: ['l3-evidence-regression'], targetId: target.id }
   }
   if (dup !== undefined && !userAccept) {
     decision = 'review'
@@ -1087,18 +1151,27 @@ function opUpdateExperience(ctx, i, opDef) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
-  if (userAccept && !structural) {
+  // E4 (F5): protected records may not have their semantic content rewritten
+  // automatically; only explicit user acceptance may accept the review.
+  const targetProtected = isProtectedRecord(target)
+  if (targetProtected && semanticChange(target, updates, 'experience') && !userAccept) {
+    decision = 'review'
+    addReason(reasons, 'protected-update')
+  }
+  if (userAccept) {
     decision = 'accept'
     reasons.length = 0
   }
   const finalFields = { ...updates, derivedFrom, context }
-  if (structural) finalFields.status = 'candidate'
+  const prospectiveStatus = target.status
+  if (userAccept && prospectiveStatus === 'active') Object.assign(finalFields, userAcceptedFields(ctx))
   const effects = [{ kind: 'set', collection: 'experiences', id: target.id, fields: finalFields }]
   const finalStatus = finalFields.status ?? target.status
   return {
     decision,
     reasons,
     targetId: target.id,
+    ...(targetProtected ? { protectedTarget: true } : {}),
     status: finalStatus,
     changes: {
       update: {
@@ -1108,6 +1181,7 @@ function opUpdateExperience(ctx, i, opDef) {
         contextChanged: context.contextKey !== target.context?.contextKey,
         anchorsDropped: anchorDropped,
         duplicateOf: dup?.id,
+        protectedTarget: targetProtected,
       },
     },
     effects: { accept: effects, review: decision === 'accept' ? effects : effects },
@@ -1173,18 +1247,20 @@ function opCreateCapability(ctx, i, opDef) {
   })
   const reasons = []
   let decision = 'accept'
+  const canUserActivate = userAccept && check.structuralOk && !ev.untrustedOnly
   if (!check.structuralOk) {
-    decision = 'review'
+    // E4/A8: no user action can activate a structurally invalid L4, so evidence
+    // insufficiency alone must not open an un-acceptable pending review. The
+    // inert candidate is stored directly and flagged `candidateReason`.
     addReason(reasons, untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence')
   } else if (!autoOk) {
     decision = 'review'
     addReason(reasons, 'l4-no-cross-context')
   }
   if (gate.blocked.length > 0) {
-    decision = 'review'
+    if (check.structuralOk) decision = 'review'
     for (const blocked of gate.blocked) addReason(reasons, blocked.reason)
   }
-  const canUserActivate = userAccept && check.structuralOk && !ev.untrustedOnly
   if (canUserActivate) {
     decision = 'accept'
     reasons.length = 0
@@ -1193,11 +1269,18 @@ function opCreateCapability(ctx, i, opDef) {
   const reviewStatus = decision === 'accept' ? finalStatus : 'candidate'
   const finalUserAccepted = canUserActivate && !autoOk
   const trust = untrusted ? 'untrusted' : 'standard'
-  const finalRecord = makeRecordWith(finalStatus, trust, finalUserAccepted)
-  const draftRecord = makeRecordWith(reviewStatus, trust, false)
+  const withAcceptance = (record, accepted, candidate) => {
+    if (accepted) Object.assign(record, userAcceptedFields(ctx))
+    if (candidate) record.candidateReason = untrusted ? 'untrusted-evidence' : 'insufficient-evidence'
+    return record
+  }
+  const finalRecord = withAcceptance(makeRecordWith(finalStatus, trust, false), finalUserAccepted, !check.structuralOk)
+  const draftRecord = withAcceptance(makeRecordWith(reviewStatus, trust, false), false, !check.structuralOk)
 
   const acceptEffects = [{ kind: 'append', collection: 'capabilities', record: finalRecord, tmpId }]
-  const supersedeInAccept = decision === 'accept' ? oldRecords : gate.allowed
+  const supersedeInAccept = decision !== 'accept'
+    ? gate.allowed
+    : (finalStatus === 'active' ? oldRecords : [])
   for (const old of supersedeInAccept) {
     acceptEffects.push({ kind: 'set', collection: 'experiences', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
   }
@@ -1219,8 +1302,9 @@ function opCreateCapability(ctx, i, opDef) {
         userAccepted: finalUserAccepted || undefined,
         distinctContexts: check.distinctContexts,
         migrated: check.migrated,
+        autoCandidate: finalStatus === 'candidate' && decision === 'accept',
       },
-      superseded: decision === 'accept' ? oldRecords.map((old) => old.id) : gate.allowed.map((old) => old.id),
+      superseded: decision === 'accept' ? supersedeInAccept.map((old) => old.id) : gate.allowed.map((old) => old.id),
       draftStatus: reviewStatus,
     },
     effects: { accept: acceptEffects, review: decision === 'accept' ? acceptEffects : reviewEffects },
@@ -1270,28 +1354,40 @@ function opUpdateCapability(ctx, i, opDef) {
 
   const reasons = []
   let decision = 'accept'
-  let structural = false
   if (target.status === 'active' && !activeOk) {
-    decision = 'review'
-    structural = true
-    addReason(reasons, untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence')
+    // E4/A8: an active L4 whose evidence no longer passes the activation
+    // predicate cannot be fixed by user confirmation, and demoting a live
+    // record on a model rewrite is unsafe. Reject; the record stays as-is.
+    ctx.warnings.push({
+      code: 'l4-evidence-regression',
+      opIndex: i,
+      message: `ops[${i}] would demote active capability ${target.id}: activation evidence is no longer satisfied`,
+    })
+    return { decision: 'reject', reasons: ['l4-evidence-regression'], targetId: target.id }
   }
   const anchorDropped = missingAnchors(joinTextFields(target, L4_TEXT_FIELDS), joinTextFields(updated, L4_TEXT_FIELDS))
   if (anchorDropped.length > 0 && !isNonEmptyString(opDef.reason) && !userAccept) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
-  if (userAccept && !structural) {
+  // E4 (F5): protected records are never rewritten automatically.
+  const targetProtected = isProtectedRecord(target)
+  if (targetProtected && semanticChange(target, updates, 'capability') && !userAccept) {
+    decision = 'review'
+    addReason(reasons, 'protected-update')
+  }
+  if (userAccept) {
     decision = 'accept'
     reasons.length = 0
   }
   const finalFields = { ...updates, derivedFrom, validations }
-  if (structural) finalFields.status = 'candidate'
+  if (userAccept && target.status === 'active') Object.assign(finalFields, userAcceptedFields(ctx))
   const effects = [{ kind: 'set', collection: 'capabilities', id: target.id, fields: finalFields }]
   return {
     decision,
     reasons,
     targetId: target.id,
+    ...(targetProtected ? { protectedTarget: true } : {}),
     status: finalFields.status ?? target.status,
     changes: {
       update: {
@@ -1300,6 +1396,7 @@ function opUpdateCapability(ctx, i, opDef) {
         derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
         validationsAdded: 0,
         anchorsDropped: anchorDropped,
+        protectedTarget: targetProtected,
       },
     },
     effects: { accept: effects, review: effects },
@@ -1362,7 +1459,6 @@ function opTransition(ctx, i, opDef, layer) {
   let acceptStatus = to
   let draftStatus = to
   let acceptUserAccepted = false
-  let unacceptable = false
   if (to === 'active' && target.status !== 'active') {
     if (layer === 'key') {
       const ev = keyEvidence(ctx.store, target)
@@ -1384,12 +1480,16 @@ function opTransition(ctx, i, opDef, layer) {
       const ev = l3Evidence(ctx.store, target)
       const ok = (target.derivedFrom?.length ?? 0) >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
       if (!ok) {
-        unacceptable = true
-        decision = 'review'
-        addReason(reasons, ev.untrustedOnly ? 'untrusted-evidence' : 'low-confidence')
-        if (ev.inactiveDerivedIds.length > 0) addReason(reasons, 'l3-inactive-source')
-        acceptStatus = target.status
-        draftStatus = target.status
+        // E4/A8: no user action can activate an under-evidenced L3, so this is
+        // a rejected op (clear audit) instead of an un-acceptable pending review.
+        const rejectReasons = [ev.untrustedOnly ? 'untrusted-evidence' : 'insufficient-evidence']
+        if (ev.inactiveDerivedIds.length > 0) rejectReasons.push('l3-inactive-source')
+        ctx.warnings.push({
+          code: 'insufficient-evidence',
+          opIndex: i,
+          message: `ops[${i}] cannot activate experience ${target.id}: ${rejectReasons.join(', ')}`,
+        })
+        return { decision: 'reject', reasons: rejectReasons, targetId: target.id }
       }
     } else if (layer === 'capability') {
       const check = checkCapabilityEvidence(ctx.store, target)
@@ -1397,11 +1497,14 @@ function opTransition(ctx, i, opDef, layer) {
       const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
       const structuralOk = check.structuralOk && !ev.untrustedOnly
       if (!structuralOk) {
-        unacceptable = true
-        decision = 'review'
-        addReason(reasons, untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence')
-        acceptStatus = target.status
-        draftStatus = target.status
+        // E4/A8: structurally invalid L4 activation cannot be user-accepted.
+        const rejectReasons = [untrusted ? 'untrusted-evidence' : 'l4-insufficient-evidence']
+        ctx.warnings.push({
+          code: 'l4-insufficient-evidence',
+          opIndex: i,
+          message: `ops[${i}] cannot activate capability ${target.id}: ${rejectReasons.join(', ')}`,
+        })
+        return { decision: 'reject', reasons: rejectReasons, targetId: target.id }
       } else if (!check.ok) {
         if (userAccept) {
           acceptUserAccepted = true
@@ -1414,13 +1517,18 @@ function opTransition(ctx, i, opDef, layer) {
       }
     }
   }
-  if (userAccept && !unacceptable) {
+  if (userAccept) {
     decision = 'accept'
     reasons.length = 0
   }
   const acceptFields = { status: acceptStatus }
   if (acceptStatus === 'superseded') acceptFields.supersededBy = opDef.by
   if (acceptUserAccepted && acceptStatus === 'active') acceptFields.userAccepted = true
+  // E4: accepting a transition to active is an explicit user acceptance and is
+  // persisted on every layer so `isProtectedRecord` keeps protecting it.
+  if (ctx.userAccept === true && acceptStatus === 'active' && target.status !== 'active') {
+    Object.assign(acceptFields, userAcceptedFields(ctx))
+  }
   const draftFields = { status: draftStatus }
   if (draftStatus === 'superseded') draftFields.supersededBy = opDef.by
   const acceptEffects = [{ kind: 'set', collection, id: target.id, fields: acceptFields }]
@@ -1429,11 +1537,13 @@ function opTransition(ctx, i, opDef, layer) {
     decision,
     reasons,
     targetId: target.id,
+    ...(protectedRec ? { protectedTarget: true } : {}),
     status: decision === 'accept' ? acceptStatus : draftStatus,
     changes: {
       transition: { id: target.id, layer, from: target.status, to: acceptStatus, supersededBy: opDef.by },
       reviewTo: draftStatus,
       reason,
+      protectedTarget: protectedRec,
     },
     effects: { accept: acceptEffects, review: decision === 'accept' ? acceptEffects : reviewEffects },
   }
@@ -1454,6 +1564,7 @@ function opFlagReview(ctx, i, opDef) {
     decision: 'review',
     reasons: ['flagged-for-review'],
     targetId: opDef.id,
+    ...(isProtectedRecord(target) ? { protectedTarget: true } : {}),
     status: target.status,
     changes: { flagReview: { id: opDef.id, layer: opDef.layer, reason: opDef.reason.trim() } },
     effects: { accept: [], review: [] },
@@ -1644,6 +1755,7 @@ export function validateDreamPatch({
         decision: 'reject',
         reasons: codes,
         ...(result?.tmpId !== undefined ? { tmpId: result.tmpId } : {}),
+        ...(result?.protectedTarget === true ? { protectedTarget: true } : {}),
         ...(result?.changes !== undefined ? { changes: result.changes } : {}),
         effects: { accept: [], review: [] },
       })
@@ -1657,6 +1769,7 @@ export function validateDreamPatch({
       decision: result.decision,
       reasons: [...(result.reasons ?? [])],
       ...(result.targetId !== undefined ? { targetId: result.targetId } : {}),
+      ...(result.protectedTarget === true ? { protectedTarget: true } : {}),
       ...(result.tmpId !== undefined ? { tmpId: result.tmpId } : {}),
       ...(result.status !== undefined ? { status: result.status } : {}),
       changes: result.changes ?? null,

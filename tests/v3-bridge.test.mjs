@@ -1159,6 +1159,43 @@ test('v3 bridge: overview/dreams/review surface real queue artifacts, pending re
     assert(bad.json.message.includes('复核已过期') && bad.json.message.includes('修订 1') && bad.json.message.includes('修订 2'), `unexpected message: ${bad.json.message}`)
     env.runtime.acceptProposal = originalAccept
 
+    // E4: an un-acceptable review is surfaced with per-op acceptability and a
+    // clear, non-generic error message (no `nothing-acceptable` dead end).
+    const { writeReview } = await import('../src/dream/queue.js')
+    const currentReview = review2.json.artifact.review
+    await writeReview(env.config.root, dreamId, {
+      ...currentReview,
+      acceptableOpIndexes: [],
+      notAcceptableOpIndexes: [0],
+    })
+    const unacceptableView = await env.call({ view: 'review', params: { id: dreamId } })
+    assertEqual(unacceptableView.json.acceptableOpIndexes, [])
+    assertEqual(unacceptableView.json.notAcceptableOpIndexes, [0])
+    const unacceptabledreams = await env.call({ view: 'dreams' })
+    assertEqual(unacceptabledreams.json.pendingReviews[0].acceptableOpCount, 0)
+    assertEqual(unacceptabledreams.json.pendingReviews[0].notAcceptableOpIndexes, [0])
+    env.runtime.acceptProposal = async () => ({
+      ok: false,
+      status: 'error',
+      unacceptableOpIndexes: [0],
+      errors: [{ code: 'insufficient-evidence', message: '证据不足，不可激活', unacceptableOpIndexes: [0] }],
+    })
+    bad = await env.call({ method: 'POST', action: 'review.accept', body: { id: dreamId } })
+    assertEqual(bad.status, 200)
+    assertEqual(bad.json.ok, false)
+    assertEqual(bad.json.code, 'insufficient-evidence')
+    assert(bad.json.message.includes('证据不足，不可激活'), `unexpected message: ${bad.json.message}`)
+    assertEqual(bad.json.unacceptableOpIndexes, [0], 'the error keeps the per-op indexes')
+    env.runtime.acceptProposal = async () => ({
+      ok: false, status: 'error', errors: [{ code: 'unacceptable-op-indexes', message: 'ops not acceptable' }],
+    })
+    bad = await env.call({ method: 'POST', action: 'review.accept', body: { id: dreamId } })
+    assertEqual(bad.json.code, 'unacceptable-op-indexes')
+    assert(bad.json.message.includes('不可接受'), `unexpected message: ${bad.json.message}`)
+    env.runtime.acceptProposal = originalAccept
+    // Restore the pending review shape for the remaining assertions.
+    await writeReview(env.config.root, dreamId, { ...currentReview, acceptableOpIndexes: [0], notAcceptableOpIndexes: [] })
+
     // invalid / traversal dream ids are never read from disk
     let r = await env.call({ view: 'review', params: { id: '../coordination.db' } })
     assertEqual(r.status, 404)

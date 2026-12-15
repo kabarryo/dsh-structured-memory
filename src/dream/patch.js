@@ -45,8 +45,13 @@ export const OP_FIELDS = Object.freeze({
     required: ['tmpId', 'statement', 'kind', 'derivedFrom'],
     optional: [
       'title', 'scope', 'tags', 'subjectKey', 'profileSection', 'importance',
-      'pin', 'supersedes', 'contradicts', 'reason',
+      'supersedes', 'contradicts', 'reason',
     ],
+    // `pin` is an operator/UI capability. It is recognized here only so a model
+    // op that carries it is rejected as that single op (visible audit) instead
+    // of failing the whole patch on an unknown field. A pinned record can never
+    // be created by a dream model op.
+    notWritable: ['pin'],
     derivedFromLayer: 'detail',
   },
   update_key: {
@@ -504,10 +509,12 @@ export function validatePatchShape(patch, { stage, baseRevision } = {}) {
       continue
     }
     const spec = OP_FIELDS[name]
+    const notWritable = Array.isArray(spec.notWritable) ? spec.notWritable : []
+    const knownField = (key) => spec.required.includes(key) || spec.optional.includes(key) || notWritable.includes(key)
 
     for (const key of Object.keys(op)) {
       if (key === 'op') continue
-      if (!spec.required.includes(key) && !spec.optional.includes(key)) {
+      if (!knownField(key)) {
         pushError(errors, 'unknown-field', `${at}.${key} is not a field of ${name}`, { opIndex: i, path: `${at}.${key}` })
       }
     }
@@ -522,7 +529,7 @@ export function validatePatchShape(patch, { stage, baseRevision } = {}) {
     for (const key of Object.keys(op)) {
       if (key === 'op') continue
       if (op[key] === undefined || op[key] === null) continue
-      if (!spec.required.includes(key) && !spec.optional.includes(key)) continue
+      if (!knownField(key)) continue
       validateOpField(name, key, op[key], i, errors)
     }
     // domain-specific required-field interactions

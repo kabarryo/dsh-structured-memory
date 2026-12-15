@@ -11,8 +11,10 @@
  * ops via repository.commit(baseRevision) → persist artifacts + review/job.
  * Review ops never mutate the store; they become a pending proposal whose
  * baseRevision is the revision AFTER auto-applied ops. `conservative` stops
- * at the first pending stage; `balanced`/`autonomous` continue with what was
- * applied. A cycle never enqueues another cycle.
+ * at the first pending stage; `balanced`/`autonomous` also stop there (E5
+ * pending barrier): a pending review must stay based on the current revision,
+ * and letting a downstream stage commit would immediately make it stale. A
+ * cycle never enqueues another cycle.
  *
  * Model access: `createModelClient(llm)` adapts the host `llm.stream()` API via
  * the host BlockAssembler (lazily imported). Unit tests inject a plain
@@ -42,6 +44,7 @@ import {
   writeReview,
   jobArtifactOf,
   selectStageInputs,
+  listPendingReviews,
 } from './queue.js'
 
 const MAX_PROMPT_SHRINK_STEPS = 12
@@ -353,7 +356,164 @@ function makeBaseArtifact({ dreamId, stage, baseRevision, at, selection, stageIn
   }
 }
 
-function advanceCursor(cursor, { stage, selection, revision, at }) {
+const STAGE_INPUT_FIELD = Object.freeze({
+  integrate: 'newDetails',
+  distill: 'newKeys',
+  generalize: 'newExperiences',
+})
+const STAGE_CURSOR_KEY = Object.freeze({
+  integrate: 'processedDetailIds',
+  distill: 'processedKeyIds',
+  generalize: 'processedExperienceIds',
+})
+const CURSOR_LIMIT = 20000
+
+/**
+ * E5: the selection-input ids an op consumes. Create/update ops cite their
+ * evidence layer through `derivedFrom`; ops without it (or transitions) fall
+ * back to "no selection input".
+ */
+function deriveOpInputIds(opDef) {
+  const ids = []
+  if (Array.isArray(opDef?.derivedFrom)) {
+    for (const id of opDef.derivedFrom) if (typeof id === 'string' && id.length > 0) ids.push(id)
+  }
+  return [...new Set(ids)]
+}
+
+/** `{opInputs: {opIndex: [inputId]}, inputIds: [inputId]}` for review ops. */
+function buildOpInputMap(ops) {
+  const opInputs = {}
+  const inputIds = []
+  for (const entry of ops ?? []) {
+    const index = entry?.index ?? entry?.opIndex
+    if (!Number.isInteger(index)) continue
+    const ids = deriveOpInputIds(entry.opDef)
+    opInputs[String(index)] = ids
+    for (const id of ids) if (!inputIds.includes(id)) inputIds.push(id)
+  }
+  return { opInputs, inputIds }
+}
+
+/**
+ * Ids of selection inputs that already back an unresolved review of each
+ * stage. They stay unprocessed (cursor retention) and must not be re-proposed
+ * into a second pending review.
+ */
+function heldInputIdsByStage(root) {
+  const held = { integrate: new Set(), distill: new Set(), generalize: new Set() }
+  let reviews = []
+  try { reviews = listPendingReviews(root) } catch { reviews = [] }
+  for (const item of reviews) {
+    const stage = item?.stage
+    if (stage === undefined || stage === null || held[stage] === undefined) continue
+    const review = item.review ?? {}
+    const ids = []
+    if (Array.isArray(review.inputIds)) ids.push(...review.inputIds)
+    const opInputs = review.opInputs
+    if (opInputs !== null && typeof opInputs === 'object') {
+      for (const value of Object.values(opInputs)) if (Array.isArray(value)) ids.push(...value)
+    }
+    for (const id of ids) if (typeof id === 'string' && id.length > 0) held[stage].add(id)
+  }
+  return held
+}
+
+/** Drop selection inputs already held by an unresolved review of this stage. */
+function dropHeldInputs(selection, stage, held) {
+  const field = STAGE_INPUT_FIELD[stage]
+  if (field === undefined || held.size === 0) return selection
+  const list = Array.isArray(selection[field]) ? selection[field] : []
+  const kept = list.filter((item) => !held.has(item.id))
+  if (kept.length === list.length) return selection
+  const next = { ...selection, [field]: kept }
+  next.counts = {
+    ...(selection.counts ?? {}),
+    details: field === 'newDetails' ? kept.length : (selection.counts?.details ?? 0),
+    keys: field === 'newKeys' ? kept.length : (selection.counts?.keys ?? 0),
+    experiences: field === 'newExperiences' ? kept.length : (selection.counts?.experiences ?? 0),
+  }
+  if (kept.length === 0) {
+    next.none = true
+    next.reason = 'inputs-awaiting-review'
+  }
+  return next
+}
+
+/**
+ * E4/E5: which pending ops would actually be applied by an explicit user
+ * acceptance. Re-validating ONLY the pending ops with `userAccept:true` is the
+ * same computation `acceptProposal` performs, so the review artifact and the
+ * planner agree. Returns null when the analysis cannot run (caller falls back
+ * to "all pending ops look acceptable").
+ */
+function analyzePendingAcceptability({ store, revision, patch, stage, config, opIndexes, now, dreamId }) {
+  const indexes = Array.isArray(opIndexes) ? [...new Set(opIndexes)].sort((a, b) => a - b) : []
+  if (indexes.length === 0) return { acceptableOpIndexes: [], notAcceptableOpIndexes: [] }
+  try {
+    const revalidated = validateDreamPatch({
+      store,
+      revision,
+      patch: { ...patch, baseRevision: revision },
+      stage,
+      config,
+      now,
+      userAccept: true,
+      opIndexes: indexes,
+      dreamId,
+    })
+    if (revalidated === null || revalidated === undefined || revalidated.ok !== true) return null
+    const acceptable = []
+    for (const entry of revalidated.ops ?? []) if (entry?.decision === 'accept') acceptable.push(entry.index)
+    const acceptableOpIndexes = [...new Set(acceptable)].sort((a, b) => a - b)
+    return {
+      acceptableOpIndexes,
+      notAcceptableOpIndexes: indexes.filter((index) => !acceptableOpIndexes.includes(index)),
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Union of the review-recorded inputs for the given op indexes. */
+function inputsForOps(review, opIndexes) {
+  const ids = []
+  const opInputs = review?.opInputs
+  for (const index of opIndexes ?? []) {
+    const list = opInputs !== null && typeof opInputs === 'object' ? opInputs[String(index)] : null
+    if (Array.isArray(list)) for (const id of list) if (typeof id === 'string' && !ids.includes(id)) ids.push(id)
+  }
+  return ids
+}
+
+/**
+ * Mark selection inputs as processed (E5). Called after a successful accept or
+ * an explicit non-stale rejection so the same evidence is not proposed again.
+ * Best effort: a lost cursor write only re-proposes identical content, which
+ * the deterministic validator dedupes.
+ */
+function markStageInputsProcessed(coordination, stage, inputIds, revision, at) {
+  const cursorKey = STAGE_CURSOR_KEY[stage]
+  if (cursorKey === undefined || !Array.isArray(inputIds) || inputIds.length === 0) return false
+  try {
+    const cursor = coordination.getDreamCursor()
+    const next = { ...cursor }
+    const set = new Set(Array.isArray(cursor[cursorKey]) ? cursor[cursorKey] : [])
+    for (const id of inputIds) if (typeof id === 'string' && id.length > 0) set.add(id)
+    let list = [...set]
+    if (list.length > CURSOR_LIMIT) list = list.slice(-CURSOR_LIMIT)
+    next[cursorKey] = list
+    next.revision = Number(revision) || Number(cursor.revision) || 0
+    next.at = at
+    coordination.setDreamCursor(next)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function advanceCursor(cursor, { stage, selection, revision, at, holdIds = null }) {
+  const hold = holdIds === null || holdIds === undefined ? null : new Set(holdIds)
   const next = {
     processedDetailIds: [...(cursor?.processedDetailIds ?? [])],
     processedKeyIds: [...(cursor?.processedKeyIds ?? [])],
@@ -363,15 +523,18 @@ function advanceCursor(cursor, { stage, selection, revision, at }) {
   }
   const add = (list, ids) => {
     const set = new Set(list)
-    for (const id of ids) if (typeof id === 'string' && id.length > 0) set.add(id)
+    for (const id of ids) {
+      if (typeof id !== 'string' || id.length === 0) continue
+      if (hold !== null && hold.has(id)) continue
+      set.add(id)
+    }
     return [...set]
   }
   if (stage === 'integrate') next.processedDetailIds = add(next.processedDetailIds, selection.newDetails.map((detail) => detail.id))
   else if (stage === 'distill') next.processedKeyIds = add(next.processedKeyIds, selection.newKeys.map((key) => key.id))
   else if (stage === 'generalize') next.processedExperienceIds = add(next.processedExperienceIds, selection.newExperiences.map((experience) => experience.id))
-  const LIMIT = 20000
   for (const key of ['processedDetailIds', 'processedKeyIds', 'processedExperienceIds']) {
-    if (next[key].length > LIMIT) next[key] = next[key].slice(-LIMIT)
+    if (next[key].length > CURSOR_LIMIT) next[key] = next[key].slice(-CURSOR_LIMIT)
   }
   return next
 }
@@ -617,6 +780,21 @@ export async function runDreamCycle({
       if (selection.none) {
         stageResults.push({ stage, status: 'skipped', reason: selection.reason })
         return { outcome: 'skipped' }
+      }
+      // E5: inputs that already back an unresolved review stay unprocessed and
+      // must not be re-proposed into a second pending review.
+      const heldInputs = heldInputIdsByStage(root)[stage]
+      if (heldInputs !== undefined && heldInputs.size > 0) {
+        selection = dropHeldInputs(selection, stage, heldInputs)
+        if (selection.none) {
+          stageResults.push({
+            stage,
+            status: 'skipped',
+            reason: selection.reason ?? 'inputs-awaiting-review',
+            heldInputIds: [...heldInputs],
+          })
+          return { outcome: 'skipped' }
+        }
       }
 
       // Re-check the daily budget before each model call: earlier stages in
@@ -981,6 +1159,29 @@ export async function runDreamCycle({
         const rejectedOpIndexes = ops.filter((op) => op?.decision === 'reject').map((op) => op.index)
         const autoAcceptedOpIndexes = ops.filter((op) => op?.decision === 'accept').map((op) => op.index)
         const summaryText = typeof patch.summary === 'string' ? patch.summary : ''
+        // E5: remember which selection inputs each pending op consumes. Inputs
+        // referenced by a pending op stay unprocessed until the user resolves
+        // them; auto-applied/unreferenced inputs advance now.
+        const pendingOps = ops.filter((op) => op?.decision === 'review')
+        const { opInputs, inputIds: pendingInputIds } = buildOpInputMap(pendingOps)
+        // E4: only ops that an explicit user acceptance would actually apply may
+        // be offered for acceptance (an un-acceptable review must say so and
+        // must not gate the auto scheduler forever).
+        const postCommitStore = applied !== null && applied !== undefined ? applied.store : store
+        const acceptability = pendingOpIndexes.length > 0
+          ? analyzePendingAcceptability({
+              store: postCommitStore,
+              revision: commitRevision,
+              patch,
+              stage,
+              config,
+              opIndexes: pendingOpIndexes,
+              now: at,
+              dreamId,
+            })
+          : { acceptableOpIndexes: [], notAcceptableOpIndexes: [] }
+        const acceptableOpIndexes = acceptability === null ? [...pendingOpIndexes] : acceptability.acceptableOpIndexes
+        const notAcceptableOpIndexes = acceptability === null ? [] : acceptability.notAcceptableOpIndexes
         const reviewStatus = pendingOpIndexes.length > 0
           ? 'pending'
           : (autoAcceptedOpIndexes.length > 0 ? 'applied' : 'none')
@@ -1003,6 +1204,10 @@ export async function runDreamCycle({
           acceptedRevision: null,
           acceptedAt: null,
           acceptedByUserOpIndexes: [],
+          acceptableOpIndexes,
+          notAcceptableOpIndexes,
+          inputIds: pendingInputIds,
+          opInputs,
           rejectedAt: null,
           rejectReason: null,
           appliedRevisions: changed ? [commitRevision] : [],
@@ -1067,16 +1272,20 @@ export async function runDreamCycle({
         })
 
         // Mark inputs processed on BOTH applied and pending: the same evidence
-        // must not be re-proposed. Pending keys/experiences are NOT marked in
-        // the downstream cursor until the next stage actually consumes them.
+        // must not be re-proposed. Pending op inputs are the exception: they
+        // stay unprocessed until the review is accepted/rejected (E5).
         try {
-          coordination.setDreamCursor(advanceCursor(cursor, { stage, selection, revision: commitRevision, at }))
+          coordination.setDreamCursor(advanceCursor(cursor, {
+            stage, selection, revision: commitRevision, at, holdIds: pendingInputIds,
+          }))
         } catch { /* next run may re-propose; deterministic validator dedupes */ }
 
         stageResults.push({
           stage, status: stageStatus, dreamId, revision: commitRevision,
           usage: { ...stageUsage }, pendingOpIndexes,
           appliedOpIndexes: appliedIndexes, changed,
+          acceptableOpIndexes,
+          ...(pendingInputIds.length > 0 ? { pendingInputIds } : {}),
           ...(forgottenOnlyRejection ? { rejectedBySuppression: true } : {}),
         })
         if (pendingOpIndexes.length > 0) pending.push(dreamId)
@@ -1108,8 +1317,11 @@ export async function runDreamCycle({
         pausedByBudget = true
         break
       }
-      if (result.outcome === 'awaiting_review' && config.autoMode === 'conservative') {
-        // conservative: stop at the FIRST pending stage, waiting for the user.
+      if (result.outcome === 'awaiting_review') {
+        // E5 pending barrier: every auto mode stops at the FIRST pending stage.
+        // A downstream stage commit would immediately make the pending review
+        // stale (and its inputs were already held by the cursor), so the user
+        // must resolve it before the chain continues.
         break
       }
     }
@@ -1160,6 +1372,7 @@ export async function runDreamCycle({
       stages: stageResults,
       appliedRevisions,
       pending,
+      awaitingReview: pending.length > 0,
       usage: { ...totalUsage },
       revision: finalRevision,
       ...(errorMessage !== null ? { error: errorMessage } : {}),
@@ -1267,6 +1480,7 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
   // userAccept: those ops are rejected and removed from the pending set.
   const blockedBySuppression = []
   const acceptable = []
+  const unacceptableReasons = new Map()
   for (const entry of validation.ops ?? []) {
     const forgottenReason = (entry?.reasons ?? []).some((reason) => FORGOTTEN_ERROR_CODES.has(reason))
     if (entry?.decision === 'reject' && forgottenReason) {
@@ -1274,7 +1488,14 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
       blockedBySuppression.push(entry.index)
       continue
     }
-    if (entry?.decision !== 'accept') continue
+    if (entry?.decision !== 'accept') {
+      // E4: still review after explicit acceptance. Record the per-op reasons so
+      // the caller can return a precise error instead of `nothing-acceptable`.
+      if (Number.isInteger(entry?.index)) {
+        unacceptableReasons.set(entry.index, [...new Set(entry.reasons ?? [])])
+      }
+      continue
+    }
     if (opTouchesForgotten(current.store, entry.opDef)) {
       entry.decision = 'reject'
       entry.reasons = [...new Set([...(Array.isArray(entry.reasons) ? entry.reasons : []), 'suppressed'])]
@@ -1325,13 +1546,52 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
         })
       } catch { /* best effort */ }
     }
+    // No op in this request can be applied even with explicit user acceptance.
+    // Report per-op reasons (E4) and mark the review as fully non-acceptable so
+    // the UI does not offer accept and the auto scheduler is not blocked.
+    const blockedSet = new Set(blockedBySuppression)
+    const unacceptableOpIndexes = requested.filter((index) => !blockedSet.has(index))
     const reasons = (validation.review ?? []).map((item) => ({ opIndex: item.opIndex, reasons: item.reasons ?? [] }))
+    const reasonCodes = new Set()
+    for (const list of unacceptableReasons.values()) for (const reason of list) reasonCodes.add(reason)
+    const EVIDENCE_CODES = new Set([
+      'insufficient-evidence', 'low-confidence', 'l4-insufficient-evidence',
+      'l3-inactive-source', 'l3-evidence-regression', 'l4-evidence-regression',
+      'untrusted-evidence', 'checkpoint-only-evidence', 'primary-evidence-not-supporting',
+    ])
+    const code = blockedBySuppression.length > 0
+      ? 'suppressed'
+      : ([...reasonCodes].some((reason) => EVIDENCE_CODES.has(reason)) ? 'insufficient-evidence' : 'unacceptable-op-indexes')
+    if (blockedBySuppression.length === 0) {
+      try {
+        await writeReview(repo.root, dreamId, {
+          ...review,
+          acceptableOpIndexes: [],
+          notAcceptableOpIndexes: pending,
+          lastAcceptAttempt: {
+            at,
+            requestedOpIndexes: requested,
+            acceptableOpIndexes: [],
+            notAcceptableOpIndexes: unacceptableOpIndexes,
+            reasons,
+            revision: currentRev,
+          },
+          updatedAt: at,
+        })
+      } catch { /* review write is best effort; the error below is authoritative */ }
+    }
     return {
       ok: false, status: 'error',
+      unacceptableOpIndexes,
       errors: [{
-        code: blockedBySuppression.length > 0 ? 'suppressed' : 'nothing-acceptable',
-        message: blockedBySuppression.length > 0 ? 'selected ops would revive forgotten content' : 'selected ops remain review-only',
+        code,
+        message: blockedBySuppression.length > 0
+          ? 'selected ops would revive forgotten content'
+          : (code === 'insufficient-evidence'
+            ? `证据不足，不可激活：所选 ops 在用户确认下仍无法应用（${[...reasonCodes].join(', ') || 'no reason'}）`
+            : `所选的 ops 不可接受（${[...reasonCodes].join(', ') || 'no reason'}）；只能拒绝或关闭这条复核`),
         blockedOpIndexes: blockedBySuppression,
+        unacceptableOpIndexes,
         review: reasons,
       }],
     }
@@ -1378,10 +1638,33 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
     }
   }
 
+  // E5: accepted ops consumed their selection inputs; mark them processed so
+  // they are not re-proposed. Remaining pending ops keep theirs unprocessed.
+  markStageInputsProcessed(repo.coordination, stage, inputsForOps(review, appliedIndexes), revision, at)
+
   const appliedSet = new Set(appliedIndexes)
   const blockedSet = new Set(blockedBySuppression)
   const remaining = pending.filter((index) => !appliedSet.has(index) && !blockedSet.has(index))
   const nextStatus = remaining.length > 0 ? 'partial' : 'accepted'
+  // Recompute which remaining ops an explicit acceptance could still apply.
+  const remainingAcceptability = remaining.length > 0
+    ? analyzePendingAcceptability({
+        store: applied.store,
+        revision,
+        patch,
+        stage,
+        config,
+        opIndexes: remaining,
+        now: at,
+        dreamId,
+      })
+    : { acceptableOpIndexes: [], notAcceptableOpIndexes: [] }
+  const remainingOpInputs = {}
+  for (const index of remaining) {
+    const list = review.opInputs !== null && typeof review.opInputs === 'object' ? review.opInputs[String(index)] : null
+    if (Array.isArray(list)) remainingOpInputs[String(index)] = list
+  }
+  const remainingInputIds = remaining.flatMap((index) => remainingOpInputs[String(index)] ?? [])
   const prevUserAccepted = Array.isArray(review.acceptedByUserOpIndexes) ? review.acceptedByUserOpIndexes : []
   const ops = (Array.isArray(review.ops) ? review.ops : []).map((op) => {
     if (appliedSet.has(op?.index)) return { ...op, decision: 'accept', acceptedByUser: true, acceptedAt: at }
@@ -1405,6 +1688,10 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
     acceptedRevision: revision,
     acceptedAt: at,
     updatedAt: at,
+    acceptableOpIndexes: remainingAcceptability === null ? [...remaining] : remainingAcceptability.acceptableOpIndexes,
+    notAcceptableOpIndexes: remainingAcceptability === null ? [] : remainingAcceptability.notAcceptableOpIndexes,
+    opInputs: remainingOpInputs,
+    inputIds: [...new Set(remainingInputIds)],
     lastAccept: {
       at,
       requestedOpIndexes: requested,
@@ -1463,6 +1750,14 @@ export async function rejectProposal({ repo, dreamId, reason = '', now = Date.no
   if (review.status !== 'pending' && review.status !== 'partial') {
     return { ok: false, status: 'error', errors: [`review-not-pending:${review.status}`] }
   }
+  // E5: a stale review was based on a revision that no longer exists. Its
+  // inputs were never marked processed, so rejecting it makes the next dream
+  // re-propose them against the current store instead of losing them.
+  let currentRevision = null
+  try { currentRevision = await repo.currentRevision() } catch { currentRevision = null }
+  const baseRevision = Number(review.baseRevision)
+  const stale = Number.isFinite(baseRevision) && currentRevision !== null &&
+    Number(currentRevision) !== baseRevision
   const pending = Array.isArray(review.pendingOpIndexes)
     ? review.pendingOpIndexes
     : ((review.ops ?? []).filter((op) => op?.decision === 'review').map((op) => op.index))
@@ -1480,9 +1775,17 @@ export async function rejectProposal({ repo, dreamId, reason = '', now = Date.no
     rejectedOpIndexes: [...new Set([...(review.rejectedOpIndexes ?? []), ...pending])],
     rejectedAt: at,
     rejectReason: String(reason ?? ''),
+    staleAtReject: stale,
+    inputsRetained: stale,
     updatedAt: at,
   }
   await writeReview(repo.root, dreamId, nextReview)
+  const stage = review.stage ?? artifacts.patch?.stage ?? artifacts.job?.stage ?? null
+  const retainedInputs = inputsForOps(review, pending)
+  if (!stale) {
+    // Explicit rejection of a current proposal consumes its inputs.
+    markStageInputsProcessed(repo.coordination, stage, retainedInputs, currentRevision, at)
+  }
   try {
     const row = repo.coordination.getJob(dreamId)
     if (row !== null && row !== undefined) {
@@ -1499,7 +1802,13 @@ export async function rejectProposal({ repo, dreamId, reason = '', now = Date.no
     }
     await writeDreamArtifacts({ root: repo.root, id: dreamId, job: jobArtifact })
   } catch { /* best effort */ }
-  return { ok: true, status: 'rejected' }
+  return {
+    ok: true,
+    status: 'rejected',
+    stale,
+    inputsRetained: stale,
+    ...(retainedInputs.length > 0 ? { inputIds: retainedInputs } : {}),
+  }
 }
 
 /**

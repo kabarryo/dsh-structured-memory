@@ -91,18 +91,36 @@ export function formatReviewArtifact(artifact, id = null) {
   const patch = artifact.patch ?? {}
   const validation = artifact.validation ?? {}
   const ops = Array.isArray(patch.ops) ? patch.ops : []
+  const verdicts = {}
+  if (Array.isArray(validation.ops)) for (const entry of validation.ops) if (Number.isInteger(entry?.index)) verdicts[entry.index] = entry
+  const pendingIndexes = Array.isArray(review.pendingOpIndexes)
+    ? review.pendingOpIndexes
+    : Object.values(verdicts).filter((entry) => entry?.decision === 'review').map((entry) => entry.index)
+  const acceptableOpIndexes = Array.isArray(review.acceptableOpIndexes)
+    ? review.acceptableOpIndexes
+    : pendingIndexes
+  const acceptableSet = new Set(acceptableOpIndexes)
+  const pendingSet = new Set(pendingIndexes)
+  const pending = review.status === 'pending' || review.status === 'partial'
   const lines = [
     `梦境 ${id ?? artifact.id ?? '?'} · 阶段 ${patch.stage ?? validation.stage ?? '?'} · 状态 ${review.status ?? 'pending'}`,
     `baseRevision：${review.baseRevision ?? patch.baseRevision ?? '?'} · 模型：${patch.model ?? validation.model ?? '—'}${patch.usage ? ` · usage ${JSON.stringify(patch.usage)}` : ''}`,
     `理由：${patch.summary ?? '（无）'}`,
     `待复核 ops（${ops.length} 条）：`,
   ]
+  if (pending) {
+    lines.push(`可接受 ${acceptableOpIndexes.length} 项 · 不可接受 ${pendingIndexes.length - acceptableOpIndexes.length} 项（不可接受 = 用户确认也无法应用；只能拒绝/关闭）`)
+  }
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i]
-    const verdict = Array.isArray(validation.ops) ? validation.ops[i] : undefined
+    const verdict = verdicts[i]
     const label = op.tmpId ?? op.id ?? op.target ?? ''
     const why = verdict && Array.isArray(verdict.reasons) && verdict.reasons.length > 0 ? ` · ${verdict.reasons.join(',')}` : ''
-    lines.push(`  [${i}] ${op.op} ${label}${why}`)
+    const flags = []
+    if (pending && pendingSet.has(i)) flags.push(acceptableSet.has(i) ? '可接受' : '不可接受（证据不足，不可激活）')
+    if (verdict?.protectedTarget === true) flags.push('受保护记录')
+    const flagText = flags.length > 0 ? ` · ${flags.join(' · ')}` : ''
+    lines.push(`  [${i}] ${op.op} ${label}${why}${flagText}`)
     const detail = op.statement ?? op.principle ?? op.insight ?? op.to ?? ''
     if (detail) lines.push(`      ${String(detail).replace(/\s+/g, ' ').slice(0, 220)}`)
   }
@@ -195,9 +213,17 @@ export function createCommandHandlers(runtime) {
           opIndexes = parsed
         }
         const result = await runtime.acceptProposal({ dreamId: id, opIndexes })
+        const firstError = Array.isArray(result.errors) ? result.errors[0] : result.errors
+        const errorCode = firstError !== null && typeof firstError === 'object' ? firstError.code : null
+        const errorText = firstError !== null && typeof firstError === 'object'
+          ? (firstError.message || firstError.code)
+          : (firstError === undefined || firstError === null ? '' : String(firstError))
+        const header = errorCode === 'insufficient-evidence'
+          ? `证据不足，不可激活：`
+          : (errorCode === 'unacceptable-op-indexes' ? `所选 ops 不可接受：` : '')
         const text = result.ok === true
           ? `已接受梦境 ${id}${result.status === 'partial' ? '（部分 ops）' : ''}，生成修订 ${result.revision}。可运行 /dream now 继续下游阶段。`
-          : `未能接受梦境 ${id}：${result.status}${result.message ? ` · ${result.message}` : ''}${result.errors ? ` · ${JSON.stringify(result.errors).slice(0, 400)}` : ''}`
+          : `未能接受梦境 ${id}：${header}${result.status}${result.message ? ` · ${result.message}` : ''}${errorText ? ` · ${errorText}` : ''}`
         return { kind: result.ok === true ? 'success' : 'error', text }
       }
       if (verbLower === 'reject') {
@@ -261,7 +287,13 @@ export function createCommandHandlers(runtime) {
           return { kind: 'error', text: '用法：/memory feedback <id> <useful|useless|expired|corrected> [说明]' }
         }
         const applied = await runtime.feedback({ objectId: id, result, note, sessionId })
-        return { kind: applied.ok === true ? 'success' : 'error', text: applied.ok === true ? `已记录用户反馈并生成修订 ${applied.revision}。` : `反馈失败：${applied.message ?? applied.code ?? 'error'}` }
+        const cascadedCount = Array.isArray(applied.cascaded) ? applied.cascaded.length : 0
+        return {
+          kind: applied.ok === true ? 'success' : 'error',
+          text: applied.ok === true
+            ? `已记录用户反馈并生成修订 ${applied.revision}${cascadedCount > 0 ? `；连带把 ${cascadedCount} 条下游记录标记为 contested（不再注入/计入证据，可用 /memory get 查看）` : ''}。`
+            : `反馈失败：${applied.message ?? applied.code ?? 'error'}`,
+        }
       }
       if (verbLower === 'forget') {
         const id = rest[0]

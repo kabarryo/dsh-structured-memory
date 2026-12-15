@@ -863,6 +863,12 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       summary: typeof item?.summary === 'string' ? item.summary : (typeof item?.patch?.summary === 'string' ? item.patch.summary : ''),
       opCount: ops.length,
       status: item?.status ?? item?.review?.status ?? 'pending',
+      acceptableOpCount: Array.isArray(item?.acceptableOpIndexes)
+        ? item.acceptableOpIndexes.length
+        : (Array.isArray(item?.review?.acceptableOpIndexes) ? item.review.acceptableOpIndexes.length : null),
+      notAcceptableOpIndexes: Array.isArray(item?.notAcceptableOpIndexes)
+        ? item.notAcceptableOpIndexes
+        : (Array.isArray(item?.review?.notAcceptableOpIndexes) ? item.review.notAcceptableOpIndexes : []),
     }
   }
 
@@ -1221,9 +1227,31 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     const pendingOpIndexes = Array.isArray(review?.pendingOpIndexes)
       ? review.pendingOpIndexes
       : ((Array.isArray(review?.ops) ? review.ops : []).filter((op) => op?.decision === 'review').map((op) => op.index))
-    const stale = review?.status === 'pending' && reviewBase !== null && reviewBase !== undefined &&
+    const stale = (review?.status === 'pending' || review?.status === 'partial') &&
+      reviewBase !== null && reviewBase !== undefined &&
       currentRevision !== null && Number(reviewBase) !== Number(currentRevision)
-    return { ok: true, id, artifact, currentRevision, stale, pendingOpIndexes }
+    // E4: tell the page which pending ops an explicit accept would actually
+    // apply. Older artifacts without the field are treated as fully acceptable.
+    let acceptableOpIndexes = null
+    let notAcceptableOpIndexes = []
+    try {
+      if (queue !== null && typeof queue.pendingOpAcceptability === 'function') {
+        const acceptability = queue.pendingOpAcceptability(review)
+        acceptableOpIndexes = acceptability.acceptableOpIndexes
+        notAcceptableOpIndexes = acceptability.notAcceptableOpIndexes
+      }
+    } catch { /* fall back to "all pending acceptable" */ }
+    if (acceptableOpIndexes === null) acceptableOpIndexes = [...pendingOpIndexes]
+    return {
+      ok: true,
+      id,
+      artifact,
+      currentRevision,
+      stale,
+      pendingOpIndexes,
+      acceptableOpIndexes,
+      notAcceptableOpIndexes,
+    }
   }
 
   async function buildCatalog(url) {
@@ -1451,6 +1479,10 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       message = '这条复核提案已经处理过，无需再次操作'
     } else if (codes.includes('no-pending-ops')) {
       message = '这条复核现在没有待确认的操作'
+    } else if (codes.includes('insufficient-evidence')) {
+      message = '证据不足，不可激活：所选操作在用户确认下仍然无法应用（证据门槛未满足）。请「拒绝并关闭」这条复核，等有新的 primary 证据后再运行梦境；接受按钮不应用于此类条目'
+    } else if (codes.includes('unacceptable-op-indexes')) {
+      message = '所选操作不可接受：这条复核里的待确认条目无法通过用户确认应用（例如只是标记复核，或结构性证据不足）。请「拒绝并关闭」这条复核'
     } else {
       message = `复核${action === 'accept' ? '接受' : '拒绝'}失败：${codes[0] ?? status}`
     }

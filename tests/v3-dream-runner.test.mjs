@@ -906,7 +906,9 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     assertEqual(current.revision, 1, 'pending ops must not change the store')
     assertEqual(current.store.keys.length, 0)
     let cursor = ctx.repo.coordination.getDreamCursor()
-    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id, c.id, d.id].sort(), 'inputs are processed on pending')
+    // E5: inputs backing a pending review stay unprocessed until the user
+    // resolves the review (accept marks them; a stale reject keeps them).
+    assertEqual(cursor.processedDetailIds, [], 'pending op inputs are retained, not consumed')
     assertEqual(cursor.processedKeyIds.length, 0, 'pending keys are not marked for distill until accepted')
 
     let pending = listPendingReviews(ctx.root)
@@ -924,6 +926,7 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     current = await ctx.repo.readCurrent()
     assertEqual(current.store.keys.filter((key) => key.status === 'active').length, 4)
     cursor = ctx.repo.coordination.getDreamCursor()
+    assertEqual([...cursor.processedDetailIds].sort(), [a.id, b.id, c.id, d.id].sort(), 'accepting the review marks its inputs processed')
     assertEqual(cursor.processedKeyIds.length, 0, 'accepted L2 stay unprocessed for distill')
     assertEqual(listPendingReviews(ctx.root).length, 0)
 
@@ -934,13 +937,15 @@ test('runner: conservative stops at the first pending stage; accepting lets late
     assertEqual(calls.map((call) => call.stage), ['integrate', 'distill'])
     assertEqual(r2.appliedRevisions, [])
     cursor = ctx.repo.coordination.getDreamCursor()
-    assertEqual(cursor.processedKeyIds.length, 4)
+    assertEqual(cursor.processedKeyIds.length, 0, 'pending L3 inputs stay unprocessed until accepted')
     assertEqual(cursor.processedExperienceIds.length, 0, 'pending L3 not marked for generalize until accepted')
 
     const acc2 = await acceptProposal({ repo: ctx.repo, dreamId: r2.stages[1].dreamId, now: () => now })
     assertEqual(acc2.ok, true, JSON.stringify(acc2))
     assertEqual(acc2.status, 'accepted')
     assertEqual(acc2.revision, 3)
+    cursor = ctx.repo.coordination.getDreamCursor()
+    assertEqual(cursor.processedKeyIds.length, 4, 'accepting the distill review marks its key inputs processed')
     current = await ctx.repo.readCurrent()
     assertEqual(current.store.experiences.filter((experience) => experience.status === 'active').length, 2)
 
