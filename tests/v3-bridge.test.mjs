@@ -649,10 +649,13 @@ test('v3 bridge: purge requires confirm:true and forwards; forget/feedback valid
     // forget
     r = await env.call({ method: 'POST', action: 'forget', body: { objectId: 'k_x' } })
     assertEqual(r.status, 200); assertEqual(r.json.ok, true)
-    assertEqual(env.calls.forget[0], { objectId: 'k_x', mode: 'archive', reason: '' })
+    assertEqual(env.calls.forget[0], { objectId: 'k_x', mode: 'suppress', reason: '' }, 'default forget is suppression')
+    r = await env.call({ method: 'POST', action: 'forget', body: { objectId: 'k_x', mode: 'archive', reason: 'explicit preserve' } })
+    assertEqual(r.json.ok, true)
+    assertEqual(env.calls.forget[1], { objectId: 'k_x', mode: 'archive', reason: 'explicit preserve' })
     r = await env.call({ method: 'POST', action: 'forget', body: { objectId: 'k_x', mode: 'suppress', reason: '不要记' } })
     assertEqual(r.json.ok, true)
-    assertEqual(env.calls.forget[1], { objectId: 'k_x', mode: 'suppress', reason: '不要记' })
+    assertEqual(env.calls.forget[2], { objectId: 'k_x', mode: 'suppress', reason: '不要记' })
     r = await env.call({ method: 'POST', action: 'forget', body: { objectId: 'k_x', mode: 'purge' } })
     assertEqual(r.status, 400); assertEqual(r.json.code, 'invalid-mode')
     r = await env.call({ method: 'POST', action: 'forget', body: {} })
@@ -1037,6 +1040,7 @@ test('v3 bridge: fallback paths call the lifecycle module when runtime helpers a
     assertEqual(r.json.ok, true)
     let current = await env.repo.readCurrent()
     assertEqual(current.store.keys.find((key) => key.id === activeKey.id).status, 'archived')
+    assert(current.store.suppressions.length > 0, 'default bridge forget writes durable suppressions')
 
     // purge falls back to lifecycle.purgeObject and removes the target + its derived objects
     r = await env.call({ method: 'POST', action: 'purge', body: { objectId: s2Detail.id, confirm: true } })

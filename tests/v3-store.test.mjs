@@ -171,7 +171,7 @@ test('v3 store: invalid store is rejected before publishing; current stays intac
 test('v3 store: capture token is one-time, session-bound and quote-verified', async () => {
   const { repo, dispose } = await tempRepo()
   try {
-    const token = repo.issueCaptureRequest({ sessionId: 's1', messageText: '用户要求把端口固定为 3080，以后都这样', messageSeq: 7, turn: 2 })
+    const token = repo.issueCaptureRequest({ sessionId: 's1', messageText: '用户要求：端口固定为 3080，以后都这样', messageSeq: 7, turn: 2 })
     assert(token.id.startsWith('cr_'))
     // wrong session is rejected before staging
     let error = null
@@ -192,7 +192,7 @@ test('v3 store: capture token is one-time, session-bound and quote-verified', as
     assertEqual(error?.code, 'not-user-request')
     // the token is still unused (previous failures did not consume it)
     assertEqual(repo.getCaptureRequest(token.id).usedAt, null)
-    // a substring quote of the original message is accepted and consumed atomically
+    // a sentence/clause quote of the original message is accepted and consumed atomically
     const r1 = await repo.commit((draft) => { draft.details.push(detailOf('s1', 1, '端口固定为 3080')) }, {
       reason: 'remember', token: { id: token.id, sessionId: 's1', quote: '端口固定为 3080', messageSeq: 7 },
     })

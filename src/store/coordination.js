@@ -14,7 +14,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { nowIso } from '../util.js'
-import { hashNormalizedText } from '../schema/privacy.js'
+import { hashNormalizedText, stripPrivateSpans } from '../schema/privacy.js'
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -186,11 +186,28 @@ export class Coordination {
           sleepSync(25)
         }
       }
+      // Privacy migration (P1): older ledgers kept the raw user message in
+      // `tokens.messageText`. Clear every legacy value and compact the file so
+      // the bytes are gone, not merely overwritten in place. Best-effort: a
+      // busy/short-lived lock must never block opening the store.
+      this._scrubLegacyTokenText()
     } catch (error) {
       if (error instanceof CoordinationError) throw error
       throw new CoordinationError('coordinator-unavailable', `cannot open coordination db ${this.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
     return this
+  }
+
+  _scrubLegacyTokenText() {
+    try {
+      const row = this.db.prepare('SELECT COUNT(*) AS n FROM tokens WHERE messageText IS NOT NULL').get()
+      if (Number(row?.n ?? 0) === 0) return
+      try { this.db.exec('PRAGMA secure_delete = ON') } catch { /* best effort */ }
+      this.db.prepare('UPDATE tokens SET messageText = NULL WHERE messageText IS NOT NULL').run()
+      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* another reader may hold the WAL */ }
+      try { this.db.exec('VACUUM') } catch { /* best effort */ }
+      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* best effort */ }
+    } catch { /* legacy cleanup must not prevent opening the store */ }
   }
 
   close() {
@@ -342,13 +359,14 @@ export class Coordination {
     const issuedAt = Number(now)
     const expiresAt = issuedAt + Math.max(1, Number(ttlMs))
     const hashes = [...new Set((quoteHashes ?? []).map((item) => String(item)).filter((item) => /^[0-9a-f]{64}$/.test(item)))]
-    // The message text is kept only until the token is consumed or expires
-    // (cleared on consume / purge), so a `quote` can be verified as a substring
-    // of the user's original message without persisting it in the memory store.
-    const keptText = typeof messageText === 'string' && messageText.length > 0 ? messageText.slice(0, 8000) : null
+    // `messageText` is intentionally never persisted. The column is kept only
+    // for schema compatibility; older values are scrubbed on open. Quote
+    // verification uses the hashes below (full message/sentence/clause) and/or
+    // messageSeq/messageHash.
+    void messageText
     this.db.prepare(`INSERT INTO tokens (id, kind, sessionId, messageSeq, messageHash, quoteHashes, messageText, turn, issuedAt, expiresAt, meta)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, kind, sessionId, messageSeq, messageHash, JSON.stringify(hashes), keptText, turn, issuedAt, expiresAt, meta === null ? null : JSON.stringify(meta))
+      .run(id, kind, sessionId, messageSeq, messageHash, JSON.stringify(hashes), null, turn, issuedAt, expiresAt, meta === null ? null : JSON.stringify(meta))
     return { id, kind, sessionId, messageSeq, messageHash, quoteHashes: hashes, turn, issuedAt, expiresAt }
   }
 
@@ -382,14 +400,11 @@ export class Coordination {
     if (row.sessionId !== binding.sessionId) throw new TokenError('captureRequestId is bound to a different session')
     let quoteOk = false
     if (typeof binding.quote === 'string' && binding.quote.trim().length > 0) {
-      const quoteHash = hashNormalizedText(binding.quote)
+      // Strip private spans defensively so a public clause quoted together with
+      // a hidden span still hashes to the same public candidate.
+      const quoteHash = hashNormalizedText(stripPrivateSpans(binding.quote).text)
       if (row.messageHash !== null && row.messageHash === quoteHash) quoteOk = true
       else if (Array.isArray(row.quoteHashes) && row.quoteHashes.includes(quoteHash)) quoteOk = true
-      else if (typeof row.messageText === 'string' && row.messageText.length > 0) {
-        const needle = String(binding.quote).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
-        const haystack = row.messageText.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
-        if (needle.length >= 2 && haystack.includes(needle)) quoteOk = true
-      }
     }
     const seqOk = Number.isInteger(binding.messageSeq) && Number.isInteger(row.messageSeq) && binding.messageSeq === row.messageSeq
     const hashOk = typeof binding.messageHash === 'string' && row.messageHash !== null && binding.messageHash === row.messageHash
@@ -402,7 +417,6 @@ export class Coordination {
   }
 
   purgeExpiredTokens({ now = this.now(), keepUsedForMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
-    this.db.prepare('UPDATE tokens SET messageText = NULL WHERE expiresAt < ?').run(Number(now))
     this.db.prepare('DELETE FROM tokens WHERE expiresAt < ? AND (usedAt IS NULL OR usedAt < ?)').run(Number(now) - keepUsedForMs, Number(now))
   }
 

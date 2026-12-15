@@ -17,6 +17,7 @@
  */
 
 import { LAYERS, SCOPE_LEVELS, scopeMatches } from '../schema/layers.js'
+import { hiddenRecordIds, isSuppressed } from '../lifecycle.js'
 
 const DEFAULT_LIMIT = 20
 const MAX_LIMIT = 100
@@ -319,10 +320,16 @@ function scopeSqlFor(filter, scopeCtx, clauses, params) {
  * @param {{workspace?:string, project?:string|{root?:string,remote?:string}}} [scopeCtx]
  * @returns {{where:string, params:any[]}}
  */
-export function compileSqlFilter(filter, scopeCtx = {}) {
+export function compileSqlFilter(filter, scopeCtx = {}, options = {}) {
   const f = normalizeSearchFilter(filter)
   const clauses = []
   const params = []
+
+  // Tombstoned / suppressed records and their evidence-graph relatives are
+  // hidden from every default search, regardless of status/layer filters.
+  // `options.includeHidden` is an explicit operator/audit escape hatch (never
+  // reachable through model tools).
+  if (options?.includeHidden !== true) clauses.push('d.hidden = 0')
 
   if (f.layers !== null) {
     if (f.layers.length === 0) clauses.push('1=0')
@@ -391,6 +398,17 @@ export function matchesFilter(record, filter, scopeCtx = {}, context = {}) {
   if (record === null || typeof record !== 'object') return false
   const f = normalizeSearchFilter(filter)
   const layer = record.layer
+
+  if (context?.includeHidden !== true) {
+    let hidden
+    if (context?.hiddenIds instanceof Set) hidden = context.hiddenIds.has(record.id)
+    else if (context?.store !== undefined && context?.store !== null) hidden = hiddenRecordIds(context.store).has(record.id)
+    else {
+      const suppressions = Array.isArray(context?.suppressions) ? context.suppressions : []
+      hidden = record.tombstoned === true || isSuppressed({ suppressions }, record)
+    }
+    if (hidden) return false
+  }
 
   if (f.layers !== null && !f.layers.includes(layer)) return false
 

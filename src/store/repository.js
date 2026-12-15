@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { clone, deepEqual, nowIso } from '../util.js'
 import { ensureConfig } from '../config.js'
 import { emptyStore, validateStore, isAllowedDetailEdit } from '../schema/invariants.js'
-import { normalizeMemoryText, sha256Hex, quoteHashesForText } from '../schema/privacy.js'
+import { normalizeMemoryText, sha256Hex, quoteHashesForText, stripPrivateSpans } from '../schema/privacy.js'
 import { Coordination, CoordinationError, TokenError } from './coordination.js'
 import {
   readGeneration, writeStagingGeneration, publishGeneration, publishGenerationSync, quarantineDirectory,
@@ -402,11 +402,22 @@ export class Repository {
    */
   issueCaptureRequest({ sessionId, messageText = '', messageSeq = null, turn = null, kind = 'remember', ttlMs = 30 * 60 * 1000, quoteHashes = null, meta = null }) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new CoordinationError('schema', 'sessionId is required')
-    const hashes = Array.isArray(quoteHashes) ? quoteHashes : quoteHashesForText(messageText)
-    const messageHash = typeof messageText === 'string' && messageText.trim().length > 0
-      ? sha256Hex(normalizeMemoryText(messageText))
+    // Defensive privacy boundary: every caller's message is stripped before any
+    // hash is derived, and the raw/private text is never persisted (the ledger
+    // stores only hashes + seq/turn). `quoteHashes` supplied by the explicit
+    // intent helper are already derived from this same public text.
+    const publicText = stripPrivateSpans(typeof messageText === 'string' ? messageText : '').text
+    const publicHashes = quoteHashesForText(publicText)
+    // Only hashes that can be derived from the public text are accepted; a
+    // caller-supplied hash of raw/private text is dropped.
+    const allowedHashes = new Set(publicHashes)
+    const hashes = Array.isArray(quoteHashes)
+      ? [...new Set(quoteHashes.map((item) => String(item)).filter((item) => allowedHashes.has(item)))]
+      : publicHashes
+    const messageHash = publicText.trim().length > 0
+      ? sha256Hex(normalizeMemoryText(publicText))
       : null
-    const token = this.coordination.issueToken({ kind, sessionId, messageSeq, messageHash, quoteHashes: hashes, messageText, turn, ttlMs, meta })
+    const token = this.coordination.issueToken({ kind, sessionId, messageSeq, messageHash, quoteHashes: hashes, messageText: null, turn, ttlMs, meta })
     return token
   }
 

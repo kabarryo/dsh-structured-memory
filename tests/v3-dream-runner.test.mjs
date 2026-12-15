@@ -1330,7 +1330,11 @@ test('runner: LLM error, parse failure and validation failure leave the cursor u
     const garbageArt = await readDreamArtifacts(ctx.root, garbageId)
     assert(garbageArt !== null)
     assertEqual(garbageArt.job.status, 'failed')
-    assert(String(garbageArt.job.rawOutputSummary).includes('not json'))
+    const garbageSummary = garbageArt.job.rawOutputSummary
+    assertEqual(garbageSummary.redacted, true, 'raw model output is represented by metadata only')
+    assertEqual(garbageSummary.length, 'not json at all'.length)
+    assert(/^[0-9a-f]{64}$/.test(garbageSummary.sha256), 'raw output summary keeps a hash, not the text')
+    assert(!JSON.stringify(garbageArt.job).includes('not json'), 'raw model output must not be persisted in artifacts')
     assertEqual(garbageArt.review, null)
     assertEqual(garbageArt.validation.ok, false)
     assertEqual(ctx.repo.coordination.usageSince(startOfLocalDay(now)).inputTokens, 7, 'tokens from a failed parse are still accounted')
@@ -1709,7 +1713,11 @@ test('runner: persistent max-tokens truncation fails with output-truncated guida
     assert(result.stages[0].errors.includes('output-truncated'), `expected output-truncated in ${JSON.stringify(result.stages[0].errors)}`)
     const artifact = await readDreamArtifacts(ctx.root, result.stages[0].dreamId)
     assert(artifact.validation.errors.some((error) => error.code === 'output-truncated'), 'validation artifact should explain the truncation')
-    assert(String(artifact.job.rawOutputSummary).includes('Let me analyze'), 'raw summary is kept for diagnosis')
+    const truncatedSummary = artifact.job.rawOutputSummary
+    assertEqual(truncatedSummary.redacted, true)
+    assertEqual(truncatedSummary.length, 'Let me analyze. Still reasoning when the cap hit.'.length)
+    assert(/^[0-9a-f]{64}$/.test(truncatedSummary.sha256))
+    assert(!JSON.stringify(artifact.job).includes('Let me analyze'), 'raw reasoning text is not persisted')
     assertEqual((await ctx.repo.readCurrent()).revision, 1, 'truncated parse must not commit')
     assertEqual(ctx.repo.coordination.getDreamCursor().processedDetailIds.length, 0, 'failed attempts keep the cursor')
   } finally {

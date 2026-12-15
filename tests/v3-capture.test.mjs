@@ -272,8 +272,12 @@ test('v3 capture: capture intent tokens are issued only for matched requests, wi
     })
     assert(priv !== null, 'public part of a request still issues a token')
     const privRow = ctx.repo.getCaptureRequest(priv.id)
-    assert(!String(privRow.messageText ?? '').includes('我的秘密内容'), 'private span must not be persisted in token messageText')
-    assert(String(privRow.messageText ?? '').includes('请记住我的公开偏好'), 'public request text may be retained for quote checks')
+    assertEqual(privRow.messageText, null, 'raw message text is never persisted in the token ledger')
+    assert(!JSON.stringify(privRow).includes('我的秘密内容'), 'private span must not reach the token row')
+    assert(!JSON.stringify(privRow).includes('<private>'), 'no raw <private> marker reaches the token row')
+    assertEqual(privRow.messageHash, hashNormalizedText('请记住我的公开偏好'), 'message hash is derived from the public (stripped) text only')
+    assert(privRow.quoteHashes.includes(hashNormalizedText('请记住我的公开偏好')), 'public quote hash is derived from the public text')
+    assert(!privRow.quoteHashes.includes(hashNormalizedText('请记住我的公开偏好<private>我的秘密内容</private>')), 'hashes are not derived from the raw secret text')
   } finally {
     await ctx.dispose()
   }

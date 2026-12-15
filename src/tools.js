@@ -11,8 +11,9 @@
  *                   capture-extract and cleared after a successful capture.
  *   recall_memory   cross-layer retrieval (cards, latest revision, pin delta).
  *   get_memory      expand one object with evidence/lineage.
- *   forget_memory   archive or suppress (tombstone); privacy purge is
- *                   operator-only (`/memory purge`) and intentionally NOT a
+ *   forget_memory   suppress by default (tombstone + durable suppression) or
+ *                   explicit archive (preserve, no suppression); privacy purge
+ *                   is operator-only (`/memory purge`) and intentionally NOT a
  *                   model-callable action.
  *   save_memory / load_session_memory — v2 compatibility names (thin adapters;
  *                   save_memory writes L1 only and uses the same token gate;
@@ -492,19 +493,12 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
     const rawQuote = typeof args?.quote === 'string' ? args.quote.trim() : ''
     let quoteMatches = false
     if (rawQuote.length > 0) {
-      const quoteHash = hashNormalizedText(rawQuote)
+      // Token ledger stores only hashes of the public (private-stripped)
+      // message; a quote is valid when it is the full message, a sentence or a
+      // clause. There is no raw-message substring fallback anymore.
+      const quoteHash = hashNormalizedText(stripPrivateSpans(rawQuote).text)
       quoteMatches = (tokenRow.messageHash !== null && tokenRow.messageHash === quoteHash)
         || (Array.isArray(tokenRow.quoteHashes) && tokenRow.quoteHashes.includes(quoteHash))
-      // Fallback: the token ledger may retain the bound user message as
-      // `messageText` (cleared when consumed/expired). Mirror repo.consumeToken:
-      // a normalized partial quote (>= 2 chars) contained in the normalized
-      // message is a valid verbatim citation (same NFKC/lowercase/whitespace
-      // rule as normalizeMemoryText).
-      if (!quoteMatches && typeof tokenRow.messageText === 'string' && tokenRow.messageText.length > 0) {
-        const normalizedQuote = normalizeMemoryText(rawQuote)
-        const normalizedMessage = normalizeMemoryText(tokenRow.messageText)
-        if (normalizedQuote.length >= 2 && normalizedMessage.includes(normalizedQuote)) quoteMatches = true
-      }
       if (!quoteMatches) {
         throw toolError(
           'not-user-request',
@@ -895,14 +889,16 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
   const forgetTool = defineTool({
     name: 'forget_memory',
     description: [
-      'Forget a memory object by ID without deleting it: mode "archive" (default) marks it archived; mode "suppress" also',
-      'writes a durable suppression so capture/dream cannot recreate it. This is a tombstone, not a hard delete.',
+      'Forget a memory object by ID without deleting it. Default mode "suppress" tombstones the object and writes a durable',
+      'hash/sourceRef suppression so it disappears from default recall/get/injection and capture/dream cannot recreate it.',
+      'Mode "archive" is an explicit operator preserve mode: tombstones without writing suppressions (kept for audit, may be',
+      're-extracted). This is a tombstone, not a hard delete.',
       'Privacy hard erase is operator-only via /memory purge (with confirmation) and is NOT available to the model:',
       'calling forget_memory with purge mode is rejected.',
     ].join(' '),
     parameters: {
       id: { type: 'string', required: true, description: 'Object id to forget (d_/k_/e_/c_).' },
-      mode: { type: 'string', description: 'archive (default) or suppress. Privacy purge is operator-only.' },
+      mode: { type: 'string', description: 'suppress (default; tombstone + durable suppression) or archive (explicit preserve, no suppression). Privacy purge is operator-only.' },
       reason: { type: 'string', description: 'Optional reason recorded in the audit trail.' },
       confirm: { type: 'boolean', description: 'Optional confirmation flag for suppress; never enables privacy purge.' },
     },
@@ -914,12 +910,12 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
       const { config, repo, runtime } = await state()
       const agent = exec?.agent
       assertMemoryWritable(config, agent, 'forget_memory')
-      const modeRaw = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : 'archive'
+      const modeRaw = typeof args?.mode === 'string' && args.mode.trim().length > 0 ? args.mode.trim().toLowerCase() : 'suppress'
       if (modeRaw === 'purge' || modeRaw === 'erase' || modeRaw === 'hard-delete' || args?.purge === true) {
         throw toolError(
           'operator-only',
           'forget_memory: privacy hard erase is operator-only — it is not exposed to the model. '
-          + 'Use mode "archive" or "suppress"; the user can run `/memory purge <id|text> --confirm` in the UI/command line.',
+          + 'Use mode "suppress" (default) or explicit "archive"; the user can run `/memory purge <id|text> --confirm` in the UI/command line.',
         )
       }
       if (modeRaw !== 'archive' && modeRaw !== 'suppress') {

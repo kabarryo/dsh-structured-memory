@@ -31,6 +31,7 @@ import {
   escapeMemoryText, wrapMemoryData, MEMORY_DATA_NOTICE,
 } from '../schema/privacy.js'
 import { estimateTokensCjkAware, toMillis } from '../util.js'
+import { hiddenRecordIds } from '../lifecycle.js'
 
 const LAYER_ORDER = ['capability', 'experience', 'key']
 const CONF_RANK = Object.freeze({ low: 1, medium: 2, high: 3 })
@@ -181,11 +182,13 @@ function capabilityRecency(record) {
 export function selectLayerRecords(store, { config, scopeCtx = {} } = {}) {
   const source = store ?? {}
   const ctx = scopeCtx ?? {}
+  const hiddenIds = hiddenRecordIds(source)
   const selected = { capability: [], experience: [], key: [] }
 
   const keyRecords = []
   for (const record of asArray(source.keys)) {
     if (record?.status !== 'active') continue
+    if (hiddenIds.has(record.id)) continue
     if (!scopeMatches(record.scope ?? { level: 'global' }, ctx)) continue
     keyRecords.push(record)
   }
@@ -208,6 +211,7 @@ export function selectLayerRecords(store, { config, scopeCtx = {} } = {}) {
   const experienceRecords = []
   for (const record of asArray(source.experiences)) {
     if (record?.status !== 'active') continue
+    if (hiddenIds.has(record.id)) continue
     if (!scopeMatches(record.scope ?? { level: 'global' }, ctx)) continue
     experienceRecords.push(record)
     experienceFactsById.set(record.id, experienceFacts(store, record))
@@ -228,6 +232,7 @@ export function selectLayerRecords(store, { config, scopeCtx = {} } = {}) {
   const capabilityRecords = []
   for (const record of asArray(source.capabilities)) {
     if (record?.status !== 'active') continue
+    if (hiddenIds.has(record.id)) continue
     if (!scopeMatches(record.scope ?? { level: 'global' }, ctx)) continue
     capabilityRecords.push(record)
     capabilityFactsById.set(record.id, capabilityFacts(store, record))

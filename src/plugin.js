@@ -26,9 +26,9 @@ import { setupV3Tools } from './tools.js'
 import { installBridge } from './adapters/bridge.js'
 import { installSessionEventAdapter, registerSessionInjectionContext, startupCatchUp, collectRunningAgents } from './adapters/dsh-events.js'
 import { captureCompaction } from './adapters/compaction-capture.js'
-import { detectExplicitMemoryRequest } from './capture-intent.js'
+import { detectExplicitMemoryRequest, detectForgetRequest, issueCaptureIntentToken } from './capture-intent.js'
 import { migrateV2Store, checkV2Dirty, isV2StorePresent } from './store/migration-v2.js'
-import { feedback as recordFeedback, forgetObject, purgeObject, purgeText, maintenanceScan } from './lifecycle.js'
+import { feedback as recordFeedback, forgetObject, forgetFromMessage, purgeObject, purgeText, maintenanceScan } from './lifecycle.js'
 import { createCommandHandlers, sessionIdOfAgent, scopeContextOfAgent } from './commands.js'
 import { registerMemorySkill } from './skill.js'
 import { startOfLocalDay, nowIso } from './util.js'
@@ -224,6 +224,7 @@ export function createRuntime(ctx, rawConfig = {}) {
     startupBackup: null,
     initError: null,
     lastSessionId: null,
+    lastForget: null,
   }
 
   runtime.scopeContextOf = (agent) => {
@@ -607,7 +608,7 @@ export function createRuntime(ctx, rawConfig = {}) {
     return applied
   }
 
-  runtime.forget = async ({ objectId, mode = 'archive', reason = '' } = {}) => {
+  runtime.forget = async ({ objectId, mode = 'suppress', reason = '' } = {}) => {
     await runtime.ensureReady()
     const applied = await forgetObject(runtime.repo, { objectId, mode, reason, now: runtime.now() })
     if (applied.ok === true) {
@@ -619,10 +620,17 @@ export function createRuntime(ctx, rawConfig = {}) {
   runtime.purge = async ({ objectId = null, text = null, confirm = false } = {}) => {
     await runtime.ensureReady()
     let applied
-    if (typeof text === 'string' && text.length > 0 && (objectId === null || typeof objectId !== 'string' || objectId.length === 0)) {
+    const hasObjectId = typeof objectId === 'string' && objectId.length > 0
+    const hasText = typeof text === 'string' && text.trim().length > 0
+    if (hasText && !hasObjectId) {
       applied = await purgeText(runtime.repo, { text, confirm, now: runtime.now(), config })
     } else {
       applied = await purgeObject(runtime.repo, { objectId, text, confirm, now: runtime.now(), config })
+      // A caller that passes both (older `/memory purge <text>` / bridge code)
+      // gets a text purge when the objectId is not a known object.
+      if (applied?.ok === false && applied?.code === 'not-found' && hasText) {
+        applied = await purgeText(runtime.repo, { text, confirm, now: runtime.now(), config })
+      }
     }
     if (applied.ok === true) {
       try { await runtime.refreshSnapshot() } catch { /* best effort */ }
@@ -730,19 +738,47 @@ export function createRuntime(ctx, rawConfig = {}) {
     await runtime.ensureReady()
     if (typeof sessionId !== 'string' || sessionId.length === 0) return null
     runtime.lastSessionId = sessionId
-    const intent = detectExplicitMemoryRequest(text ?? '')
+    const rawText = typeof text === 'string' ? text : String(text ?? '')
+    // Natural-language "不要记这个 / don't remember this": never mint a token;
+    // try to suppress the referenced object or the current sourceRef instead.
+    if (detectForgetRequest(rawText).matched) {
+      try {
+        const applied = await forgetFromMessage(runtime.repo, {
+          sessionId,
+          text: rawText,
+          seq: Number.isInteger(seq) ? seq : null,
+          now: runtime.now(),
+        })
+        runtime.lastForget = { ...applied, sessionId, at: runtime.now() }
+        if (applied?.ok === true) {
+          const pending = runtime.pendingCapture.get(sessionId)
+          if (pending !== undefined && (pending.seq === null || pending.seq === undefined || pending.seq === seq)) {
+            runtime.pendingCapture.delete(sessionId)
+          }
+          try { await runtime.refreshSnapshot() } catch { /* best effort */ }
+        }
+        return applied
+      } catch {
+        return null
+      }
+    }
+    const intent = detectExplicitMemoryRequest(rawText)
     if (!intent.matched) return null
     try {
-      const token = runtime.repo.issueCaptureRequest({
+      const issued = await issueCaptureIntentToken(runtime.repo, {
         sessionId,
-        messageText: text,
-        messageSeq: seq,
+        text: rawText,
+        seq,
         turn,
         kind: 'remember',
         ttlMs: 15 * 60 * 1000,
       })
-      runtime.pendingCapture.set(sessionId, { id: token.id, expiresAt: token.expiresAt, seq, at: runtime.now() })
-      return token
+      if (issued === null) return null
+      runtime.pendingCapture.set(sessionId, { id: issued.id, expiresAt: issued.expiresAt, seq, at: runtime.now() })
+      const row = runtime.repo.getCaptureRequest(issued.id)
+      return row === null || row === undefined
+        ? { id: issued.id, expiresAt: issued.expiresAt, kind: 'remember', sessionId, messageSeq: seq, turn }
+        : { ...row, strong: issued.strong, phrase: issued.phrase }
     } catch {
       return null
     }

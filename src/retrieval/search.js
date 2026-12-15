@@ -31,8 +31,9 @@ import {
 } from '../schema/invariants.js'
 import { stableStringify, sha256, toMillis } from '../util.js'
 import { compileSqlFilter, normalizeSearchFilter } from './filters.js'
+import { hiddenRecordIds } from '../lifecycle.js'
 
-export const INDEX_SCHEMA_VERSION = 1
+export const INDEX_SCHEMA_VERSION = 2
 
 const FTS_MIN_CHARS = 3
 const SNIPPET_MAX = 160
@@ -178,6 +179,7 @@ function updatedAtOf(record) {
 export function buildSearchDocs(store) {
   const source = store ?? {}
   const docs = []
+  const hiddenIds = hiddenRecordIds(source)
 
   for (const record of toArray(source.details)) {
     const sessionId = record?.source?.sessionId
@@ -190,6 +192,7 @@ export function buildSearchDocs(store) {
       scopePath: record.scope?.path ?? '',
       scopeRemote: record.scope?.remote ?? '',
       status: record.status ?? '',
+      hidden: hiddenIds.has(record.id) ? 1 : 0,
       tags: toArray(record.tags).map(String),
       files: filesOf(record),
       kind: textOf(record.kind),
@@ -212,6 +215,7 @@ export function buildSearchDocs(store) {
       scopePath: record.scope?.path ?? '',
       scopeRemote: record.scope?.remote ?? '',
       status: record.status ?? '',
+      hidden: hiddenIds.has(record.id) ? 1 : 0,
       tags: toArray(record.tags).map(String),
       files: [],
       kind: textOf(record.kind),
@@ -234,6 +238,7 @@ export function buildSearchDocs(store) {
       scopePath: record.scope?.path ?? '',
       scopeRemote: record.scope?.remote ?? '',
       status: record.status ?? '',
+      hidden: hiddenIds.has(record.id) ? 1 : 0,
       tags: toArray(record.tags).map(String),
       files: [],
       kind: '',
@@ -256,6 +261,7 @@ export function buildSearchDocs(store) {
       scopePath: record.scope?.path ?? '',
       scopeRemote: record.scope?.remote ?? '',
       status: record.status ?? '',
+      hidden: hiddenIds.has(record.id) ? 1 : 0,
       tags: toArray(record.tags).map(String),
       files: [],
       kind: '',
@@ -285,6 +291,7 @@ CREATE TABLE docs (
   scopePath TEXT NOT NULL DEFAULT '',
   scopeRemote TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '',
+  hidden INTEGER NOT NULL DEFAULT 0,
   tags TEXT NOT NULL DEFAULT '[]',
   files TEXT NOT NULL DEFAULT '[]',
   kind TEXT NOT NULL DEFAULT '',
@@ -347,9 +354,9 @@ export async function rebuildIndex({ root, revision, store, manifest = null } = 
   try {
     db.exec(SCHEMA_SQL)
     const insertDoc = db.prepare(`INSERT INTO docs (
-      objectId, layer, title, text, scopeLevel, scopePath, scopeRemote, status,
+      objectId, layer, title, text, scopeLevel, scopePath, scopeRemote, status, hidden,
       tags, files, kind, sessionIds, subjectKey, sourceFamily, importance, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     const insertFts = db.prepare('INSERT INTO docs_fts(objectId, title, text, tags, files) VALUES (?, ?, ?, ?, ?)')
     const insertMeta = db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)')
     db.exec('BEGIN IMMEDIATE')
@@ -357,7 +364,7 @@ export async function rebuildIndex({ root, revision, store, manifest = null } = 
       for (const doc of docs) {
         insertDoc.run(
           doc.objectId, doc.layer, doc.title, doc.text,
-          doc.scopeLevel, doc.scopePath, doc.scopeRemote, doc.status,
+          doc.scopeLevel, doc.scopePath, doc.scopeRemote, doc.status, doc.hidden,
           JSON.stringify(doc.tags), JSON.stringify(doc.files), doc.kind,
           JSON.stringify(doc.sessionIds), doc.subjectKey, doc.sourceFamily,
           doc.importance, doc.createdAt, doc.updatedAt,
@@ -655,8 +662,8 @@ function scoreRow({ row, record, store, terms, ftsRank, maxRankAbs, now, scopeCt
   }
 }
 
-function buildQuery({ filter, scopeCtx, useFts }) {
-  const base = compileSqlFilter(filter, scopeCtx)
+function buildQuery({ filter, scopeCtx, useFts, includeHidden = false }) {
+  const base = compileSqlFilter(filter, scopeCtx, { includeHidden })
   const terms = filter.query.split(/\s+/).filter((term) => term.length > 0)
   const uniqueTerms = [...new Set(terms)]
   const longTerms = uniqueTerms.filter((term) => [...term].length >= FTS_MIN_CHARS)
@@ -690,7 +697,7 @@ function buildQuery({ filter, scopeCtx, useFts }) {
  * @param {object} [params] raw search filter (q/query, layers, scope, status, sessionId, tag, kind, limit, cursor)
  * @param {{workspace?:string, project?:string|{root?:string,remote?:string}}} [scopeCtx]
  */
-export async function search(repo, params = {}, scopeCtx = {}) {
+export async function search(repo, params = {}, scopeCtx = {}, options = {}) {
   if (repo === null || typeof repo !== 'object' || typeof repo.readCurrent !== 'function') {
     throw new Error('search: repo.readCurrent is required')
   }
@@ -704,6 +711,8 @@ export async function search(repo, params = {}, scopeCtx = {}) {
   const store = current.store ?? {}
   const manifest = current.manifest ?? null
   const filter = normalizeSearchFilter(params)
+  const includeHidden = options?.includeHidden === true
+  const hiddenIds = includeHidden ? new Set() : hiddenRecordIds(store)
 
   const ensured = await ensureIndexFor({ root, revision, store, manifest })
   const indexRebuilt = ensured.rebuilt === true
@@ -714,17 +723,23 @@ export async function search(repo, params = {}, scopeCtx = {}) {
   try {
     db = new DatabaseSync(ensured.path, { readOnly: true })
     const hasLongTerms = terms.some((term) => [...term].length >= FTS_MIN_CHARS)
-    const first = buildQuery({ filter, scopeCtx, useFts: hasLongTerms })
+    const first = buildQuery({ filter, scopeCtx, useFts: hasLongTerms, includeHidden })
     try {
       rows = db.prepare(first.sql).all(...first.params)
     } catch (error) {
       if (!hasLongTerms) throw error
       // A malformed FTS MATCH must not break recall: fall back to LIKE-only.
-      const fallback = buildQuery({ filter, scopeCtx, useFts: false })
+      const fallback = buildQuery({ filter, scopeCtx, useFts: false, includeHidden })
       rows = db.prepare(fallback.sql).all(...fallback.params)
     }
   } finally {
     try { db?.close() } catch { /* ignore */ }
+  }
+
+  // Defence in depth: even if a stale/older index row slipped through, the
+  // authoritative store decides what is hidden for default searches.
+  if (!includeHidden && hiddenIds.size > 0) {
+    rows = rows.filter((row) => !hiddenIds.has(row.objectId))
   }
 
   const now = Date.now()

@@ -26,7 +26,7 @@ import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } fro
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { nowIso } from './util.js'
 import {
-  hashNormalizedText, normalizeMemoryText, stripPrivateSpans,
+  hashNormalizedText, normalizeMemoryText, sha256Hex, stripPrivateSpans,
 } from './schema/privacy.js'
 import {
   LAYERS, LAYER_META, UPPER_LAYERS, canTransition, makeDetail, newId,
@@ -41,6 +41,7 @@ import {
 import {
   isV2StorePresent, readV2Store, v2Fingerprint, V2_META_KEY, V2_FINGERPRINT_KEY,
 } from './store/migration-v2.js'
+import { extractForgetTargetPhrases } from './capture-intent.js'
 
 const COLLECTIONS = Object.freeze({
   detail: 'details',
@@ -231,6 +232,81 @@ export function filterSuppressions(store, candidates) {
 export function isTombstoned(record) {
   if (record === null || record === undefined || typeof record !== 'object') return false
   return record.tombstoned === true || record.status === 'archived'
+}
+
+/**
+ * IDs that default retrieval/injection must hide: explicitly tombstoned or
+ * suppressed records plus everything connected to them through the evidence
+ * graph (their root L1 details, their derived descendants, and siblings on the
+ * same chain). A plain dream-archived record without a tombstone/suppression
+ * is NOT hidden here — default status filters already exclude it and an
+ * explicit audit query may still inspect it.
+ *
+ * @param {object} store
+ * @returns {Set<string>}
+ */
+export function hiddenRecordIds(store) {
+  const source = store ?? {}
+  const hidden = new Set()
+  const seeds = []
+  for (const layer of LAYERS) {
+    for (const record of source[COLLECTIONS[layer]] ?? []) {
+      if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue
+      if (record.tombstoned === true || isSuppressed(source, record)) {
+        hidden.add(record.id)
+        seeds.push({ layer, record })
+      }
+    }
+  }
+  // Descendants (higher layers) of a hidden record are hidden too. The
+  // relation is one-way: a hidden shared experience must not hide an unrelated
+  // active key/root that merely contributed to it.
+  const hideDescendants = () => {
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const key of source.keys ?? []) {
+        if (hidden.has(key.id)) continue
+        if ((key.derivedFrom ?? []).some((id) => hidden.has(id))) {
+          hidden.add(key.id)
+          changed = true
+        }
+      }
+      for (const experience of source.experiences ?? []) {
+        if (hidden.has(experience.id)) continue
+        if ((experience.derivedFrom ?? []).some((id) => hidden.has(id))) {
+          hidden.add(experience.id)
+          changed = true
+        }
+      }
+      for (const capability of source.capabilities ?? []) {
+        if (hidden.has(capability.id)) continue
+        const viaDerived = (capability.derivedFrom ?? []).some((id) => hidden.has(id))
+        const viaValidation = (capability.validations ?? []).some((validation) => hidden.has(validation?.l3Id))
+        if (viaDerived || viaValidation) {
+          hidden.add(capability.id)
+          changed = true
+        }
+      }
+    }
+  }
+  hideDescendants()
+  // The forgotten target's root L1 evidence must not be returned either. For
+  // records that were only archived as a dependency, leave their other
+  // (unrelated) root evidence visible.
+  let rootsAdded = false
+  for (const seed of seeds) {
+    if (seed.layer === 'detail') continue
+    if (typeof seed.record.tombstoneReason === 'string' && seed.record.tombstoneReason.startsWith('forgotten-dependency:')) continue
+    for (const detailId of rootDetailIds(source, seed.layer, seed.record.id)) {
+      if (!hidden.has(detailId)) {
+        hidden.add(detailId)
+        rootsAdded = true
+      }
+    }
+  }
+  if (rootsAdded) hideDescendants()
+  return hidden
 }
 
 // ===========================================================================
@@ -498,16 +574,20 @@ function archiveDependents(store, layer, id, { now, reason, mode }) {
 /**
  * Forget an object without deleting anything.
  *
- * mode 'archive' (default): status -> archived (L1 details get a tombstone flag
- *   because L1 has no archived status; dependents are archived too).
- * mode 'suppress': additionally append suppression entries built from
- *   hashNormalizedText(content/statement/quote/...), the subjectKey and the
- *   root details' sourceRefs, then archive the object + descendants.
+ * Default mode 'suppress' (the user-facing forget semantics): append
+ * suppression entries built from hashNormalizedText(content/statement/quote/…),
+ * the subjectKey and the root details' sourceRefs, then tombstone the object +
+ * descendants so default retrieval/injection hide them and capture/dream cannot
+ * recreate them.
+ *
+ * mode 'archive' is an explicit operator preserve mode: tombstone + archive
+ * without writing suppressions (retrieval still hides tombstoned records, but
+ * the preserved evidence is not blocked from later re-extraction).
  *
  * @returns {Promise<{ok: boolean, revision?: number, suppressed?: number, archived?: string[], suppressionIds?: string[], mode?: string}>}
  */
-export async function forgetObject(repo, { objectId, mode = 'archive', reason = '', now = Date.now() } = {}) {
-  const normalizedMode = mode === 'tombstone' ? 'archive' : mode
+export async function forgetObject(repo, { objectId, mode = 'suppress', reason = '', now = Date.now() } = {}) {
+  const normalizedMode = mode === 'tombstone' || mode === 'forget' ? 'suppress' : mode
   if (normalizedMode !== 'archive' && normalizedMode !== 'suppress') {
     return { ok: false, code: 'invalid-mode', message: "mode must be 'archive' or 'suppress'" }
   }
@@ -630,6 +710,140 @@ export async function forgetObject(repo, { objectId, mode = 'archive', reason = 
       archived: summary?.archived ?? [],
       suppressed: summary?.added?.length ?? 0,
       suppressionIds: (summary?.added ?? []).map((entry) => entry.id),
+    }
+  } catch (error) {
+    return errorResult(error, 'forget-failed')
+  }
+}
+
+/**
+ * Handle a natural-language "不要记这个 / don't remember this" request.
+ *
+ * Tries (in order) to locate an existing object by explicit id, by matching
+ * object text in the message (quoted / residual target phrase or the message
+ * containing the object text), or by the current sourceRef ({sessionId, seq}).
+ * A located object is forgotten with the default suppress semantics. When
+ * nothing can be located, a hash/sourceRef-only suppression is committed so a
+ * later capture-extract from this message cannot re-create the content.
+ * Never stores the raw message and never mints a capture token.
+ *
+ * @returns {Promise<{ok:boolean, kind?:string, mode?:string, targetId?:string|null, match?:string, revision?:number, suppressed?:number, archived?:string[], suppressionIds?:string[], message?:string, code?:string}>}
+ */
+export async function forgetFromMessage(repo, { sessionId, text, seq = null, now = Date.now() } = {}) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return { ok: false, code: 'invalid-target', message: 'sessionId is required' }
+  }
+  const publicText = stripPrivateSpans(typeof text === 'string' ? text : '').text
+  if (publicText.trim().length === 0) {
+    return { ok: false, code: 'invalid-target', message: 'message has no public text to suppress' }
+  }
+  try {
+    const current = await repo.readCurrent()
+    const store = current.store
+    const explicitIds = []
+    for (const match of publicText.matchAll(/\b([dkec]_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*)\b/g)) {
+      if (findRecord(store, match[1]) !== null && !explicitIds.includes(match[1])) explicitIds.push(match[1])
+    }
+    const phrases = extractForgetTargetPhrases(publicText)
+    const normalizedMessage = normalizeMemoryText(publicText)
+
+    // 1) explicit object id
+    let target = null
+    if (explicitIds.length > 0) target = { id: explicitIds[0], match: 'id' }
+
+    // 2) text match: quoted target phrase, residual phrase, or an existing
+    //    record whose full text is contained in the message.
+    if (target === null) {
+      const layerRank = { capability: 4, experience: 3, key: 2, detail: 1 }
+      let best = null
+      for (const layer of LAYERS) {
+        for (const record of store[COLLECTIONS[layer]] ?? []) {
+          if (record === null || typeof record !== 'object' || record.tombstoned === true) continue
+          const texts = collectTexts(record, { includeTitle: true })
+          if (typeof record.title === 'string' && !texts.includes(record.title)) texts.push(record.title)
+          let matchedLength = 0
+          for (const value of texts) {
+            const normalizedValue = normalizeMemoryText(value)
+            if (normalizedValue.length < 2) continue
+            for (const phrase of phrases) {
+              if (normalizeMemoryText(phrase).length >= 2 && textMatches(value, phrase)) {
+                matchedLength = Math.max(matchedLength, normalizeMemoryText(phrase).length)
+              }
+            }
+            if (normalizedValue.length >= 4 && normalizedMessage.includes(normalizedValue)) {
+              matchedLength = Math.max(matchedLength, normalizedValue.length)
+            }
+          }
+          if (matchedLength > 0) {
+            const score = layerRank[layer] * 100000 + matchedLength
+            if (best === null || score > best.score) best = { id: record.id, score }
+          }
+        }
+      }
+      if (best !== null) target = { id: best.id, match: 'text' }
+    }
+
+    // 3) current sourceRef ({sessionId, seq})
+    if (target === null && Number.isInteger(seq)) {
+      const detail = (store.details ?? []).find((item) => item?.source?.sessionId === sessionId && item?.source?.seq === seq && item.tombstoned !== true)
+      if (detail !== undefined) target = { id: detail.id, match: 'sourceRef' }
+    }
+
+    if (target !== null) {
+      const applied = await forgetObject(repo, {
+        objectId: target.id,
+        mode: 'suppress',
+        reason: 'user asked not to remember this',
+        now,
+      })
+      return { ...applied, kind: 'forget', match: target.match, targetId: target.id }
+    }
+
+    // Nothing located: commit a hash/sourceRef-only suppression for the target
+    // phrase(s) and the message itself. No raw text is stored.
+    const hashTexts = []
+    const addHashText = (value) => {
+      if (typeof value !== 'string') return
+      const trimmed = value.trim()
+      if (trimmed.length >= 2 && !hashTexts.includes(trimmed)) hashTexts.push(trimmed)
+    }
+    for (const phrase of phrases) addHashText(phrase)
+    addHashText(publicText)
+    const hashes = [...new Set(hashTexts.map((value) => hashNormalizedText(value)))]
+    const sourceRefs = Number.isInteger(seq) ? [{ sessionId, seq }] : []
+    const addedEntries = []
+    const commit = await repo.commit((draft) => {
+      if (!Array.isArray(draft.suppressions)) draft.suppressions = []
+      for (const hash of hashes) {
+        if (draft.suppressions.some((entry) => entry?.normalizedTextHash === hash)) continue
+        const entry = {
+          id: `sup_${randomBytes(8).toString('hex')}`,
+          normalizedTextHash: hash,
+          scope: { level: 'global' },
+          createdAt: nowIso(now),
+          createdBy: 'user',
+          reason: 'forget-request',
+        }
+        if (sourceRefs.length > 0) entry.sourceRefs = sourceRefs.map((ref) => ({ ...ref }))
+        draft.suppressions.push(entry)
+        addedEntries.push(entry)
+      }
+    }, {
+      baseRevision: current.revision,
+      reason: 'forget:request',
+      createdBy: 'operator',
+      now,
+    })
+    return {
+      ok: true,
+      kind: 'forget',
+      mode: 'suppress',
+      targetId: null,
+      match: 'sourceRef-or-hash',
+      revision: commit.revision,
+      suppressed: addedEntries.length,
+      suppressionIds: addedEntries.map((entry) => entry.id),
+      archived: [],
     }
   } catch (error) {
     return errorResult(error, 'forget-failed')
@@ -775,10 +989,25 @@ function computePurgePlan(store, { objectId, text, query }) {
   for (const record of allRemoved) {
     for (const value of collectTexts(record)) if (!hashTexts.includes(value)) hashTexts.push(value)
   }
+  // Raw (untrimmed) text values are kept only to derive extra hash needles for
+  // hash-only artifacts; they are never persisted.
+  const rawHashTexts = []
+  const addRawHashText = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) addRawHashText(item)
+      return
+    }
+    if (typeof value === 'string' && value.length >= 4 && !rawHashTexts.includes(value)) rawHashTexts.push(value)
+  }
+  for (const record of allRemoved) {
+    for (const field of TEXT_FIELDS) addRawHashText(record[field])
+    addRawHashText(record.title)
+  }
   // An explicit text/query purge is itself a suppression target / residue needle.
   for (const needle of needles) {
     if (!purgedTexts.includes(needle)) purgedTexts.push(needle)
     if (!hashTexts.includes(needle)) hashTexts.push(needle)
+    addRawHashText(needle)
   }
   const purgedHashes = [...new Set(hashTexts.map((value) => hashNormalizedText(value)))]
   const sourceRefs = collectSourceRefs(allRemoved)
@@ -799,6 +1028,7 @@ function computePurgePlan(store, { objectId, text, query }) {
     removed,
     targetLayer,
     purgedTexts,
+    rawHashTexts,
     purgedHashes,
     hashTexts,
     sourceRefs,
@@ -865,10 +1095,23 @@ async function walkFiles(dir, base = dir, out = []) {
 
 function rawNeedlesFor(purgedTexts, removedIds) {
   const needles = []
-  for (const text of purgedTexts) {
-    if (typeof text === 'string' && normalizeMemoryText(text).length >= 4) needles.push(text)
+  const add = (value) => {
+    if (typeof value !== 'string' || value.length === 0) return
+    if (!needles.includes(value)) needles.push(value)
   }
-  for (const id of removedIds) if (typeof id === 'string' && id.length > 0) needles.push(id)
+  for (const text of purgedTexts) {
+    if (typeof text !== 'string' || normalizeMemoryText(text).length < 4) continue
+    add(text)
+    // Older dream artifacts truncated raw model output to the first 2000
+    // chars (e.g. `rawOutputSummary = first2000 + '…'`). A full-text needle
+    // would miss those, so also scan for long prefixes of every purged text.
+    // A 120-char prefix catches shorter truncations / summaries of the same
+    // text; both are still long enough to avoid incidental matches.
+    for (const length of [2000, 120]) {
+      if (text.length > length) add(text.slice(0, length))
+    }
+  }
+  for (const id of removedIds) if (typeof id === 'string' && id.length > 0) add(id)
   return needles
 }
 
@@ -879,6 +1122,42 @@ function bufferHasAny(buffer, needles) {
     if (buffer.includes(Buffer.from(needle, 'utf8'))) return true
     const escaped = JSON.stringify(needle).slice(1, -1)
     if (escaped.length > 0 && escaped !== needle && raw.includes(escaped)) return true
+  }
+  return false
+}
+
+/**
+ * Hash-only artifacts (e.g. the new `rawOutputSummary.sha256` metadata on dream
+ * artifacts, or token `messageHash`/`quoteHashes` rows) contain no raw text but
+ * are still derived from the purged content. Match those 64-hex digests too.
+ */
+function bufferHasHash(buffer, hashes) {
+  if (hashes === null || hashes === undefined || hashes.size === 0) return false
+  const raw = buffer.toString('utf8')
+  for (const hash of hashes) {
+    if (typeof hash === 'string' && hash.length === 64 && raw.includes(hash)) return true
+  }
+  return false
+}
+
+async function pathContainsAnyHash(path, hashes) {
+  let info
+  try {
+    info = await stat(path)
+  } catch {
+    return false
+  }
+  if (info.isDirectory()) {
+    const files = await walkFiles(path)
+    for (const file of files) {
+      let buffer
+      try { buffer = await readFile(file.path) } catch { continue }
+      if (bufferHasHash(buffer, hashes)) return true
+    }
+    return false
+  }
+  if (info.isFile()) {
+    try { return bufferHasHash(await readFile(path), hashes) } catch { return false }
   }
   return false
 }
@@ -938,8 +1217,17 @@ async function removeEntryPath(path, root) {
  * old generations, index files, dream artifacts, captures, quarantine, backups,
  * coordination rows, then sweep the root for any residue.
  */
-async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, purgedTexts, purgedHashes, purgedSessionIds, currentRevision, now }) {
+async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, purgedTexts, rawHashTexts, purgedHashes, purgedSessionIds, currentRevision, now }) {
   const needles = rawNeedlesFor(purgedTexts, removedIdList)
+  const hashNeedles = new Set((purgedHashes ?? []).filter((value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)))
+  for (const text of purgedTexts) {
+    if (typeof text !== 'string' || text.length < 4) continue
+    hashNeedles.add(sha256Hex(text))
+  }
+  for (const text of rawHashTexts ?? []) {
+    if (typeof text !== 'string' || text.length < 4) continue
+    hashNeedles.add(sha256Hex(text))
+  }
   const result = {
     generationsRemoved: [],
     generationsRewritten: 0,
@@ -1003,10 +1291,12 @@ async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, pu
     try { entries = await readdir(dir, { withFileTypes: true }) } catch { entries = [] }
     for (const entry of entries) {
       const full = join(dir, entry.name)
-      if (await pathContainsAny(full, needles)) {
+      if (await pathContainsAny(full, needles) || await pathContainsAnyHash(full, hashNeedles)) {
         if (await removeEntryPath(full, root)) {
           result[counter] += 1
           if (idList !== null) result[idList].push(entry.name)
+        } else {
+          result.residue.push(entry.name)
         }
       }
     }
@@ -1023,6 +1313,8 @@ async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, pu
         if (await removeEntryPath(full, root)) {
           result.backupsRemoved += 1
           result.backupNames.push(entry.name)
+        } else {
+          result.residue.push(entry.name)
         }
       }
     }
@@ -1053,6 +1345,7 @@ async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, pu
           const serialized = JSON.stringify(rest)
           let hit = false
           if (bufferHasAny(Buffer.from(serialized, 'utf8'), needles)) hit = true
+          if (!hit && bufferHasHash(Buffer.from(serialized, 'utf8'), hashNeedles)) hit = true
           if (!hit && table === 'tokens' && typeof rest.sessionId === 'string' && purgedSessionIds.has(rest.sessionId)) hit = true
           if (hit) {
             try {
@@ -1096,14 +1389,19 @@ async function cleanupPurgeArtifacts({ repo, root, removedIds, removedIdList, pu
     if (base === 'generations' || base === 'backups' || base === 'dreams' || base === 'captures' || base === 'quarantine') {
       // Handled above; if something survived there, remove the top-level entry.
       const entry = join(root, base, relative.split('/')[1] ?? '')
-      if (await removeEntryPath(entry, root)) result.otherFilesRemoved += 1
+      if (existsSync(entry)) {
+        await removeEntryPath(entry, root)
+        if (existsSync(entry)) result.residue.push(relative)
+        else result.otherFilesRemoved += 1
+      }
       continue
     }
     // Unknown cache/artifact file: safe to remove (everything outside the
     // current generation, coordination db and hash-only audit is rebuilt).
     try {
       await rm(file.path, { force: true })
-      result.otherFilesRemoved += 1
+      if (existsSync(file.path)) result.residue.push(relative)
+      else result.otherFilesRemoved += 1
     } catch {
       result.residue.push(relative)
     }
@@ -1520,9 +1818,19 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
     let planSummary = null
 
     const commit = await repo.commit((draft) => {
-      const plan = computePurgePlan(draft, { objectId, query, text })
+      let plan = computePurgePlan(draft, { objectId, query, text })
+      // `/memory purge <text>` and older bridge/command callers may pass the
+      // same value as both objectId and text. If it is not a known object id,
+      // fall back to the text/query purge instead of failing with not-found.
+      if (
+        plan.error !== undefined && plan.error.code === 'not-found' &&
+        typeof objectId === 'string' && objectId.length > 0 &&
+        ((typeof text === 'string' && text.trim().length > 0) || (typeof query === 'string' && query.trim().length > 0))
+      ) {
+        plan = computePurgePlan(draft, { query, text })
+      }
       if (plan.error !== undefined) throw lifecycleError(plan.error.code, plan.error.message)
-      const { removed, purgedTexts, purgedHashes, hashTexts, subjectKeys, sourceRefs, scope, targetSessions } = plan
+      const { removed, purgedTexts, rawHashTexts, purgedHashes, hashTexts, subjectKeys, sourceRefs, scope, targetSessions } = plan
       // drop objects
       const removedIds = { details: [], keys: [], experiences: [], capabilities: [] }
       for (const layer of LAYERS) {
@@ -1575,6 +1883,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
           total: removedIds.details.length + removedIds.keys.length + removedIds.experiences.length + removedIds.capabilities.length,
         },
         purgedTexts,
+        rawHashTexts,
         hashTexts,
         purgedHashes,
         targetSessions,
@@ -1602,6 +1911,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
       removedIds: removedIdSet,
       removedIdList,
       purgedTexts: planSummary.purgedTexts,
+      rawHashTexts: planSummary.rawHashTexts,
       purgedHashes: planSummary.purgedHashes,
       purgedSessionIds: new Set(planSummary.targetSessions),
       currentRevision: commit.revision,

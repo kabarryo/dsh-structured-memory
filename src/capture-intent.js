@@ -201,6 +201,9 @@ export const NEGATIVE_SAMPLES = Object.freeze([
   "Don't remember this",
   'Do not memorize that',
   'Forget this, please',
+  "I can't remember this",
+  'I cannot remember that',
+  '帮我确认一下他记住这个没有',
   // self-statements / responses, not requests to the assistant
   '好的，我记住了',
   '我记下了',
@@ -223,6 +226,13 @@ const DONT_FORGET_EN_RE = /\b(?:don'?t|do not|never)\s+forget\b/i
 
 /** Recall questions (e.g. 你记得吗 / 还记得吗 / 记住了吗 / do you remember). */
 const RECALL_QUESTION_RE = /(?:你|您)(?:还|是否|有没有|是不是)?(?:记得|记着|记住|记起)|还记得|记不记得|是否记得|记得吗|记得不|(?:^|[，。；;！!\s])(?:你|您)?(?:还)?记住了?吗|记住了?没(?:有)?|记住没有|\b(?:do|did|can|could|would|will|have|are|were|is)\s+(?:you|u|we|they|he|she|it)\s+(?:still\s+)?(?:remember|recall|memorize|know)\b|\bdo\s+i\s+remember\b|\bremember\s*\?/i
+
+/**
+ * A question about whether someone remembers something ("帮我确认一下他记住这个没有",
+ * "I can't remember this") is not an instruction to store anything.
+ */
+const EN_UNABLE_REMEMBER_RE = /\b(?:can'?t|cannot|can not|couldn'?t|could not|unable to|not able to|don'?t|do not|didn'?t|did not|won'?t|wouldn'?t|shouldn'?t|never)\s+(?:really\s+|even\s+)?(?:remember|recall|memorize)\b/i
+const RECALL_META_QUESTION_RE = /(?:确认|检查|核实|看看|看下|问一下)[^。！？!?\n]{0,20}(?:记住|记着|记下|记录|记得)|(?:记住|记着|记下|记录)[^。！？!?\n]{0,16}(?:没有|了吗|没(?:有)?[?？]?|了没)\s*[?？]?\s*$/i
 
 /** First-person statements that report the speaker's own memory, not a request. */
 const SELF_STATEMENT_RE = /(?:^|[，。；;！!\n]\s*)(?:好的[，,]?\s*)?我(?:已经|已|先|会|来|这就|刚才|昨天)?(?:记住|记下|记了|记着|记一下|记录一下|记下来)/
@@ -253,8 +263,8 @@ export function detectExplicitMemoryRequest(text) {
   if (probe.length === 0) return noMatch()
 
   const hasDontForget = DONT_FORGET_EN_RE.test(probe)
-  if (!hasDontForget && (NEGATION_ZH_RE.test(probe) || NEGATION_EN_RE.test(probe))) return noMatch()
-  if (RECALL_QUESTION_RE.test(probe)) return noMatch()
+  if (!hasDontForget && (NEGATION_ZH_RE.test(probe) || NEGATION_EN_RE.test(probe) || EN_UNABLE_REMEMBER_RE.test(probe))) return noMatch()
+  if (RECALL_QUESTION_RE.test(probe) || RECALL_META_QUESTION_RE.test(probe)) return noMatch()
   if (SELF_STATEMENT_RE.test(probe) || SELF_STATEMENT_EN_RE.test(probe)) return noMatch()
 
   // A question mark with no polite request marker is treated as a question,
@@ -271,6 +281,73 @@ export function detectExplicitMemoryRequest(text) {
     // Keep scanning: a strong phrase later in the table wins over a weak one.
   }
   return weak ?? noMatch()
+}
+
+// ---------------------------------------------------------------------------
+// "do not remember this" detection (plan §4.6 / P3)
+// ---------------------------------------------------------------------------
+
+/** "别忘了/不要忘记" is a request TO remember, never a forget instruction. */
+const ZH_DONT_FORGET_RE = /(?:不要|别|不能|千万别|一定别|千万別)忘(?:记)?/
+
+/** Explicit imperative "forget this / 忘掉这个": deliberately narrow. */
+const FORGET_ZH_RE = /(?:^|[，。；;！!\n\s])(?:请|麻烦|帮我|帮忙|我想|我要)?(?:把)?(?:这个|这件事|这件事儿|这点|这段|这条|它|刚才(?:说|讲|提)的?[^。！？!?\n]{0,12})(?:给)?(?:忘掉|忘记)|(?:^|[，。；;！!\n\s])(?:请|麻烦|帮我|帮忙|我想|我要)?(?:忘掉|忘记)(?:这个|这件事|这件事儿|这点|这段|这条|它|刚才(?:说|讲|提)的?[^。！？!?\n]{0,12})/
+
+/**
+ * Detect a narrow natural-language request NOT to remember something.
+ * Positive phrase overlap is impossible by construction: "请记住，不要忘记…"
+ * and "don't forget…" are positive memory requests and return matched:false.
+ *
+ * @param {string} text raw user message text
+ * @returns {{matched:boolean, phrase?:string}}
+ */
+export function detectForgetRequest(text) {
+  const raw = typeof text === 'string' ? text : String(text ?? '')
+  const publicText = stripPrivateSpans(raw).text
+  if (publicText.trim().length === 0) return { matched: false }
+  const probe = publicText.replace(/```[\s\S]*?```/g, ' ').trim()
+  if (probe.length === 0) return { matched: false }
+  if (DONT_FORGET_EN_RE.test(probe) || ZH_DONT_FORGET_RE.test(probe)) return { matched: false }
+  const match = NEGATION_ZH_RE.exec(probe) ?? NEGATION_EN_RE.exec(probe) ?? FORGET_ZH_RE.exec(probe)
+  if (match === null) return { matched: false }
+  return { matched: true, phrase: String(match[0] ?? '').trim() }
+}
+
+/**
+ * Extract the target phrase(s) a "do not remember" message refers to. Used to
+ * locate an existing object or to write a hash-only suppression when nothing
+ * can be located. Never returns the instruction itself.
+ *
+ * @param {string} text raw user message text
+ * @returns {string[]}
+ */
+export function extractForgetTargetPhrases(text) {
+  const publicText = stripPrivateSpans(text ?? '').text
+  if (publicText.trim().length === 0) return []
+  const out = []
+  const add = (value) => {
+    if (typeof value !== 'string') return
+    const trimmed = value.trim()
+    if (trimmed.length >= 2 && trimmed.length <= 2000 && !out.includes(trimmed)) out.push(trimmed)
+  }
+  // Quoted targets: 「…」 “…” "…" '…' 『…』 《…》.
+  for (const match of publicText.matchAll(/[「“"'『《]([^」”"'』》]{2,500})[」”"'』》]/g)) add(match[1])
+  // Anything after a colon is usually the target of "不要记这个：…".
+  const colon = publicText.match(/[:：]\s*([^。！？!?\n]{2,500})/)
+  if (colon !== null) add(colon[1])
+
+  // Residual after removing the instruction phrase and common filler words.
+  let residual = publicText.replace(NEGATION_ZH_RE, ' ').replace(NEGATION_EN_RE, ' ').replace(FORGET_ZH_RE, ' ')
+  residual = residual
+    .replace(new RegExp(
+      "(?:请|麻烦|帮我|帮忙|把|将|这个|这件事儿|这件事|这点|这段|这条|它|刚才的?|说的话|记下来|记住|记一下|记着|记下|记录|保存下来|保存|存下来|写进(?:长期记忆|记忆|memory)|了|吧|的|please|this|that|it|about|do not|don't|forget|remember|memorize)",
+      'gi',
+    ), ' ')
+    .replace(/[，。；;！!？?、:："'“”‘’「」『』《》()（）\[\]【】]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  add(residual)
+  return out
 }
 
 /**

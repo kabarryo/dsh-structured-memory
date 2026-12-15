@@ -1590,9 +1590,9 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
 
   async function actionForget({ repo, runtime, body }) {
     const objectId = requireString(body, 'objectId', { max: 200 })
-    const modeRaw = typeof body?.mode === 'string' && body.mode.trim().length > 0 ? body.mode.trim().toLowerCase() : 'archive'
+    const modeRaw = typeof body?.mode === 'string' && body.mode.trim().length > 0 ? body.mode.trim().toLowerCase() : 'suppress'
     if (modeRaw !== 'archive' && modeRaw !== 'suppress') {
-      throw httpError(400, 'invalid-mode', 'mode must be "archive" or "suppress"')
+      throw httpError(400, 'invalid-mode', 'mode must be "suppress" (default) or "archive" (explicit preserve)')
     }
     const reason = typeof body?.reason === 'string' ? stripPrivateSpans(body.reason).text.trim().slice(0, 2000) : ''
     let outcome

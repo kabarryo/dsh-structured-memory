@@ -2439,9 +2439,12 @@ function destHint(value) {
       }
 
       async function forget(objectId, mode) {
+        const effective = mode === 'archive' ? 'archive' : 'suppress'
         await withBusy(setListBusy, async () => {
-          await post('forget', { objectId, mode: mode || 'archive', reason: 'ui' })
-          ok(mode === 'suppress' ? '已抑制并归档该对象（后续捕获/梦境不会重新抽取）' : '已归档该对象（普通 forget，不物理删除）')
+          await post('forget', { objectId, mode: effective, reason: 'ui' })
+          ok(effective === 'suppress'
+            ? '已遗忘并抑制该对象（目标、派生与根证据从默认检索/注入隐藏；后续捕获/梦境不会重新抽取；不物理删除）'
+            : '已归档该对象（显式保留模式：不写抑制，默认检索/注入隐藏；不物理删除，可审计）')
           setSelected(null)
           await loadList(tab, query.trim(), statusFilter, cursor)
           await loadOverview(true)
@@ -2921,7 +2924,7 @@ function destHint(value) {
           return h('div', { className: 'dsv-detail' }, h('div', { className: 'dsv-empty' }, [
             h('div', { key: 'i', className: 'dsv-empty-icon' }, v3Icon('layers', 18)),
             h('div', { key: 't', className: 'dsv-empty-title' }, '选择左侧条目查看证据链'),
-            h('div', { key: 'h', className: 'dsv-empty-hint' }, meta.desc + ' 详情展示对象原文、直接与根证据、派生 children 与状态；可做用户反馈、归档、抑制与隐私擦除。'),
+            h('div', { key: 'h', className: 'dsv-empty-hint' }, meta.desc + ' 详情展示对象原文、直接与根证据、派生 children 与状态；可做用户反馈、遗忘（默认抑制重抽取）、仅归档保留与隐私擦除。'),
           ]))
         }
         if (selected.found !== true) return h('div', { className: 'dsv-detail' }, h('div', { className: 'dsv-empty' }, '未找到该对象。'))
@@ -3016,8 +3019,8 @@ function destHint(value) {
           ]))
         }
         actionNodes.push(h('div', { key: 'danger', className: 'dsv-actions' }, [
-          h('button', { key: 'a', type: 'button', className: 'dsv-btn sm', disabled: listBusy, onClick: () => void forget(obj.id, 'archive') }, [v3Icon('archive', 12), '归档（forget）']),
-          h('button', { key: 's', type: 'button', className: 'dsv-btn sm', disabled: listBusy, onClick: () => void forget(obj.id, 'suppress') }, [v3Icon('shield', 12), '抑制重抽取']),
+          h('button', { key: 's', type: 'button', className: 'dsv-btn sm', disabled: listBusy, onClick: () => void forget(obj.id, 'suppress') }, [v3Icon('shield', 12), '遗忘（抑制重抽取）']),
+          h('button', { key: 'a', type: 'button', className: 'dsv-btn sm', disabled: listBusy, onClick: () => void forget(obj.id, 'archive') }, [v3Icon('archive', 12), '仅归档（保留，不抑制）']),
           h('span', { key: 'sp', className: 'dsv-spacer' }),
           armPurge === obj.id
             ? [

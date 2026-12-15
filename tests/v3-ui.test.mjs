@@ -344,7 +344,7 @@ test('v3 ui: layer explorer lists items, opens evidence detail and fires feedbac
   byClass(tree, 'dsv-item')[0].props.onClick()
   tree = await ui.render(ui.mod.__internals.V3Panel)
   txt = textOf(tree)
-  mustInclude(txt, ['证据链', '根证据 1', 'primary 来源族 1', 'primary', '原话', '派生它的对象', '用户反馈', '有用', '没用', '已过期', '已纠正', '归档（forget）', '抑制重抽取', '隐私硬擦除'], 'detail')
+  mustInclude(txt, ['证据链', '根证据 1', 'primary 来源族 1', 'primary', '原话', '派生它的对象', '用户反馈', '有用', '没用', '已过期', '已纠正', '遗忘（抑制重抽取）', '仅归档（保留，不抑制）', '隐私硬擦除'], 'detail')
   assertEqual(byClass(tree, 'dsv-evidence').length, 1)
   // feedback action
   const useful = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '有用')[0]
@@ -355,11 +355,21 @@ test('v3 ui: layer explorer lists items, opens evidence detail and fires feedbac
   assert(ui.calls.some((c) => c.action === 'feedback' && c.body.objectId === 'k_abc123' && c.body.result === 'useful'), 'feedback action should be posted')
   // forget action
   tree = await ui.render(ui.mod.__internals.V3Panel)
-  const archive = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '归档（forget）')[0]
-  assert(archive, 'archive button expected')
-  archive.props.onClick()
+  // explicit preserve mode stays available but is clearly labelled as archive-only
+  const archiveButton = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '仅归档（保留，不抑制）')[0]
+  assert(archiveButton, 'explicit archive button expected')
+  archiveButton.props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 80))
-  assert(ui.calls.some((c) => c.action === 'forget' && c.body.objectId === 'k_abc123' && c.body.mode === 'archive'), 'forget action should be posted')
+  assert(ui.calls.some((c) => c.action === 'forget' && c.body.objectId === 'k_abc123' && c.body.mode === 'archive'), 'explicit archive should post mode=archive')
+  // reopen the detail and use the default forget button (suppression)
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const forgetButton = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '遗忘（抑制重抽取）')[0]
+  assert(forgetButton, 'default forget button expected')
+  forgetButton.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert(ui.calls.some((c) => c.action === 'forget' && c.body.objectId === 'k_abc123' && c.body.mode === 'suppress'), 'default UI forget should post suppression')
   // switch to L1: detail view shows source/compaction metadata and files
   tree = await ui.render(ui.mod.__internals.V3Panel)
   const detailTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('详细情报'))[0]

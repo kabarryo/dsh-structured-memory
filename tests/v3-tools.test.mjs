@@ -320,11 +320,11 @@ test('v3 tools: remember accepts messageSeq as the bound locator and stores sour
   } finally { await env.dispose() }
 })
 
-test('v3 tools: remember accepts a normalized partial quote contained in the bound user message (messageText fallback)', async () => {
+test('v3 tools: remember accepts normalized full-message/sentence/clause quotes only (no substring fallback)', async () => {
   const env = await setup()
   try {
     const agent = agentOf('s1')
-    const text = '用户要求把端口固定为 3080，以后都这样'
+    const text = '用户要求：端口固定为 3080，以后都这样'
     const token = await issue(env.repo, { text, seq: 9 })
     const result = await env.tools.remember.execute({
       content: '端口固定为 3080',
@@ -338,20 +338,49 @@ test('v3 tools: remember accepts a normalized partial quote contained in the bou
     assertEqual(detail.source.actor, 'user')
     assertEqual(detail.source.sessionId, 's1')
     assertEqual(env.repo.getCaptureRequest(token.id).usedAt !== null, true)
-    // a 1-character quote is not a valid citation even though it is a substring
+    // A partial substring inside a clause is not a valid citation: the ledger
+    // no longer keeps messageText, so only full message/sentence/clause hashes
+    // can verify a quote.
     const token2 = await issue(env.repo, { text, seq: 9 })
     await expectToolError(
-      () => env.tools.remember.execute({ content: '端', quote: '端', captureRequestId: token2.id }, { agent }),
-      /not-user-request|quote does not match/, 'too-short quote rejected',
+      () => env.tools.remember.execute({ content: '端口固定', quote: '端口固定', captureRequestId: token2.id }, { agent }),
+      /not-user-request|quote does not match/, 'partial substring quote rejected',
     )
     assertEqual(env.repo.getCaptureRequest(token2.id).usedAt, null)
-    // fabricated quote that is not a substring of the bound message is rejected
+    // a 1-character quote is not a valid citation either
+    const token1 = await issue(env.repo, { text, seq: 9 })
+    await expectToolError(
+      () => env.tools.remember.execute({ content: '端', quote: '端', captureRequestId: token1.id }, { agent }),
+      /not-user-request|quote does not match/, 'too-short quote rejected',
+    )
+    assertEqual(env.repo.getCaptureRequest(token1.id).usedAt, null)
+    // fabricated quote that is not part of the bound message is rejected
     const token3 = await issue(env.repo, { text, seq: 9 })
     await expectToolError(
       () => env.tools.remember.execute({ content: '端口是 9999', quote: '端口是 9999', captureRequestId: token3.id }, { agent }),
       /not-user-request|quote does not match/, 'fabricated quote rejected',
     )
     assertEqual(await env.repo.currentRevision(), 1)
+  } finally { await env.dispose() }
+})
+
+test('v3 tools: a removed legacy messageText is not used as a substring quote fallback', async () => {
+  const env = await setup()
+  try {
+    const agent = agentOf('s1')
+    const text = '用户要求把端口固定为 3080，以后都这样'
+    const token = await issue(env.repo, { text, seq: 9 })
+    // Simulate an old ledger row: even if messageText were present, consumeToken
+    // and remember must ignore it (only hashes/seq are authoritative).
+    env.repo.coordination.db.prepare('UPDATE tokens SET messageText = ? WHERE id = ?').run(text, token.id)
+    await expectToolError(
+      () => env.tools.remember.execute({ content: '端口固定为 3080', quote: '端口固定为 3080', captureRequestId: token.id }, { agent }),
+      /not-user-request|quote does not match/, 'legacy messageText is not a quote fallback',
+    )
+    // The full message itself is still a valid hash-bound quote.
+    const ok = await env.tools.remember.execute({ content: '端口固定为 3080', quote: text, captureRequestId: token.id }, { agent })
+    assertEqual(ok.ok, true)
+    assertEqual(env.repo.getCaptureRequest(token.id).messageText, null, 'consuming clears any legacy messageText')
   } finally { await env.dispose() }
 })
 
@@ -581,32 +610,33 @@ test('v3 tools: get_memory expands evidence + children; unknown ids return found
 // forget_memory
 // ---------------------------------------------------------------------------
 
-test('v3 tools: forget_memory archives/suppresses via lifecycle and refuses privacy purge as operator-only', async () => {
+test('v3 tools: forget_memory defaults to suppression, keeps explicit archive, and refuses privacy purge as operator-only', async () => {
   const env = await setup()
   try {
     await seed(env.repo)
     const agent = agentOf('s1')
     const key = (await env.repo.readCurrent()).store.keys.find((item) => item.status === 'active')
+    const candidate = (await env.repo.readCurrent()).store.keys.find((item) => item.status === 'candidate')
     // purge mode is never exposed to the model
     await expectToolError(
       () => env.tools.forget_memory.execute({ id: key.id, mode: 'purge' }, { agent }),
       /operator-only|memory purge/, 'purge is operator-only',
     )
     assertEqual((await env.repo.readCurrent()).store.keys.find((item) => item.id === key.id).status, 'active')
-    // archive (default)
-    const archived = await env.tools.forget_memory.execute({ id: key.id, reason: 'outdated' }, { agent })
+    // explicit archive is the preserve mode: no suppression is written
+    const archived = await env.tools.forget_memory.execute({ id: candidate.id, mode: 'archive', reason: 'outdated' }, { agent })
     assertEqual(archived.ok, true)
     assertEqual(archived.mode, 'archive')
     let current = await env.repo.readCurrent()
-    assertEqual(current.store.keys.find((item) => item.id === key.id).status, 'archived')
+    assertEqual(current.store.keys.find((item) => item.id === candidate.id).status, 'archived')
     assertEqual(current.store.details.length, 2, 'archive never deletes evidence')
     assertEqual(current.store.suppressions.length, 0, 'archive adds no suppression')
-    // suppress on a candidate key adds a durable suppression
-    const candidate = current.store.keys.find((item) => item.status === 'candidate')
-    const suppressed = await env.tools.forget_memory.execute({ id: candidate.id, mode: 'suppress', reason: 'do not remember' }, { agent })
+    // default forget = suppression + tombstone
+    const suppressed = await env.tools.forget_memory.execute({ id: key.id, reason: 'do not remember' }, { agent })
     assertEqual(suppressed.ok, true)
+    assertEqual(suppressed.mode, 'suppress')
     current = await env.repo.readCurrent()
-    assertEqual(current.store.keys.find((item) => item.id === candidate.id).status, 'archived')
+    assertEqual(current.store.keys.find((item) => item.id === key.id).status, 'archived')
     assert(current.store.suppressions.length >= 1, 'suppress writes a suppression record')
     assert(current.store.suppressions.some((item) => item.createdBy === 'user'))
     // invalid mode

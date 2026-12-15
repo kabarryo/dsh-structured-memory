@@ -471,7 +471,7 @@ test('forgetObject archive on an L1 detail: tombstone flag on the detail + casca
   const env = await makeRepo()
   try {
     const seed = await seedCore(env.repo)
-    const result = await forgetObject(env.repo, { objectId: seed.dC.id, now: NOW })
+    const result = await forgetObject(env.repo, { objectId: seed.dC.id, mode: 'archive', now: NOW })
     assertEqual(result.ok, true, JSON.stringify(result))
     assertEqual(result.targetLayer, 'detail')
     assertEqual(result.archived.sort(), [seed.dC.id, seed.kC.id, seed.eB.id].sort(), 'detail + dependent candidate key + its experience')

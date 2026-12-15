@@ -12,6 +12,7 @@
 
 import { listPendingReviews, readDreamArtifacts } from './dream/queue.js'
 import { recallMemory, getMemory } from './retrieval/expand.js'
+import { findRecord } from './schema/invariants.js'
 import { startOfLocalDay } from './util.js'
 import { resolve, join, isAbsolute } from 'node:path'
 
@@ -261,17 +262,48 @@ export function createCommandHandlers(runtime) {
       }
       if (verbLower === 'forget') {
         const id = rest[0]
-        const mode = rest[1] === 'suppress' ? 'suppress' : 'archive'
-        if (!id) return { kind: 'error', text: '用法：/memory forget <id> [archive|suppress]' }
+        const requestedMode = typeof rest[1] === 'string' ? rest[1].toLowerCase() : ''
+        const mode = requestedMode === '' || requestedMode === 'suppress' || requestedMode === 'tombstone' || requestedMode === 'forget'
+          ? 'suppress'
+          : (requestedMode === 'archive' ? 'archive' : null)
+        if (!id) return { kind: 'error', text: '用法：/memory forget <id> [suppress|archive]（默认 suppress：遗忘并抑制重抽取）' }
+        if (mode === null) return { kind: 'error', text: `未知模式「${rest[1]}」：可用 suppress（默认，遗忘+抑制）或 archive（显式保留，不写抑制、不物理删除）。` }
         const applied = await runtime.forget({ objectId: id, mode, reason: 'user /memory forget' })
-        return { kind: applied.ok === true ? 'success' : 'error', text: applied.ok === true ? `已${mode === 'suppress' ? '抑制' : '归档'} ${id}（普通 forget 不物理删除）。` : `未能遗忘：${applied.message ?? applied.code ?? 'error'}` }
+        if (applied.ok !== true) return { kind: 'error', text: `未能遗忘：${applied.message ?? applied.code ?? 'error'}` }
+        return {
+          kind: 'success',
+          text: mode === 'suppress'
+            ? `已遗忘并抑制 ${id}（目标、派生对象与根证据已从默认检索/注入隐藏；后续捕获与梦境不会重新抽取；不物理删除）。`
+            : `已归档 ${id}（显式保留模式：不写抑制，默认检索/注入仍隐藏；不物理删除，可 operator 审计）。`,
+        }
       }
       if (verbLower === 'purge') {
         const text = rest.filter((token) => token !== '--confirm' && token !== 'confirm').join(' ')
         const confirmed = rest.includes('--confirm') || rest.includes('confirm')
         if (text.length === 0) return { kind: 'error', text: '用法：/memory purge <id 或文本> --confirm（隐私硬擦除，不可恢复；普通忘记请用 /memory forget）' }
         if (!confirmed) return { kind: 'error', text: '隐私硬擦除需要二次确认：请追加 --confirm。此操作会删除所有层、索引、梦境草稿与备份中的相关正文。' }
-        const applied = await runtime.purge({ objectId: text, text, confirm: true })
+        // Resolve a known object id first; otherwise purge by text. Passing a
+        // text value as `objectId` made every `/memory purge <text>` fail with
+        // not-found (F10b).
+        let knownId = null
+        try {
+          // Inspect the raw store so a tombstoned/archived (hidden) object can
+          // still be hard-erased by id; getMemory hides forgotten records.
+          const repo = repoOf()
+          if (repo !== null && repo !== undefined && typeof repo.readCurrent === 'function') {
+            const current = await repo.readCurrent()
+            if (findRecord(current.store, text) !== null) knownId = text
+          }
+        } catch { /* fall through */ }
+        try {
+          if (knownId === null && typeof runtime.get === 'function') {
+            const found = await runtime.get(text)
+            if (found?.found === true) knownId = text
+          }
+        } catch { /* treat as text */ }
+        const applied = knownId !== null
+          ? await runtime.purge({ objectId: knownId, confirm: true })
+          : await runtime.purge({ objectId: null, text, confirm: true })
         return { kind: applied.ok === true ? 'success' : 'error', text: applied.ok === true ? `已执行隐私硬擦除并生成修订 ${applied.revision}。注意：DSH 自己的会话日志不会被删除，如需清除请使用 DSH 的会话删除功能。` : `硬擦除失败：${applied.message ?? applied.code ?? 'error'}` }
       }
       if (verbLower === 'migrate') {

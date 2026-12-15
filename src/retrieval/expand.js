@@ -12,6 +12,7 @@ import {
 } from '../schema/invariants.js'
 import { truncateChars } from '../util.js'
 import { search } from './search.js'
+import { hiddenRecordIds } from '../lifecycle.js'
 
 function asArray(value) {
   return Array.isArray(value) ? value : []
@@ -118,9 +119,14 @@ export function expandMemory(store, id, { revision = null } = {}) {
   }
 }
 
-/** Latest-revision expansion for one id. */
-export async function getMemory(repo, id) {
+/**
+ * Latest-revision expansion for one id. By default tombstoned/suppressed
+ * records (and their hidden evidence-graph relatives) are reported as not
+ * found; `includeHidden` is an operator/audit-only escape hatch.
+ */
+export async function getMemory(repo, id, { includeHidden = false } = {}) {
   const current = await repo.readCurrent()
+  if (!includeHidden && hiddenRecordIds(current.store).has(id)) return { found: false }
   return expandMemory(current.store, id, { revision: current.revision })
 }
 

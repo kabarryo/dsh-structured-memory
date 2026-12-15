@@ -23,7 +23,7 @@
 import { randomBytes } from 'node:crypto'
 import { ensureConfig, requireModel } from '../config.js'
 import { estimateTokensCjkAware, startOfLocalDay } from '../util.js'
-import { stripPrivateSpans } from '../schema/privacy.js'
+import { stripPrivateSpans, sha256Hex } from '../schema/privacy.js'
 import { isSuppressed, isTombstoned } from '../lifecycle.js'
 import { parseDreamPatch } from './patch.js'
 import { validateDreamPatch, applyValidatedPatch } from './validators.js'
@@ -72,12 +72,24 @@ function scrubText(text, maxChars = 800) {
 
 function scrubRawOutput(text) {
   let out
+  let removed = 0
   try {
-    out = stripPrivateSpans(String(text ?? '')).text
+    const stripped = stripPrivateSpans(String(text ?? ''))
+    out = stripped.text
+    removed = stripped.removed
   } catch {
     out = String(text ?? '')
   }
-  return out.length > 2000 ? `${out.slice(0, 2000)}…` : out
+  // Never persist raw model output (it may echo private memory or secrets).
+  // Diagnostics keep only non-reversible metadata: length, a hash of the
+  // public/scrubbed text, and privacy flags. Older artifacts that still hold
+  // a 2000-char prefix are matched by purge prefix needles.
+  return {
+    redacted: true,
+    length: out.length,
+    sha256: sha256Hex(out),
+    privateSpansRemoved: removed,
+  }
 }
 
 /** Coerce the host TokenUsage / a fake client's usage into the runner shape. */
