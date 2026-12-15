@@ -84,11 +84,11 @@
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
 | F1 | 保存设置（每类字段） | 面板设置卡 → “保存设置”；配置文件 | 只提交 diff；每个可编辑字段经 DSH `settings.mutate` 真正保存；重开/重启后保持；非法值有提示。 | 真实宿主 settings.mutate + bridge/UI 测试；live DSH smoke | ❓ 字段 `.volatile()` 修复（`7cf48ff`）需真实宿主验证；之前保存不可用属同类低级 bug |
-| F2 | v2 迁移（向导/命令） | 面板迁移向导、`/memory migrate --confirm` | 迁移前备份 v2；迁移不改 v2 原文件；L1/L2 全量对账；迁移元数据与内容同一事务；崩溃后可恢复；完成后立即看到四层数据与注入。 | 真实 v2 fixture（22 会话/33 画像点）+ 崩溃/重试 + 真实入口 | ⚠️ 主路径可用；元数据在 commit 外写、崩溃后不可修复；备份/提交前不重校验 fingerprint；迁移可能 heal 冲突（F13 / S4、S2） |
-| F3 | v2 变更后重新导入 | 面板“重新导入 v2 差异”、`/memory migrate --confirm`/reimport | dirty 检测正确；仅 title/category/files/updatedAt 变化也能导入（不能被 content-derived ID 丢弃）；未完整表示时保持 dirty:true；当前 fingerprint 与记录一致。 | 仅元数据变化 reimport 测试 + dirty 断言 + 存储断言 | ⚠️ metadata-only 更新被丢并清 dirty；`reconcileV2Migration` 未接线且 private-only 误报（F13 / S4） |
+| F2 | v2 迁移（向导/命令） | 面板迁移向导、`/memory migrate --confirm` | 迁移前备份 v2；迁移不改 v2 原文件；L1/L2 全量对账；迁移元数据与内容同一事务；崩溃后可恢复；完成后立即看到四层数据与注入。 | 真实 v2 fixture（22 会话/33 画像点）+ 崩溃/重试 + 真实入口 | ⚠️→B1：S4 修复已实现并有回归（meta 同事务 + manifest 修复、fingerprint 复核、reconcile 接线）；S2 heal 已加锁；待 B6 独立入口验收（F13 / S4、S2） |
+| F3 | v2 变更后重新导入 | 面板“重新导入 v2 差异”、`/memory migrate --confirm`/reimport | dirty 检测正确；仅 title/category/files/updatedAt 变化也能导入（不能被 content-derived ID 丢弃）；未完整表示时保持 dirty:true；当前 fingerprint 与记录一致。 | 仅元数据变化 reimport 测试 + dirty 断言 + 存储断言 | ⚠️→B1：S4 已实现 metadata-only variant reimport、profile 旧 active key supersede、幂等与 dirty 回归；待 B6 独立入口验收（F13 / S4） |
 | F4 | 导出/导入 | 面板导出/导入（预览→确认）、bridge `export`/`import.preview`/`import` | 导出含校验和；篡改拒绝；导入先预览、确认后应用；trust 降级为候选而不是自动 active；`<private>` 再脱敏；合并/替换等模式结果正确。 | bridge 真实 HTTP + client 点击 + store 断言 | ❓ 有桥接测试；真实入口/UI 待独立验证 |
 | F5 | 七区面板渲染与交互 | 桌面版面板各页签 | 真实数据下各页签正常渲染，无控制台错误；点击/筛选/分页/详情/证据链/时间线/迁移向导可用；窄屏/主题/键盘基本可用（视觉由用户确认）。 | 真实 bridge 响应 → client 渲染；独立验收员操作；用户视觉确认 | ❓ 只用手写夹具测过；注入卡不展示实际 pinned 快照、diff 不展示旧值、usage 缺失（A5、M6 / U2） |
-| F6 | 故障/健康可见 | 面板 doctor、`/memory doctor`、overview 告警 | 备份失败、索引重建、捕获补录不可用、模型缺失、锁超时、捕获漏项都出现在 health/doctor，不静默吞掉；`backupsOnStartup` 只在成功时为真。 | 故障注入 + doctor 断言 + 真实 DSH | ⚠️ 启动自动备份失败被 `.catch(()=>{})` 吞掉且不计入 health（F3 / S3） |
+| F6 | 故障/健康可见 | 面板 doctor、`/memory doctor`、overview 告警 | 备份失败、索引重建、捕获补录不可用、模型缺失、锁超时、捕获漏项都出现在 health/doctor，不静默吞掉；`backupsOnStartup` 只在成功时为真。 | 故障注入 + doctor 断言 + 真实 DSH | ⚠️→B1：S3 启动备份失败已写入 `runtime.health.backup`/doctor（`backupsOnStartup` 仅成功后为真），有故障注入回归；其它健康项待后续批次与 B6 实机验证（F3 / S3） |
 
 ## G. 入口通用项
 
@@ -103,6 +103,7 @@
 | 日期 | 变更 | 执行人 |
 |---|---|---|
 | 2026-12-15 | 初始基线建立（HEAD `4437886`）；状态来自 2026-12-15 复核与 live 只读检查；未开始整改实现。 | B0 基线 |
+| 2026-12-15 | B1 / S1–S4 实现并提交 `9954b92`；三项新增回归文件共 24 条，`npm test` 346/346；独立 `verify-b1` 无 P0/P1。F2/F3/F6 标为“修复实现、待 B6 独立入口验收”，其余行状态未变。 | 整改实施 |
 
 ---
 

@@ -148,8 +148,8 @@
 
 | 批次 | 范围 | 出口条件 |
 |---|---|---|
-| **B0 冻结与基线**（进行中） | 更新原计划状态与本计划链接；输出本计划与防复发策略；建立验收矩阵和入口对账（`npm run audit:wiring` 红基线 11 条）；停自动写入前冷备份（用户执行/确认）；补出每个 P0/P1 的失败复现测试骨架；README 的口径在 U3 统一。 | 不再宣称 v3.0.0 完成；所有 F/A 有对应任务；验收矩阵基线建立；入口对账红基线记录在案；测试基线 322/322 记录在案。 |
-| **B1 M1 存储与迁移** | S1 → S2 → S3 → S4；S1/S2 可先于 S3/S4。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿；M1 出口满足；无 P0 存储项。 |
+| **B0 冻结与基线**（部分完成） | 原计划状态、本计划、防复发策略、验收矩阵、入口对账红基线（11 条）已落地；**停自动写入前冷备份/是否暂停 live 自动路径待用户确认**；失败复现骨架随各任务补出；README 口径在 U3 统一。 | 不再宣称 v3.0.0 完成；所有 F/A 有对应任务；验收矩阵基线建立；入口对账红基线记录在案；测试基线 322/322 记录在案。 |
+| **B1 M1 存储与迁移**（已完成，待 B6 独立验收） | S1–S4 全部实现并提交 `9954b92`；新增 24 条回归（含复核后补的 profile 旧 active key supersede、retention 读重试）。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿（346/346）；独立 `verify-b1` 未发现 P0/P1 阻断；历史 P2/P3 备注见 §9。 |
 | **B2 M2/M5 隐私与注入** | P1、P2、P3、P4、R1、R2；P1 可提前到 B1 并行。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；无 P0/P1 隐私项。 |
 | **B3 M3 证据与复核** | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
 | **B4 M4 捕获与调度** | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
@@ -215,6 +215,29 @@
 - 修复没有引入新的自动写入路径绕过证据/隐私门；没有把旧测试中的错误行为固化下来。
 - 文档、命令、UI、配置默认值与实现一致；不再出现“已实现 = 已验收”的表述。
 - 发布决定在 G0–G5 全部满足后另行做出；本计划完成不等于自动发布。
+
+## 9. 实施进度与验证记录
+
+### B1 — store / 备份 / 迁移（2026-12-15，提交 `9954b92`）
+
+已完成 S1–S4：
+
+- **S1 同进程写串行化**：`Repository._withWriteLock` 串行化 read→stage→SQLite tx→prune/backup/restore/heal；commit 临界区改为同步 `coordination.transaction` + `publishGenerationSync`，不再在事务中 `await`；`transactionAsync` 不再把并发调用当嵌套事务；`coordinationMeta` 可在 commit 事务内原子写入，`setCoordinationMeta` 提供 CAS meta-only 写。
+- **S2 指针与 heal**：`getCurrent` 单条 SQL 读取；`healOrphans` 持仓库锁 + `BEGIN IMMEDIATE`、在锁内重读 current，使用同步 `cleanupOrphansSync`；staging 目录按 PID + 年龄保留/清理；`readCurrent` 对 retention 裁剪竞争做有限重试；`setCurrent` 自身事务化。
+- **S3 备份/恢复**：`createBackupSync` 在 `BEGIN IMMEDIATE` 内复制 numbered generations 并用只读第二连接 `VACUUM INTO`，`backup.json` 取自备份 DB 并交叉校验；临时目录 + 原子 rename + 唯一命名；恢复先完整校验（DB、meta、所有 generation manifest/checksum），在 sibling staging 组装校验后 rename 交换，失败保留原 root；启动备份失败进入 `runtime.health.backup`/doctor，不再 `.catch(()=>{})`；`_pruneHistory` 与备份/heal 同一 DB 写锁；保留最新 v2 迁移备份不被 7 天清理。
+- **S4 迁移**：迁移 meta 与 generation 同事务，manifest 带 `fileHashes` 可修复缺失 meta；v2 读取保留 raw 字节用于备份（hash 与文件一致），提交前再次读盘校验 fingerprint；metadata-only 重新导入生成确定性 variant（原记录/原 ID 保留，幂等），profile 文本变更时旧 active key 被 supersede/归档；reconcile 预期计数按 mapper 跳过 private-only 并接入迁移/重新导入；`checkV2Dirty` 使用只读连接，支持 manifest 回退。
+
+新增回归：`tests/v3-store-consistency.test.mjs`（5）、`tests/v3-backup.test.mjs`（8）、`tests/v3-migration-remediation.test.mjs`（11）；全量 **346/346**。
+
+独立验证（`verify-b1`，临时目录复现，不改仓库/live）结论：S1/S2/S3/S4 均 CONFIRMED FIXED，无 P0/P1 阻断；额外探测了 8 并发 token commit、混合 commit/rollback/purge、两实例/子进程 heal 竞争 2183 轮、40 次并发备份、6 类坏备份恢复、迁移崩溃修复等。复核后已修其 P2/P3 建议中的：profile 文本变更旧 active key（Finding 9）、`readCurrent` retention 重试（Finding 2）、staging PID 复用年龄上限（Finding 3）、`setCurrent` 事务化（Finding 5）、协调 meta 参数提前校验（Finding 13）、最新 v2 备份保留（Finding 8）。
+
+仍记录但不阻断 B1 的遗留（均为 P2/P3，建议 B6 前处理或明确文档）：
+
+- `restoreBackup` 只串行化本实例；无跨进程独占 guard（当前无生产调用，JSDoc 已注明离线/串行操作）。
+- 一个损坏的非当前历史 generation 会让后续备份校验失败直至 retention 清掉（fail-safe；可考虑跳过/隔离并警告）。
+- `__testHooks` 仍在 `migrateV2Store` 签名中（仅内部测试用，不经用户/模型输入可达）。
+- 损坏/不完整备份目录清理、`writeV2Backup` 手写快照的 hash 回退等小边界；Node 22 的 `readOnly`/`VACUUM INTO` 行为需 CI 实跑（当前本机 Node 26.15）。
+- live 自动路径的暂停/冷备份仍待用户确认；本轮未改 live 配置或 live 数据。
 
 ---
 
