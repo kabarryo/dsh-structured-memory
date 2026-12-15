@@ -17,6 +17,8 @@
  *     free: they return a cached, session-pinned snapshot and never throw.
  */
 
+import { scopeSignature } from '../retrieval/inject.js'
+
 const DEFAULT_LEASE_TTL_MS = 90_000
 const DEFAULT_HEARTBEAT_MS = 30_000
 const DEFAULT_MAX_PENDING = 256
@@ -1376,9 +1378,10 @@ export function registerSessionInjectionContext(options = {}) {
     disposed: false,
     disposer: null,
     snapshots: new Map(), // sessionId -> {revision, text, scopeSig, pinnedAt}
-    refreshing: new Map(), // sessionId -> Promise
+    refreshing: new Map(), // sessionId -> {task: Promise, epoch}
     lastAttempt: new Map(), // sessionId -> real ms
     lastContext: new Map(), // sessionId -> AssembleContext
+    epoch: null, // last seen coordination privacy_epoch
     errors: [],
     errorsCount: 0,
     calls: 0,
@@ -1395,6 +1398,24 @@ export function registerSessionInjectionContext(options = {}) {
       return Number.isFinite(value) ? value : Date.now()
     } catch { return Date.now() }
   }
+
+  /**
+   * Current privacy epoch: read from the runtime/coordination store on every
+   * call so another process's forget/purge is noticed before the next
+   * injection. Falls back to the last seen epoch when unavailable.
+   */
+  function currentEpoch() {
+    try {
+      const fromOpt = typeof opts.getPrivacyEpoch === 'function' ? opts.getPrivacyEpoch() : undefined
+      if (typeof fromOpt === 'string' && fromOpt.length > 0) return fromOpt
+      if (runtime !== null && runtime !== undefined && typeof runtime.getPrivacyEpoch === 'function') {
+        const value = runtime.getPrivacyEpoch()
+        if (typeof value === 'string' && value.length > 0) return value
+      }
+    } catch { /* ignore */ }
+    return state.epoch
+  }
+  state.epoch = currentEpoch()
 
   function recordError(error) {
     state.errorsCount += 1
@@ -1454,11 +1475,13 @@ export function registerSessionInjectionContext(options = {}) {
       let stored
       const contexts = runtime.sessionContexts
       if (contexts !== null && contexts !== undefined && typeof contexts.get === 'function') stored = contexts.get(sessionId)
-      const sessionCwd = context?.session?.header?.cwd ?? context?.session?.cwd ?? null
-      const local = stored ?? (typeof sessionCwd === 'string' && sessionCwd.length > 0
-        ? { workspace: sessionCwd, project: { root: sessionCwd } }
-        : null)
-      return JSON.stringify(local)
+      const sessionCwd = context?.session?.header?.cwd ?? context?.session?.cwd ?? context?.cwd ?? null
+      const local = stored !== undefined && stored !== null
+        ? stored
+        : (typeof sessionCwd === 'string' && sessionCwd.length > 0
+          ? { workspace: sessionCwd, project: { root: sessionCwd } }
+          : {})
+      return scopeSignature(local)
     } catch { return null }
   }
 
@@ -1470,25 +1493,31 @@ export function registerSessionInjectionContext(options = {}) {
     return false
   }
 
-  function kickRefresh(sessionId, context, pinRevision = null) {
+  function kickRefresh(sessionId, context, pinRevision = null, extra = {}) {
     if (state.disposed) return null
-    if (state.refreshing.has(sessionId)) return state.refreshing.get(sessionId)
+    const existing = state.refreshing.get(sessionId)
+    if (existing !== undefined && existing.epoch === state.epoch) return existing.task
     if (typeof opts.refreshSnapshot !== 'function') return null
     const last = state.lastAttempt.get(sessionId)
-    if (last !== undefined && Date.now() - last < REFRESH_COOLDOWN_MS) return null
+    if (last !== undefined && Date.now() - last < REFRESH_COOLDOWN_MS && extra.noCooldown !== true) return null
     state.lastAttempt.set(sessionId, Date.now())
     state.lastContext.set(sessionId, context ?? null)
     state.refreshesStarted += 1
+    const epochAtStart = state.epoch
     const task = (async () => {
       try {
         const refreshed = await opts.refreshSnapshot(sessionId, {
           forceRefresh: false,
           pinRevision,
           context,
-          reason: 'systemPrompt.context-miss',
+          ...(extra.forceRepin === true ? { forceRepin: true } : {}),
+          reason: extra.reason ?? 'systemPrompt.context-miss',
         })
         state.refreshesFinished += 1
         if (state.disposed) return
+        // An epoch change while this refresh was in flight means the result may
+        // be stale/privacy-unsafe: drop it and let the next text call refresh.
+        if (state.epoch !== epochAtStart) return
         let info = snapshotInfo(refreshed)
         if (!info.valid) info = snapshotInfo(readSnapshot(sessionId))
         if (!info.valid) return
@@ -1507,10 +1536,11 @@ export function registerSessionInjectionContext(options = {}) {
       } catch (error) {
         recordError(error)
       } finally {
-        state.refreshing.delete(sessionId)
+        const current = state.refreshing.get(sessionId)
+        if (current !== undefined && current.task === task) state.refreshing.delete(sessionId)
       }
     })()
-    state.refreshing.set(sessionId, task)
+    state.refreshing.set(sessionId, { task, epoch: state.epoch })
     task.catch(() => {})
     return task
   }
@@ -1522,16 +1552,40 @@ export function registerSessionInjectionContext(options = {}) {
       const sessionId = sessionIdOfContext(context, opts.sessionIdOf)
       if (sessionId === null) return ''
       state.lastContext.set(sessionId, context)
+
+      // P4: a privacy write (forget/purge, local or cross-process) is the one
+      // explicit exception to pin/prefix stability. Compare the stored epoch
+      // before serving any cached text; on change drop all local snapshots,
+      // bypass the refresh cooldown and force a repin to the current revision.
+      try {
+        if (runtime !== null && runtime !== undefined && typeof runtime.syncPrivacyEpoch === 'function') {
+          runtime.syncPrivacyEpoch()
+        }
+      } catch { /* ignore */ }
+      const epochNow = currentEpoch()
+      let epochChanged = false
+      if (epochNow !== state.epoch) {
+        state.epoch = epochNow
+        state.snapshots.clear()
+        state.lastAttempt.clear()
+        epochChanged = true
+      }
+
       const pin = readPin(sessionId)
       const pinRevision = pin === null ? null : pin.revision
       const cached = state.snapshots.get(sessionId)
+      const currentScopeSig = runtimeScopeSignature(sessionId, context)
 
       // Prefer the plugin's per-session cache when it is present and aligned
-      // with the pin: this lets an explicit /memory refresh show up promptly.
+      // with the pin and the current scope: this lets an explicit /memory
+      // refresh or a scoped recompute show up promptly.
       const runtimeSnap = runtimeCachedSnapshot(sessionId)
       const runtimeInfo = snapshotInfo(runtimeSnap)
-      if (runtimeInfo.valid && (pinRevision === null || runtimeInfo.revision === null || runtimeInfo.revision === pinRevision)) {
-        const currentScopeSig = runtimeScopeSignature(sessionId, context)
+      const runtimeScopeOk = runtimeSnap === null || runtimeSnap === undefined || typeof runtimeSnap !== 'object'
+        || runtimeSnap.scopeSig === undefined || runtimeSnap.scopeSig === null
+        || currentScopeSig === null || runtimeSnap.scopeSig === currentScopeSig
+      if (!epochChanged && runtimeInfo.valid && runtimeScopeOk
+        && (pinRevision === null || runtimeInfo.revision === null || runtimeInfo.revision === pinRevision)) {
         if (cached === undefined || cached.revision !== runtimeInfo.revision || cached.text !== runtimeInfo.text
           || (currentScopeSig !== null && cached.scopeSig !== currentScopeSig)) {
           state.snapshots.set(sessionId, {
@@ -1546,8 +1600,7 @@ export function registerSessionInjectionContext(options = {}) {
         return runtimeInfo.text
       }
 
-      if (cached !== undefined) {
-        const currentScopeSig = runtimeScopeSignature(sessionId, context)
+      if (cached !== undefined && !epochChanged) {
         if (pinRevision !== null && cached.revision !== null && pinRevision !== cached.revision) {
           // The pin moved (explicit refresh): adopt an already-cached snapshot
           // for the new revision immediately when getSnapshot has it.
@@ -1563,11 +1616,22 @@ export function registerSessionInjectionContext(options = {}) {
             return fresh.text
           }
           kickRefresh(sessionId, context, pinRevision)
-        } else if (!needsSessionRefresh(sessionId) && currentScopeSig !== null && cached.scopeSig !== currentScopeSig) {
+        } else if (currentScopeSig !== null && cached.scopeSig !== currentScopeSig) {
+          // The scope changed: never keep serving old-scope text. Refresh with
+          // the current scope and return '' for this assembly until it lands.
+          kickRefresh(sessionId, context, pinRevision, { noCooldown: true, reason: 'scope-change' })
+          return ''
+        } else if (needsSessionRefresh(sessionId)) {
           kickRefresh(sessionId, context, pinRevision)
         }
         state.served += 1
         return cached.text
+      }
+
+      if (epochChanged) {
+        // Do not adopt any pre-change snapshot/cache; rebuild on current rev.
+        kickRefresh(sessionId, context, null, { forceRepin: true, reason: 'privacy-epoch-change' })
+        return ''
       }
 
       const snapshot = readSnapshot(sessionId)
@@ -1577,10 +1641,17 @@ export function registerSessionInjectionContext(options = {}) {
           kickRefresh(sessionId, context, pinRevision)
           return ''
         }
+        const snapshotScopeOk = snapshot === null || typeof snapshot !== 'object'
+          || snapshot.scopeSig === undefined || snapshot.scopeSig === null
+          || currentScopeSig === null || snapshot.scopeSig === currentScopeSig
+        if (!snapshotScopeOk) {
+          kickRefresh(sessionId, context, pinRevision)
+          return ''
+        }
         state.snapshots.set(sessionId, {
           revision: info.revision,
           text: info.text,
-          scopeSig: runtimeScopeSignature(sessionId, context),
+          scopeSig: currentScopeSig,
           pinnedAt: nowMs(),
         })
         pinIfNeeded(sessionId, info.revision)
@@ -1623,6 +1694,7 @@ export function registerSessionInjectionContext(options = {}) {
       refreshesFinished: state.refreshesFinished,
       cachedSessions: state.snapshots.size,
       refreshing: state.refreshing.size,
+      epoch: state.epoch,
       errors: state.errorsCount,
       lastError: state.lastError,
     }

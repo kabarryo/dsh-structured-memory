@@ -181,6 +181,7 @@ function loadPanel(mutate) {
   const fixtures = buildFixtures()
   if (typeof mutate === 'function') mutate(fixtures)
   const calls = []
+  const getCalls = []
   let captured = null
   const hooks = []
   const effectSlots = []
@@ -212,6 +213,7 @@ function loadPanel(mutate) {
     const u = new URL(url, 'http://127.0.0.1')
     const view = u.searchParams.get('view')
     if (method === 'GET') {
+      if (view !== 'bootstrap') getCalls.push({ view, params: Object.fromEntries(u.searchParams.entries()) })
       if (view === 'bootstrap') return json({ ok: true, token: 'testtoken' })
       if (view === 'overview') return json(fixtures.overview)
       if (view === 'list') return json(fixtures.lists[u.searchParams.get('layer')] || { ok: true, items: [], total: 0, revision: 4 })
@@ -239,6 +241,14 @@ function loadPanel(mutate) {
       if (body.action === 'import.preview') return json({ ok: true, format: 2, preview: { ok: true, dryRun: true, imported: { details: 1 } } })
       if (body.action === 'feedback' || body.action === 'forget' || body.action === 'purge') return json({ ok: true, revision: 5 })
       if (body.action === 'refresh') return json({ ok: true, revision: 4 })
+      if (body.action === 'remember') return json({
+        ok: true,
+        id: 'd_remembered_1',
+        revision: 5,
+        layer: 'detail',
+        item: { id: 'd_remembered_1', layer: 'detail', content: body.content, scope: { level: 'global' } },
+        redacted: 0,
+      })
       return json({ ok: true })
     }
     throw new Error('unexpected fetch ' + method + ' ' + url)
@@ -280,7 +290,7 @@ function loadPanel(mutate) {
     }
     throw new Error('render loop limit exceeded')
   }
-  return { mod, render, calls, fixtures }
+  return { mod, render, calls, getCalls, fixtures }
 }
 
 function mustInclude(text, labels, label) {
@@ -574,4 +584,54 @@ test('v3 ui: evidence-gate card and overview alert explain zero L3/L4 when all L
     '没有 active L3 经验 → generalize 跳过（no-new-experiences）', 'validator / store 不变式不允许仅由压缩摘要支撑 active L3/L4',
     '反复运行梦境或接受 checkpoint-only 候选不会解锁', 'capture-extract',
   ], 'evidence gate card')
+})
+
+test('v3 ui: "记住此条" entry shows an empty-input error, posts remember, and refreshes list + overview', async () => {
+  const ui = loadPanel()
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  // Open the L1 (详细情报) tab.
+  const detailTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('详细情报'))[0]
+  assert(detailTab, 'L1 tab expected')
+  detailTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['记住此条', '直接写入 primary L1'], 'L1 remember entry')
+
+  const input = findAll(tree, (el) => el.type === 'input' && el.props['aria-label'] === '手动记住内容')[0]
+  assert(input !== undefined, 'remember content input expected')
+  assert(String(input.props.placeholder).includes('手动记住此条'), 'input placeholder explains the entry')
+  const button = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '记住此条')[0]
+  assert(button !== undefined, '记住此条 button expected')
+
+  // Empty content: no bridge call, visible error.
+  button.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  assertEqual(ui.calls.filter((call) => call.action === 'remember').length, 0, 'empty content must not post remember')
+  assert(textOf(tree).includes('请先输入要记住的内容'), 'empty content shows a visible error')
+
+  // Type content and submit.
+  input.props.onChange({ target: { value: '面板记住此条 PANEL-REMEMBER-1' } })
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const filled = findAll(tree, (el) => el.type === 'input' && el.props['aria-label'] === '手动记住内容')[0]
+  assertEqual(filled.props.value, '面板记住此条 PANEL-REMEMBER-1', 'input is controlled by panel state')
+  const beforeGets = ui.getCalls.length
+  byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '记住此条')[0].props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+
+  const rememberCalls = ui.calls.filter((call) => call.action === 'remember')
+  assertEqual(rememberCalls.length, 1, 'click posts exactly one remember action')
+  assertEqual(rememberCalls[0].body.content, '面板记住此条 PANEL-REMEMBER-1')
+  assertEqual(rememberCalls[0].body.sessionId, 's1', 'remember is attributed to the resolved session when known')
+
+  // List + overview are reloaded after the successful write.
+  const getsAfter = ui.getCalls.slice(beforeGets)
+  assert(getsAfter.some((call) => call.view === 'list' && call.params.layer === 'detail'), 'L1 list is reloaded after remember')
+  assert(getsAfter.some((call) => call.view === 'overview'), 'overview is reloaded after remember')
+
+  // Success notice names the new id/revision; input is cleared.
+  txt = textOf(tree)
+  mustInclude(txt, ['已记住', 'd_remembered_1', '修订 5'], 'success notice')
+  const cleared = findAll(tree, (el) => el.type === 'input' && el.props['aria-label'] === '手动记住内容')[0]
+  assertEqual(cleared.props.value, '', 'input is cleared after a successful remember')
 })

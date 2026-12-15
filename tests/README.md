@@ -58,5 +58,8 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-store-consistency.test.mjs` | 同一进程并发 token commit 不丢更新/不重复消费；相同 `baseRevision` 一胜一 stale；`getCurrent` 单查询；heal 保留活 writer staging、清理死 writer staging；heal 与写入并发无损坏；retention 裁剪与 `readCurrent` 竞争有限重试 |
 | `v3-backup.test.mjs` | 备份在子进程并发提交+裁剪下一致且可校验；同秒同 label 不碰撞；临时目录/半成品清理；坏备份在改库前被拒；有效恢复后旧 root 与仓库可用；启动备份失败在 health/doctor 可见且不误报成功 |
 | `v3-migration-remediation.test.mjs` | 迁移 meta 与 generation 同事务 + manifest 修复；v2 原始字节备份与提交前 fingerprint 复核；metadata-only 重新导入生成确定性 variant（原记录保留、幂等）；profile 文本变更时旧 active key 被 supersede；private-only 对账；`checkV2Dirty` 只读 |
+| `v3-privacy-loop.test.mjs` | `<private>` 不进 token 账本/备份/哈希；旧 `tokens.messageText` 清理与子串回退移除；`/memory purge <text>/<id>` 真实命令路径；截断 dream 草稿清理与诚实 residue；默认 forget=抑制并隐藏 L1/上层（recall/get/search/injection），显式 archive；自然语言“不要记这个”无 token、误报不签 token |
+| `v3-runtime-injection.test.mjs` | 真实 `applyV3` + `systemPrompt.context` 路径：冷启动不落旧 revision、外部提交后新会话取当前修订并 pin、cwd/workspace/project 首轮作用域、refresh 透传 scope、late `setSessionScope`、普通提交 pin 稳定、隐私 epoch 失效本地/第二 runtime 缓存 |
+| `v3-remember-entry.test.mjs` | `/remember` 命令注册与直接写入；bridge remember 共享写入/剥离/scope 填入；工具 workspace/project scope 自动补 path 与无上下文报错；`"I can't remember this"` 等不签 token |
 
-合计 346 条（109 条 v2 兼容 + 237 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 372 条（109 条 v2 兼容 + 263 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

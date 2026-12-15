@@ -148,7 +148,8 @@ function formatGetResult(expanded) {
  * rollbackDream({dreamId}), refreshSession(sessionId), migrateV2(),
  * purge({objectId, text, confirm}), forget({objectId, mode, reason}),
  * feedback({objectId, result, note, sessionId}), doctor(),
- * recall({query, sessionId, scopeCtx}), get({id}), scopeContextOf(sessionId).
+ * recall({query, sessionId, scopeCtx}), get({id}), scopeContextOf(sessionId),
+ * rememberDirect({content, scope, scopeCtx, sessionId}) for `/remember`.
  */
 export function createCommandHandlers(runtime) {
   const repoOf = () => runtime.repo
@@ -247,8 +248,10 @@ export function createCommandHandlers(runtime) {
       }
       if (verbLower === 'refresh') {
         if (!sessionId) return { kind: 'error', text: '无法确定当前会话，不能 refresh 注入修订。' }
-        const result = await runtime.refreshSession(sessionId)
-        return { kind: 'success', text: `已把会话 ${sessionId} 的注入修订刷新到 ${result.revision}（下次组装生效）。` }
+        // R1: pass the resolved scope through — /memory refresh re-pins to the
+        // current revision AND recomputes the snapshot with the current scope.
+        const result = await runtime.refreshSession(sessionId, scopeCtx)
+        return { kind: 'success', text: `已把会话 ${sessionId} 的注入修订刷新到 ${result.revision}，并应用当前 scope（下次组装即用新快照）。` }
       }
       if (verbLower === 'feedback') {
         const id = rest[0]
@@ -342,7 +345,69 @@ export function createCommandHandlers(runtime) {
     }
   }
 
-  return { dream: dreamHandler, memory: memoryHandler }
+  /**
+   * `/remember <text> [--global|--workspace|--project]` — direct operator/user
+   * write of one primary L1. No capture token is required: the user command is
+   * the authorisation. `<private>` spans are removed by the shared writer.
+   * Default scope: the current session's workspace when a cwd is known,
+   * otherwise global; explicit flags override.
+   */
+  async function rememberHandler(invocation) {
+    const raw = argText(invocation?.rawInput)
+    const sessionId = sessionIdOfAgent(invocation?.agent)
+    let scopeCtx = {}
+    try {
+      if (typeof runtime.scopeContextOf === 'function') scopeCtx = runtime.scopeContextOf(invocation?.agent) ?? {}
+    } catch { scopeCtx = {} }
+    try {
+      let content = raw
+      let scopeFlag = null
+      const flagMatch = content.match(/(?:^|\s)--(global|workspace|project)\s*$/i)
+      if (flagMatch !== null) {
+        scopeFlag = flagMatch[1].toLowerCase()
+        content = content.slice(0, flagMatch.index).trim()
+      }
+      if (content.length === 0) {
+        return {
+          kind: 'error',
+          text: '用法：/remember <要记住的内容> [--global|--workspace|--project]。空内容不会写入；<private>…</private> 内容会在写入前移除。',
+        }
+      }
+      if (typeof runtime.rememberDirect !== 'function') {
+        return { kind: 'error', text: '记住失败：当前运行时未提供 remember 入口（remember-unavailable）。' }
+      }
+      let scope
+      if (scopeFlag === 'global') scope = { level: 'global' }
+      else if (scopeFlag === 'project') scope = { level: 'project' }
+      else if (scopeFlag === 'workspace') scope = { level: 'workspace' }
+      else if (typeof scopeCtx?.workspace === 'string' && scopeCtx.workspace.trim().length > 0) scope = { level: 'workspace' }
+      else scope = { level: 'global' }
+      const result = await runtime.rememberDirect({
+        content,
+        kind: 'observation',
+        scope,
+        scopeCtx,
+        sessionId,
+        reason: 'command:remember',
+      })
+      const storedScope = result?.record?.scope ?? {}
+      const scopeText = storedScope.level === 'workspace'
+        ? `workspace ${storedScope.path ?? ''}`.trim()
+        : (storedScope.level === 'project'
+          ? `project ${storedScope.path ?? storedScope.remote ?? ''}`.trim()
+          : 'global')
+      const removed = result?.redacted > 0 ? `；已移除 ${result.redacted} 处 <private> 内容` : ''
+      return {
+        kind: 'success',
+        text: `已记住 ${result.id}（L1 primary · 修订 ${result.revision} · 范围 ${scopeText}${removed}）。用户命令直接写入，不需要模型 token；L1 默认不注入，可用 /memory recall 或 get_memory 展开。`,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { kind: 'error', text: `记住失败：${message}` }
+    }
+  }
+
+  return { dream: dreamHandler, memory: memoryHandler, remember: rememberHandler }
 }
 
 async function dreamStatusText(runtime, status) {

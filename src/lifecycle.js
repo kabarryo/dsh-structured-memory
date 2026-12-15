@@ -56,6 +56,27 @@ const TEXT_FIELDS = [
   'limits', 'principle', 'trigger', 'procedure', 'guardrails',
 ]
 
+/**
+ * Coordination-meta key holding the privacy epoch (a unique token).
+ *
+ * Every successful privacy write (forget suppress/archive, "don't remember"
+ * suppression, purge) bumps this value inside the same transaction as the
+ * generation commit (`repo.commit(..., { coordinationMeta })`). Runtime and
+ * injection caches compare the stored epoch against their last-seen value and
+ * drop pinned snapshots when it changes — including when another process
+ * performed the forget/purge.
+ */
+export const PRIVACY_EPOCH_META_KEY = 'privacy_epoch'
+
+/** New unique privacy-epoch token: timestamp + random suffix. */
+export function makePrivacyEpoch(now = Date.now()) {
+  return `${Number(now) || Date.now()}-${randomBytes(8).toString('hex')}`
+}
+
+export function privacyEpochMeta(now = Date.now()) {
+  return { [PRIVACY_EPOCH_META_KEY]: makePrivacyEpoch(now) }
+}
+
 function lifecycleError(code, message, extra = {}) {
   const error = new Error(message)
   error.code = code
@@ -696,6 +717,7 @@ export async function forgetObject(repo, { objectId, mode = 'suppress', reason =
       reason: `forget:${normalizedMode}`,
       createdBy: 'operator',
       allowDetailMutation: found.layer === 'detail',
+      coordinationMeta: privacyEpochMeta(now),
       now,
     })
 
@@ -832,6 +854,7 @@ export async function forgetFromMessage(repo, { sessionId, text, seq = null, now
       baseRevision: current.revision,
       reason: 'forget:request',
       createdBy: 'operator',
+      coordinationMeta: privacyEpochMeta(now),
       now,
     })
     return {
@@ -1894,6 +1917,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
       reason: 'privacy:purge',
       createdBy: 'operator',
       allowDetailMutation: true,
+      coordinationMeta: privacyEpochMeta(now),
       now,
     })
 

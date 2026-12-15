@@ -29,10 +29,10 @@ import {
 import { join, resolve } from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { ensureConfig, AUTO_MODES } from '../config.js'
-import { makeDetail } from '../schema/layers.js'
 import { evidenceFor } from '../schema/invariants.js'
 import { stripPrivateSpans, scrubValue } from '../schema/privacy.js'
-import { startOfLocalDay, nowIso, truncateChars } from '../util.js'
+import { startOfLocalDay, nowIso } from '../util.js'
+import { writeRememberEntry } from '../tools.js'
 
 export const STORE_BRIDGE_PATH = '/api/dsh-structured-memory-v3'
 export const BRIDGE_CSRF_HEADER = 'x-dsh-memory-csrf'
@@ -411,7 +411,7 @@ function statusForError(error) {
   if (code === 'stale-revision') return 409
   if (code === 'invariant-violation' || code === 'schema' || code === 'invalid-input' || code === 'confirm-required'
     || code === 'invalid-value' || code === 'unknown-field' || code === 'unknown-action' || code === 'unknown-view'
-    || code === 'content-empty' || code === 'invalid-scope' || code === 'missing-id' || code === 'session-required'
+    || code === 'content-empty' || code === 'content-too-long' || code === 'invalid-scope' || code === 'missing-id' || code === 'session-required'
     || code === 'invalid-stage' || code === 'invalid-mode' || code === 'invalid-result' || code === 'invalid-cursor') return 400
   if (code === 'not-found' || code === 'no-such-dream' || code === 'no-such-object') return 404
   if (code === 'v3-not-empty') return 409
@@ -484,90 +484,6 @@ function validateStages(raw) {
     if (!out.includes(stage)) out.push(stage)
   }
   return out.length === 0 ? null : out
-}
-
-// ---------------------------------------------------------------------------
-// local copies of pure normalisers (keep bridge independent of tools.js)
-// ---------------------------------------------------------------------------
-
-const DETAIL_KIND_ALIASES = Object.freeze({
-  bugfix: 'outcome', bug: 'outcome', fix: 'outcome', security: 'constraint', rule: 'constraint',
-  requirement: 'constraint', preference: 'observation', fact: 'observation', state: 'observation',
-  profile: 'observation', general: 'observation', note: 'observation', remember: 'observation',
-  memory: 'observation', idea: 'observation', task: 'observation', progress: 'observation',
-  context: 'observation', answer: 'observation', file: 'artifact', operator: 'operator-note',
-})
-
-function mapDetailKind(raw, fallback = 'observation') {
-  if (typeof raw !== 'string' || raw.trim().length === 0) return fallback
-  const value = raw.trim().toLowerCase()
-  const canonical = ['observation', 'decision', 'constraint', 'failure', 'outcome', 'correction', 'artifact', 'operator-note', 'checkpoint']
-  if (canonical.includes(value)) return value
-  return DETAIL_KIND_ALIASES[value] ?? fallback
-}
-
-function normalizeFiles(raw) {
-  const out = []
-  const seen = new Map()
-  for (const item of Array.isArray(raw) ? raw : []) {
-    const rawPath = typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.path === 'string' ? item.path : '')
-    const path = rawPath.trim().replace(/\\/g, '/').slice(0, 200)
-    if (path.length === 0) continue
-    const action = item !== null && typeof item === 'object' && item.action === 'modified' ? 'modified' : 'read'
-    const known = seen.get(path)
-    if (known !== undefined) {
-      if (action === 'modified') known.action = 'modified'
-      continue
-    }
-    if (out.length >= 50) continue
-    const entry = { path, action }
-    seen.set(path, entry)
-    out.push(entry)
-  }
-  return out
-}
-
-function scrubTags(raw) {
-  const source = Array.isArray(raw) ? raw : (typeof raw === 'string' && raw.length > 0 ? [raw] : [])
-  const out = []
-  for (const item of source) {
-    if (typeof item !== 'string') continue
-    const tag = stripPrivateSpans(item).text.trim().slice(0, 60)
-    if (tag.length === 0) continue
-    if (!out.includes(tag)) out.push(tag)
-    if (out.length >= 30) break
-  }
-  return out
-}
-
-function deriveTitle(content, hint = '') {
-  const source = typeof hint === 'string' && hint.trim().length > 0 ? hint : String(content ?? '')
-  const line = source.split(/\r?\n/).map((part) => part.trim()).find((part) => part.length > 0) ?? ''
-  const cleaned = stripPrivateSpans(line).text
-  return cleaned.length > 0 ? truncateChars(cleaned, 80) : '记忆'
-}
-
-function normalizeScopeArg(raw) {
-  if (raw === undefined || raw === null || raw === '') return { level: 'global' }
-  try {
-    if (typeof raw === 'string') {
-      if (raw === 'global' || raw === 'workspace' || raw === 'project' || raw === 'unscoped') return { level: raw }
-      throw new Error(`unknown scope level: ${raw}`)
-    }
-    if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('scope must be an object or level string')
-    const allowed = ['global', 'workspace', 'project', 'unscoped']
-    if (raw.level !== undefined && raw.level !== null && raw.level !== '') {
-      if (typeof raw.level !== 'string' || !allowed.includes(raw.level)) throw new Error(`unknown scope level: ${raw.level}`)
-    }
-    const level = typeof raw.level === 'string' && raw.level.length > 0 ? raw.level : 'global'
-    const scope = { level }
-    const path = typeof raw.path === 'string' ? raw.path.trim().replace(/\\/g, '/').replace(/\/+$/, '') : ''
-    if (path.length > 0) scope.path = path
-    if (typeof raw.remote === 'string' && raw.remote.trim().length > 0) scope.remote = raw.remote.trim()
-    return scope
-  } catch (error) {
-    throw httpError(400, 'invalid-scope', `invalid scope: ${error instanceof Error ? error.message : String(error)}`)
-  }
 }
 
 function publicConfig(config) {
@@ -779,11 +695,6 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
 
   function scopeCtxFrom(runtime, { sessionId, query, body }) {
     const ctx = {}
-    const cwd = nonEmptyString(body?.cwd ?? query?.get?.('cwd') ?? body?.workspace ?? query?.get?.('workspace') ?? null, 500)
-    if (cwd !== null) {
-      ctx.workspace = cwd
-      ctx.project = { root: cwd }
-    }
     if (sessionId !== null && sessionId !== undefined) {
       if (typeof runtime?.scopeContextOf === 'function') {
         try {
@@ -791,6 +702,63 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
           if (resolved !== null && typeof resolved === 'object') Object.assign(ctx, resolved)
         } catch { /* optional */ }
       }
+    }
+    // An explicit body/query cwd wins over the session's stored context.
+    const cwd = nonEmptyString(body?.cwd ?? query?.get?.('cwd') ?? body?.workspace ?? query?.get?.('workspace') ?? null, 500)
+    if (cwd !== null) {
+      ctx.workspace = cwd
+      ctx.project = { ...(ctx.project ?? {}), root: cwd }
+    }
+    return ctx
+  }
+
+  /**
+   * Scope context for a direct remember write (R2): body.scopeCtx / explicit
+   * cwd / workspace, then the session's stored context. Used to fill the
+   * path/remote of `workspace` / `project` scopes; an unresolved scope is
+   * rejected by the shared writer instead of being stored unmatchable.
+   */
+  function rememberScopeCtxFrom(runtime, { sessionId, body }) {
+    const ctx = {}
+    if (sessionId !== null && sessionId !== undefined) {
+      let stored
+      try {
+        if (runtime?.sessionContexts !== null && runtime?.sessionContexts !== undefined
+          && typeof runtime.sessionContexts.get === 'function') {
+          stored = runtime.sessionContexts.get(sessionId)
+        }
+      } catch { stored = undefined }
+      if (stored === undefined && typeof runtime?.scopeContextOf === 'function') {
+        try { stored = runtime.scopeContextOf(sessionId) } catch { stored = undefined }
+      }
+      if (stored !== null && stored !== undefined && typeof stored === 'object') {
+        if (typeof stored.workspace === 'string' && stored.workspace.trim().length > 0) ctx.workspace = stored.workspace.trim()
+        if (stored.project !== null && stored.project !== undefined && typeof stored.project === 'object') {
+          const project = {}
+          if (typeof stored.project.root === 'string' && stored.project.root.trim().length > 0) project.root = stored.project.root.trim()
+          if (typeof stored.project.remote === 'string' && stored.project.remote.trim().length > 0) project.remote = stored.project.remote.trim()
+          if (Object.keys(project).length > 0) ctx.project = project
+        }
+      }
+    }
+    const bodyCtx = body?.scopeCtx
+    if (bodyCtx !== null && bodyCtx !== undefined && typeof bodyCtx === 'object' && !Array.isArray(bodyCtx)) {
+      if (typeof bodyCtx.workspace === 'string' && bodyCtx.workspace.trim().length > 0) ctx.workspace = bodyCtx.workspace.trim()
+      if (bodyCtx.project !== null && bodyCtx.project !== undefined) {
+        if (typeof bodyCtx.project === 'string' && bodyCtx.project.trim().length > 0) {
+          ctx.project = { ...(ctx.project ?? {}), root: bodyCtx.project.trim() }
+        } else if (typeof bodyCtx.project === 'object') {
+          const project = { ...(ctx.project ?? {}) }
+          if (typeof bodyCtx.project.root === 'string' && bodyCtx.project.root.trim().length > 0) project.root = bodyCtx.project.root.trim()
+          if (typeof bodyCtx.project.remote === 'string' && bodyCtx.project.remote.trim().length > 0) project.remote = bodyCtx.project.remote.trim()
+          if (Object.keys(project).length > 0) ctx.project = project
+        }
+      }
+    }
+    const cwd = nonEmptyString(body?.cwd ?? body?.workspace, 500)
+    if (cwd !== null) {
+      ctx.workspace = cwd
+      ctx.project = { ...(ctx.project ?? {}), root: cwd }
     }
     return ctx
   }
@@ -1397,77 +1365,36 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
   // ----------------------------------------------------------------- actions
 
   async function actionRemember({ repo, runtime, body }) {
-    const contentScrubbed = stripPrivateSpans(body?.content ?? '')
-    const content = contentScrubbed.text
-    if (content.length === 0) {
-      throw httpError(400, 'content-empty', contentScrubbed.removed > 0
-        ? 'content is empty after removing <private> spans — nothing to store'
-        : 'content is required')
-    }
-    const quoteRaw = typeof body?.quote === 'string' ? body.quote.trim() : ''
-    let quote = quoteRaw.length > 0 ? stripPrivateSpans(quoteRaw).text : content
-    if (quote.length === 0) quote = content
-    const kind = mapDetailKind(body?.kind ?? body?.category, 'observation')
-    const scope = normalizeScopeArg(body?.scope)
-    const tags = scrubTags(body?.tags)
-    const files = normalizeFiles(body?.files)
     const sessionId = nonEmptyString(body?.sessionId, 200)
-    const title = deriveTitle(content, typeof body?.title === 'string' ? stripPrivateSpans(body.title).text : '')
-    const at = nowIso(Number(now()))
-
-    let created = null
-    let result
-    try {
-      result = await repo.commit((draft, c) => {
-        const detail = makeDetail({
-          title,
-          kind,
-          content,
-          evidenceGrade: 'primary',
-          source: { actor: 'user', at: nowIso(c.now), ...(sessionId !== null ? { sessionId } : {}) },
-          scope,
-          tags,
-          quote,
-          files: files.length > 0 ? files : undefined,
-        }, {
-          revision: c.revision + 1,
-          now: c.now,
-          generatedBy: { kind: 'operator', sessionId, dreamId: null },
-        })
-        created = detail
-        draft.details.push(detail)
-      }, { reason: 'ui:remember', createdBy: 'operator' })
-    } catch (error) {
-      if (error?.code === 'stale-revision') throw error
-      throw error
+    const scopeCtx = rememberScopeCtxFrom(runtime, { sessionId, body })
+    const input = {
+      content: body?.content,
+      quote: body?.quote,
+      kind: body?.kind ?? body?.category,
+      scope: body?.scope,
+      scopeCtx,
+      tags: body?.tags,
+      files: body?.files,
+      title: body?.title,
+      sessionId,
     }
+    // U1: the real runtime owns the single shared direct-write implementation
+    // (also used by `/remember`). Fake runtimes in tests fall back to the same
+    // shared writer so both paths scrub/fill scope identically.
+    if (typeof runtime?.rememberDirect === 'function') {
+      return await runtime.rememberDirect(input)
+    }
+    const result = await writeRememberEntry({
+      repo,
+      input,
+      now: Number(now()),
+      reason: 'ui:remember',
+      createdBy: 'operator',
+    })
     // L1 is not injected, so the snapshot text is unchanged; still let the
     // runtime recompute its latest revision cache when it exposes that hook.
     try { if (typeof runtime?.refreshSnapshot === 'function') await runtime.refreshSnapshot() } catch { /* best effort */ }
-    return {
-      ok: true,
-      id: created.id,
-      revision: result.revision,
-      changed: result.changed === true,
-      layer: 'detail',
-      item: {
-        id: created.id,
-        layer: 'detail',
-        title: created.title,
-        kind: created.kind,
-        status: created.status,
-        evidenceGrade: created.evidenceGrade,
-        content: created.content,
-        quote: created.quote,
-        scope: created.scope,
-        tags: created.tags,
-        files: created.files ?? [],
-        sessionId,
-        createdAt: created.createdAt,
-      },
-      record: created,
-      redacted: contentScrubbed.removed,
-    }
+    return result
   }
 
   async function actionDreamRun({ runtime, body }) {
@@ -1642,9 +1569,12 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       } catch { /* optional */ }
     }
     if (sessionId === null) throw httpError(400, 'session-required', 'sessionId is required to refresh a session pin')
+    // R1: resolve the scope (body cwd/workspace/sessionId, or the session's
+    // stored context) BEFORE refreshing, and pass it through to refreshSession.
+    const scopeCtx = scopeCtxFrom(runtime, { sessionId, query: url.searchParams, body })
     let result = null
     if (typeof runtime?.refreshSession === 'function') {
-      result = await runtime.refreshSession(sessionId)
+      result = await runtime.refreshSession(sessionId, scopeCtx)
     } else {
       const revision = await repo.currentRevision()
       const pins = runtime?.pins
@@ -1654,7 +1584,6 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     }
     const revision = Number.isFinite(Number(result?.revision)) ? Number(result.revision) : await repo.currentRevision()
     const pinnedRevision = pinInfo(runtime, sessionId) ?? revision
-    const scopeCtx = scopeCtxFrom(runtime, { sessionId, query: url.searchParams, body })
     const snapshot = await computeInjection({ runtime, repo, config, sessionId, scopeCtx })
     return {
       ok: true,

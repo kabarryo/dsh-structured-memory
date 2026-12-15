@@ -49,6 +49,8 @@ export const NOTE_MAX_CHARS = 4000
 export const NOTE_MAX_PER_SESSION = 50
 export const NOTE_MAX_SESSIONS = 500
 export const MAX_MEMORY_FILES = 50
+/** Upper bound for direct operator/user remember text (`/remember`, page button, bridge). */
+export const REMEMBER_MAX_CHARS = 20000
 
 /** Error carrying a stable machine code; message always contains the code. */
 export class ToolError extends Error {
@@ -304,7 +306,7 @@ function normalizeLayers(raw) {
   return out.length === 0 ? null : out
 }
 
-function normalizeScopeArg(raw) {
+export function normalizeScopeArg(raw) {
   if (raw === undefined || raw === null || raw === '') return { level: 'global' }
   try {
     const allowed = ['global', 'workspace', 'project', 'unscoped']
@@ -317,6 +319,128 @@ function normalizeScopeArg(raw) {
     return normalizeScope(raw)
   } catch (error) {
     throw toolError('invalid-scope', `invalid scope: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * Fill the missing path/remote of a `workspace` / `project` scope from the
+ * current session scope context. Explicit scope values are preserved. A scope
+ * that still cannot be resolved is rejected instead of being stored in a form
+ * that never matches any session (R2).
+ */
+export function fillRememberScope(scope, scopeCtx = {}) {
+  const normalized = scope === null || scope === undefined ? { level: 'global' } : scope
+  if (normalized.level === 'workspace') {
+    if (typeof normalized.path === 'string' && normalized.path.length > 0) return normalized
+    const workspace = typeof scopeCtx?.workspace === 'string' ? scopeCtx.workspace.trim() : ''
+    if (workspace.length > 0) return normalizeScope({ level: 'workspace', path: workspace })
+    throw toolError('invalid-scope', 'workspace scope requires a path; pass scope.path or use a session with a workspace cwd')
+  }
+  if (normalized.level === 'project') {
+    if ((typeof normalized.path === 'string' && normalized.path.length > 0)
+      || (typeof normalized.remote === 'string' && normalized.remote.length > 0)) return normalized
+    const project = scopeCtx?.project
+    const root = typeof project === 'string' ? project : (project !== null && project !== undefined && typeof project === 'object' ? project.root : '')
+    const remote = project !== null && project !== undefined && typeof project === 'object' ? project.remote : ''
+    if (typeof root === 'string' && root.trim().length > 0) {
+      return normalizeScope({
+        level: 'project',
+        path: root,
+        ...(typeof remote === 'string' && remote.trim().length > 0 ? { remote } : {}),
+      })
+    }
+    if (typeof remote === 'string' && remote.trim().length > 0) return normalizeScope({ level: 'project', remote })
+    throw toolError('invalid-scope', 'project scope requires a path or remote; pass scope.path/scope.remote or use a session with a project root/remote')
+  }
+  return normalized
+}
+
+/**
+ * Shared direct remember write for `/remember`, the page button and the bridge
+ * `remember` action: writes ONE primary L1 detail as user/operator evidence,
+ * requires no capture token (the user is the actor), scrubs `<private>`, and
+ * fills workspace/project scope from `input.scopeCtx` when no path was given.
+ */
+export async function writeRememberEntry({ repo, input = {}, now = Date.now(), reason = 'ui:remember', createdBy = 'operator' } = {}) {
+  if (repo === null || repo === undefined || typeof repo !== 'object' || typeof repo.commit !== 'function') {
+    throw toolError('store-unavailable', 'v3 memory store is not ready')
+  }
+  const body = input ?? {}
+  const contentScrubbed = stripPrivateSpans(body.content ?? '')
+  const content = contentScrubbed.text
+  if (content.length === 0) {
+    throw toolError(
+      'content-empty',
+      contentScrubbed.removed > 0
+        ? 'content is empty after removing <private> spans — nothing to store'
+        : 'content is required',
+    )
+  }
+  if (content.length > REMEMBER_MAX_CHARS) {
+    throw toolError('content-too-long', `content is too long (${content.length} chars; max ${REMEMBER_MAX_CHARS})`)
+  }
+  const quoteRaw = typeof body?.quote === 'string' ? body.quote.trim() : ''
+  let quote = quoteRaw.length > 0 ? stripPrivateSpans(quoteRaw).text : content
+  if (quote.length === 0) quote = content
+  const kind = mapDetailKind(body?.kind ?? body?.category, 'observation')
+  const scope = fillRememberScope(normalizeScopeArg(body?.scope), body?.scopeCtx ?? {})
+  const tags = scrubTags(body?.tags)
+  const files = normalizeFiles(body?.files)
+  const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim().length > 0
+    ? body.sessionId.trim().slice(0, 200)
+    : null
+  const titleHint = typeof body?.title === 'string' ? stripPrivateSpans(body.title).text : ''
+  const title = deriveDetailTitle(content, titleHint)
+
+  let created = null
+  let result
+  try {
+    result = await repo.commit((draft, c) => {
+      const detail = makeDetail({
+        title,
+        kind,
+        content,
+        evidenceGrade: 'primary',
+        source: { actor: 'user', at: nowIso(c.now), ...(sessionId !== null ? { sessionId } : {}) },
+        scope,
+        tags,
+        quote,
+        files: files.length > 0 ? files : undefined,
+      }, {
+        revision: c.revision + 1,
+        now: c.now,
+        generatedBy: { kind: 'operator', sessionId, dreamId: null },
+      })
+      created = detail
+      draft.details.push(detail)
+    }, { reason, createdBy })
+  } catch (error) {
+    if (error?.code === 'stale-revision') throw error
+    throw error
+  }
+  return {
+    ok: true,
+    id: created.id,
+    revision: result.revision,
+    changed: result.changed === true,
+    layer: 'detail',
+    item: {
+      id: created.id,
+      layer: 'detail',
+      title: created.title,
+      kind: created.kind,
+      status: created.status,
+      evidenceGrade: created.evidenceGrade,
+      content: created.content,
+      quote: created.quote,
+      scope: created.scope,
+      tags: created.tags,
+      files: created.files ?? [],
+      sessionId,
+      createdAt: created.createdAt,
+    },
+    record: created,
+    redacted: contentScrubbed.removed,
   }
 }
 
@@ -547,7 +671,10 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
     const evidenceGrade = (storedQuote.length > 0 || seqMatches) ? 'primary' : 'checkpoint'
 
     const kind = mapDetailKind(args?.kind ?? args?.category, 'observation')
-    const scope = normalizeScopeArg(args?.scope)
+    // R2: workspace/project scope without an explicit path/remote is filled
+    // from the current session scope context; unresolved scopes are rejected
+    // instead of being stored in a form that never matches a session.
+    const scope = fillRememberScope(normalizeScopeArg(args?.scope), scopeCtxOf(runtime, agent))
     const tags = scrubTags(args?.tags)
     const files = normalizeFiles(args?.files)
     const title = deriveDetailTitle(content, keyPointHint)

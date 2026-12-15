@@ -2249,6 +2249,8 @@ function destHint(value) {
       const [importPreview, setImportPreview] = react.useState(null)
       const [importBusy, setImportBusy] = react.useState(false)
       const [armPurge, setArmPurge] = react.useState(null)
+      const [rememberText, setRememberText] = react.useState('')
+      const [rememberBusy, setRememberBusy] = react.useState(false)
       const [notice, setNotice] = react.useState('')
       const [error, setError] = react.useState('')
       const [snapshotOpen, setSnapshotOpen] = react.useState(false)
@@ -2547,6 +2549,27 @@ function destHint(value) {
         await withBusy(setOverviewBusy, async () => {
           await post('refresh', sid ? { sessionId: sid } : {})
           ok('已将当前会话的注入快照刷新到最新修订')
+          await loadOverview(true)
+        })
+      }
+
+      /**
+       * "记住此条" (U1): direct L1 write through the bridge `remember` action.
+       * Scrubbing, scope filling and the primary/operator L1 write happen on
+       * the backend; after success the L1 list and overview are refreshed.
+       */
+      async function submitRemember() {
+        const content = rememberText.trim()
+        if (content.length === 0) {
+          fail(new Error('请先输入要记住的内容（空内容不会写入）'))
+          return
+        }
+        const sid = overview && overview.injection ? overview.injection.sessionId : null
+        await withBusy(setRememberBusy, async () => {
+          const data = await post('remember', { content, ...(sid ? { sessionId: sid } : {}) })
+          setRememberText('')
+          ok('已记住 ' + (data.id || '') + ' · 修订 ' + (data.revision ?? '?') + '（L1 primary，默认不注入，按需 recall/get）' + (data.redacted > 0 ? '；已移除 ' + data.redacted + ' 处 <private> 内容' : ''))
+          await loadList(tab, query.trim(), statusFilter, cursor)
           await loadOverview(true)
         })
       }
@@ -3054,6 +3077,22 @@ function destHint(value) {
               h('button', { key: 'b', type: 'button', className: 'dsv-btn primary', disabled: listBusy, onClick: () => void doSearch() }, listBusy ? [h('span', { key: 's', className: 'dsv-spin' }), '检索中…'] : [v3Icon('search', 12), '搜索']),
               h('button', { key: 'r', type: 'button', className: 'dsv-btn ghost', disabled: listBusy, title: '刷新当前列表', onClick: () => void loadList(tab, query.trim(), statusFilter, cursor) }, v3Icon('refresh', 14)),
             ]),
+            tab === 'detail'
+              ? h('div', { key: 'remember', className: 'dsv-row', style: { marginTop: '8px' } }, [
+                  h('input', {
+                    key: 'i',
+                    className: 'dsv-input',
+                    style: { flex: '1 1 260px' },
+                    placeholder: '手动记住此条：输入要长期记住的内容（<private> 自动移除）',
+                    'aria-label': '手动记住内容',
+                    value: rememberText,
+                    onChange: (e) => setRememberText(e.target.value),
+                    onKeyDown: (e) => { if (e.key === 'Enter') { if (typeof e.preventDefault === 'function') e.preventDefault(); void submitRemember() } },
+                  }),
+                  h('button', { key: 'b', type: 'button', className: 'dsv-btn primary', disabled: rememberBusy, onClick: () => void submitRemember() }, rememberBusy ? [h('span', { key: 's', className: 'dsv-spin' }), '保存中…'] : [v3Icon('edit', 12), '记住此条']),
+                  h('span', { key: 'h', className: 'dsv-faint', style: { fontSize: '10.5px' } }, '直接写入 primary L1（等价 /remember，不需要模型 token）'),
+                ])
+              : null,
             h('div', { key: 'meta', className: 'dsv-row', style: { marginTop: '8px' } }, [
               h('span', { key: 'ts', className: 'dsv-chip solid' }, '共 ' + total + ' 条'), list ? h('span', { key: 'rev', className: 'dsv-faint', style: { fontSize: '11px' } }, 'revision ' + list.revision + (list.indexRebuilt ? ' · 索引已重建' : '')) : null,
               h('span', { key: 'sp', className: 'dsv-spacer' }),

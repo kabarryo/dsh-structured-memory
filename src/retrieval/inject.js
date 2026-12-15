@@ -47,6 +47,60 @@ function safeText(value) {
   return String(value)
 }
 
+// ---------------------------------------------------------------------------
+// scope context helpers (shared by the runtime and the injection adapter)
+// ---------------------------------------------------------------------------
+
+function cleanScopePath(value) {
+  if (typeof value !== 'string') return ''
+  let out = value.trim().replace(/\\/g, '/')
+  while (out.length > 1 && out.endsWith('/')) out = out.slice(0, -1)
+  return out
+}
+
+/**
+ * Normalise a session scope context (`{workspace?, project?:{root?,remote?}}`)
+ * into the canonical shape used by `scopeMatches` and by the snapshot scope
+ * signature. Unknown fields are dropped; empty paths are omitted.
+ */
+export function normalizeScopeContext(scopeCtx) {
+  if (scopeCtx === null || scopeCtx === undefined || typeof scopeCtx !== 'object' || Array.isArray(scopeCtx)) return {}
+  const out = {}
+  const workspace = cleanScopePath(scopeCtx.workspace)
+  if (workspace.length > 0) out.workspace = workspace
+  const project = scopeCtx.project
+  if (typeof project === 'string') {
+    const root = cleanScopePath(project)
+    if (root.length > 0) out.project = { root }
+  } else if (project !== null && project !== undefined && typeof project === 'object' && !Array.isArray(project)) {
+    const normalized = {}
+    const root = cleanScopePath(project.root)
+    if (root.length > 0) normalized.root = root
+    const remote = typeof project.remote === 'string' ? project.remote.trim() : ''
+    if (remote.length > 0) normalized.remote = remote
+    if (Object.keys(normalized).length > 0) out.project = normalized
+  }
+  return out
+}
+
+/** Merge a base scope context with an override (project fields merge deeply). */
+export function mergeScopeContexts(base, override) {
+  const a = normalizeScopeContext(base)
+  const b = normalizeScopeContext(override)
+  const merged = { ...a, ...b }
+  if (a.project !== undefined || b.project !== undefined) {
+    const project = { ...(a.project ?? {}), ...(b.project ?? {}) }
+    if (Object.keys(project).length > 0) merged.project = project
+    else delete merged.project
+  }
+  return merged
+}
+
+/** Stable signature for a scope context; equal scopes produce equal strings. */
+export function scopeSignature(scopeCtx) {
+  return JSON.stringify(normalizeScopeContext(scopeCtx))
+}
+
 function round4(value) {
   const n = Number(value)
   if (!Number.isFinite(n)) return 0

@@ -18,17 +18,23 @@ import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { normalizeConfig, ensureConfig, resolveRoots, requireModel, applyConfigField } from './config.js'
 import { openRepository } from './store/repository.js'
-import { createPinRegistry, composeInjectionFromStore, estimateInjectionTokens } from './retrieval/inject.js'
+import {
+  createPinRegistry, composeInjectionFromStore, estimateInjectionTokens,
+  normalizeScopeContext, mergeScopeContexts, scopeSignature,
+} from './retrieval/inject.js'
 import { recallMemory, getMemory } from './retrieval/expand.js'
 import { DreamScheduler, listPendingReviews, readDreamArtifacts, inspectDreamLock } from './dream/queue.js'
 import { runDreamCycle, acceptProposal, rejectProposal, rollbackDream, createModelClient } from './dream/runner.js'
-import { setupV3Tools } from './tools.js'
+import { setupV3Tools, writeRememberEntry } from './tools.js'
 import { installBridge } from './adapters/bridge.js'
 import { installSessionEventAdapter, registerSessionInjectionContext, startupCatchUp, collectRunningAgents } from './adapters/dsh-events.js'
 import { captureCompaction } from './adapters/compaction-capture.js'
 import { detectExplicitMemoryRequest, detectForgetRequest, issueCaptureIntentToken } from './capture-intent.js'
 import { migrateV2Store, checkV2Dirty, isV2StorePresent } from './store/migration-v2.js'
-import { feedback as recordFeedback, forgetObject, forgetFromMessage, purgeObject, purgeText, maintenanceScan } from './lifecycle.js'
+import {
+  feedback as recordFeedback, forgetObject, forgetFromMessage, purgeObject, purgeText, maintenanceScan,
+  PRIVACY_EPOCH_META_KEY,
+} from './lifecycle.js'
 import { createCommandHandlers, sessionIdOfAgent, scopeContextOfAgent } from './commands.js'
 import { registerMemorySkill } from './skill.js'
 import { startOfLocalDay, nowIso } from './util.js'
@@ -219,6 +225,8 @@ export function createRuntime(ctx, rawConfig = {}) {
     pendingCapture: new Map(),
     sessionContexts: new Map(),
     snapshotCache: new Map(),
+    scopeRefresh: new Map(),
+    privacyEpoch: null,
     latest: { revision: 0, text: '', metrics: null },
     backupsOnStartup: false,
     startupBackup: null,
@@ -312,24 +320,97 @@ export function createRuntime(ctx, rawConfig = {}) {
 
   runtime.latestSnapshot = () => runnerLatestSnapshot(runtime)
 
-  runtime.getSnapshot = (sessionId) => {
-    if (sessionId !== null && sessionId !== undefined && runtime.snapshotCache.has(sessionId)) {
-      return runtime.snapshotCache.get(sessionId)
+  // ---- privacy epoch (P4) -------------------------------------------------
+  // Every forget/purge commit writes a unique `privacy_epoch` token into the
+  // coordination meta in the same transaction as the generation. It is read
+  // from SQLite on demand, so a forget/purge performed by another runtime /
+  // process is visible to this runtime before the next injection assembly.
+  runtime.getPrivacyEpoch = () => {
+    try {
+      const coordination = runtime.repo?.coordination
+      if (coordination !== null && coordination !== undefined && typeof coordination.getMeta === 'function') {
+        const value = coordination.getMeta(PRIVACY_EPOCH_META_KEY, null)
+        if (typeof value === 'string' && value.length > 0) return value
+        return null
+      }
+    } catch { /* fall back to the in-memory epoch */ }
+    return runtime.privacyEpoch ?? null
+  }
+
+  runtime.invalidateSnapshotCaches = () => {
+    try { runtime.snapshotCache.clear() } catch { /* ignore */ }
+    try { runtime.pins.clearAll() } catch { /* ignore */ }
+    // The latest fallback snapshot (sessionId null / overview) must not keep
+    // serving forgotten text either; the next refreshSnapshot recomputes it.
+    try { runtime.latest = { revision: runtime.latest?.revision ?? 0, text: '', metrics: null } } catch { /* ignore */ }
+  }
+
+  /**
+   * Drop cached pinned snapshots when the stored privacy epoch changed. A
+   * privacy write is the explicit exception to pin/prefix stability: every
+   * session is re-pinned to the current (clean) revision on its next injection.
+   */
+  runtime.syncPrivacyEpoch = () => {
+    const epoch = runtime.getPrivacyEpoch()
+    if (epoch === runtime.privacyEpoch) return false
+    runtime.privacyEpoch = epoch
+    runtime.invalidateSnapshotCaches()
+    return true
+  }
+
+  function effectiveSessionScope(sessionId, scopeCtx = null) {
+    const stored = typeof sessionId === 'string' && sessionId.length > 0
+      ? runtime.sessionContexts.get(sessionId)
+      : undefined
+    if (scopeCtx !== null && scopeCtx !== undefined && typeof scopeCtx === 'object') {
+      return mergeScopeContexts(stored, scopeCtx)
     }
-    return runnerLatestSnapshot(runtime)
+    return normalizeScopeContext(stored)
+  }
+
+  function rememberScope(sessionId, scopeCtx) {
+    try { runtime.sessionContexts.set(sessionId, scopeCtx) } catch { /* ignore */ }
+  }
+
+  runtime.getSnapshot = (sessionId) => {
+    // With a session id the ONLY valid source is the session's own snapshot
+    // cache: falling back to `runtime.latest` served stale/unpinned text (F9).
+    if (sessionId === null || sessionId === undefined) return runnerLatestSnapshot(runtime)
+    try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
+    return runtime.snapshotCache.get(sessionId) ?? null
   }
 
   runtime.setSessionScope = (sessionId, scopeCtx) => {
-    if (typeof sessionId === 'string' && sessionId.length > 0 && scopeCtx !== null && typeof scopeCtx === 'object') {
-      runtime.sessionContexts.set(sessionId, scopeCtx)
-    }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+    if (scopeCtx === null || scopeCtx === undefined || typeof scopeCtx !== 'object') return false
+    const next = normalizeScopeContext(scopeCtx)
+    const previous = runtime.sessionContexts.get(sessionId)
+    if (previous !== undefined && scopeSignature(previous) === scopeSignature(next)) return false
+    runtime.sessionContexts.set(sessionId, next)
+    // Invalidate the cached snapshot (at any revision) so the old-scope text is
+    // never served again; the pin revision itself stays stable.
+    runtime.snapshotCache.delete(sessionId)
+    // Trigger a scoped refresh; the next text assembly sees scoped items
+    // without a manual /memory refresh.
+    const task = runtime.ensureSessionSnapshot(sessionId, next).catch(() => {})
+    runtime.scopeRefresh.set(sessionId, task)
+    task.finally(() => {
+      if (runtime.scopeRefresh.get(sessionId) === task) runtime.scopeRefresh.delete(sessionId)
+    }).catch(() => {})
+    return true
   }
 
   runtime.ensureSessionSnapshot = async (sessionId, scopeCtx = null) => {
     await runtime.ensureReady()
+    try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
     if (typeof sessionId === 'string' && sessionId.length > 0) runtime.lastSessionId = sessionId
-    const effectiveCtx = scopeCtx ?? runtime.sessionContexts.get(sessionId) ?? {}
-    runtime.setSessionScope(sessionId, effectiveCtx)
+    const effectiveCtx = effectiveSessionScope(sessionId, scopeCtx)
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      const stored = runtime.sessionContexts.get(sessionId)
+      if (stored === undefined || scopeSignature(stored) !== scopeSignature(effectiveCtx)) {
+        rememberScope(sessionId, effectiveCtx)
+      }
+    }
     const current = await runtime.repo.readCurrent()
     let pin = runtime.pins.get(sessionId)
     if (pin === null) {
@@ -346,42 +427,77 @@ export function createRuntime(ctx, rawConfig = {}) {
       } catch {
         // The pinned generation was pruned/removed: repin to the current revision.
         runtime.pins.refresh(sessionId, current.revision)
+        pin = runtime.pins.get(sessionId)
         revision = current.revision
+        store = current.store
       }
     }
+    const sig = scopeSignature(effectiveCtx)
+    const cached = runtime.snapshotCache.get(sessionId)
+    if (cached !== undefined && cached !== null && cached.revision === revision && cached.scopeSig === sig) {
+      return cached
+    }
     const snapshot = await computeSnapshot(revision, store, effectiveCtx)
+    snapshot.scopeSig = sig
+    snapshot.scopeCtx = effectiveCtx
     runtime.snapshotCache.set(sessionId, snapshot)
     return snapshot
   }
 
   runtime.refreshSnapshot = async (sessionId = null, options = {}) => {
     await runtime.ensureReady()
+    try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
+    const opts = options !== null && typeof options === 'object' ? options : {}
     if (sessionId !== null && sessionId !== undefined) {
-      const context = options?.context
-      const cwd = context?.session?.header?.cwd ?? context?.session?.cwd ?? null
-      if (typeof cwd === 'string' && cwd.length > 0 && !runtime.sessionContexts.has(sessionId)) {
-        runtime.sessionContexts.set(sessionId, { workspace: cwd, project: { root: cwd } })
+      const context = opts.context
+      const cwd = context?.session?.header?.cwd ?? context?.session?.cwd
+        ?? context?.cwd ?? context?.agent?.cwd ?? null
+      const stored = runtime.sessionContexts.get(sessionId)
+      let effective = normalizeScopeContext(stored)
+      if (typeof cwd === 'string' && cwd.length > 0) {
+        const cwdScope = normalizeScopeContext({ workspace: cwd, project: { root: cwd } })
+        const seed = {}
+        if (effective.workspace === undefined && cwdScope.workspace !== undefined) seed.workspace = cwdScope.workspace
+        if (effective.project === undefined || (effective.project.root === undefined && effective.project.remote === undefined)) {
+          if (cwdScope.project?.root !== undefined) seed.project = { root: cwdScope.project.root }
+        }
+        effective = mergeScopeContexts(effective, seed)
       }
-      if (Number.isInteger(options?.pinRevision) && runtime.pins.get(sessionId) === null) {
-        runtime.pins.pin(sessionId, options.pinRevision)
+      if (opts.scopeCtx !== null && opts.scopeCtx !== undefined && typeof opts.scopeCtx === 'object') {
+        effective = mergeScopeContexts(effective, opts.scopeCtx)
       }
-      return runtime.ensureSessionSnapshot(sessionId, runtime.sessionContexts.get(sessionId) ?? null)
+      if (stored === undefined || scopeSignature(stored) !== scopeSignature(effective)) rememberScope(sessionId, effective)
+      if (opts.forceRepin === true) {
+        // Privacy epoch / explicit repin: drop the old pin so the session is
+        // pinned to the current revision (clean after forget/purge).
+        try { runtime.pins.clear(sessionId) } catch { /* ignore */ }
+      } else if (Number.isInteger(opts.pinRevision) && runtime.pins.get(sessionId) === null) {
+        runtime.pins.pin(sessionId, opts.pinRevision)
+      }
+      return runtime.ensureSessionSnapshot(sessionId, effective)
     }
     const current = await runtime.repo.readCurrent()
-    const snap = await computeSnapshot(current.revision, current.store, {})
+    const latestCtx = normalizeScopeContext(opts.scopeCtx ?? {})
+    const snap = await computeSnapshot(current.revision, current.store, latestCtx)
+    snap.scopeSig = scopeSignature(latestCtx)
+    snap.scopeCtx = latestCtx
     runtime.latest = snap
     return snap
   }
 
   runtime.refreshSession = async (sessionId, scopeCtx = null) => {
     await runtime.ensureReady()
+    try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
     if (typeof sessionId === 'string' && sessionId.length > 0) runtime.lastSessionId = sessionId
     const current = await runtime.repo.readCurrent()
-    const effectiveCtx = scopeCtx ?? runtime.sessionContexts.get(sessionId) ?? {}
-    runtime.setSessionScope(sessionId, effectiveCtx)
+    const effectiveCtx = effectiveSessionScope(sessionId, scopeCtx)
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      const stored = runtime.sessionContexts.get(sessionId)
+      if (stored === undefined || scopeSignature(stored) !== scopeSignature(effectiveCtx)) rememberScope(sessionId, effectiveCtx)
+    }
     runtime.pins.refresh(sessionId, current.revision)
     const snapshot = await runtime.ensureSessionSnapshot(sessionId, effectiveCtx)
-    return { sessionId, revision: snapshot.revision, metrics: snapshot.metrics }
+    return { sessionId, revision: snapshot.revision, metrics: snapshot.metrics, scopeSig: snapshot.scopeSig }
   }
 
   runtime.ensureReady = async () => {
@@ -612,6 +728,9 @@ export function createRuntime(ctx, rawConfig = {}) {
     await runtime.ensureReady()
     const applied = await forgetObject(runtime.repo, { objectId, mode, reason, now: runtime.now() })
     if (applied.ok === true) {
+      // Forget/archive bumps the privacy epoch in the same commit; drop the
+      // pinned snapshot caches immediately (adapter detects the change too).
+      try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
       try { await runtime.refreshSnapshot() } catch { /* best effort */ }
     }
     return applied
@@ -633,9 +752,41 @@ export function createRuntime(ctx, rawConfig = {}) {
       }
     }
     if (applied.ok === true) {
+      try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
       try { await runtime.refreshSnapshot() } catch { /* best effort */ }
     }
     return applied
+  }
+
+  /**
+   * Shared direct remember write (U1): `/remember`, the page "记住此条" button
+   * and the bridge remember action all land here. Writes one primary L1 as a
+   * user/operator record without requiring a captureRequestId.
+   */
+  runtime.rememberDirect = async (input = {}) => {
+    await runtime.ensureReady()
+    const body = input !== null && typeof input === 'object' ? input : {}
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim().length > 0
+      ? body.sessionId.trim()
+      : null
+    let scopeCtx = body.scopeCtx
+    if (scopeCtx === null || scopeCtx === undefined || typeof scopeCtx !== 'object') {
+      scopeCtx = sessionId !== null
+        ? (runtime.sessionContexts.get(sessionId) ?? runtime.scopeContextOf(sessionId))
+        : {}
+    }
+    if (sessionId !== null) runtime.lastSessionId = sessionId
+    const result = await writeRememberEntry({
+      repo: runtime.repo,
+      input: { ...body, sessionId, scopeCtx: scopeCtx ?? {} },
+      now: runtime.now(),
+      reason: typeof body.reason === 'string' && body.reason.length > 0 ? body.reason : 'ui:remember',
+      createdBy: 'operator',
+    })
+    // L1 is not injected, so pinned text is unchanged; only the latest/overview
+    // snapshot needs its revision refreshed.
+    try { await runtime.refreshSnapshot() } catch { /* best effort */ }
+    return result
   }
 
   runtime.maintenance = async () => {
@@ -755,6 +906,7 @@ export function createRuntime(ctx, rawConfig = {}) {
           if (pending !== undefined && (pending.seq === null || pending.seq === undefined || pending.seq === seq)) {
             runtime.pendingCapture.delete(sessionId)
           }
+          try { runtime.syncPrivacyEpoch() } catch { /* ignore */ }
           try { await runtime.refreshSnapshot() } catch { /* best effort */ }
         }
         return applied
@@ -823,6 +975,7 @@ export function createRuntime(ctx, rawConfig = {}) {
     try {
       const repo = await openRepository({ config, now: runtime.now })
       runtime.repo = repo
+      try { runtime.privacyEpoch = runtime.getPrivacyEpoch() } catch { runtime.privacyEpoch = null }
       runtime.health.coordinator = 'ok'
     } catch (error) {
       runtime.health.coordinator = error?.code === 'coordinator-unavailable' ? 'coordinator-unavailable' : 'error'
@@ -910,6 +1063,13 @@ function setupV3Commands(ctx, runtime) {
           input: { hint: 'status | recall <q> | get <id> | refresh | feedback <id> <result> | forget <id> | purge <text> --confirm | migrate --confirm | doctor' },
           handler: (invocation) => handlers.memory(invocation),
         }))
+        disposers.push(commandCtx.commands.register({
+          definitionId: 'dsh-structured-memory-remember',
+          name: 'remember',
+          description: '手动记住：/remember <文本> [--global|--workspace|--project]。直接写入一条 primary L1（用户来源、剥离 <private>，不需要模型 token）；默认写入当前会话 workspace 范围，没有会话 cwd 时写 global。',
+          input: { hint: '<文本> [--global|--workspace|--project]' },
+          handler: (invocation) => handlers.remember(invocation),
+        }))
       } catch (error) {
         try { console.error('[dsh-structured-memory] v3 command registration failed:', error) } catch { /* ignore */ }
       }
@@ -918,7 +1078,7 @@ function setupV3Commands(ctx, runtime) {
           try { if (typeof dispose === 'function') dispose() } catch { /* ignore */ }
         }
       }
-    }, 'dsh-structured-memory: /dream and /memory commands')
+      }, 'dsh-structured-memory: /dream, /memory and /remember commands')
   })
 }
 
@@ -1019,7 +1179,7 @@ export function apply(ctx, rawConfig = {}) {
         getConfig: () => runtime.config,
         pins: runtime.pins,
         getSnapshot: (sessionId) => runtime.getSnapshot(sessionId),
-        refreshSnapshot: (sessionId) => runtime.refreshSnapshot(sessionId),
+        refreshSnapshot: (sessionId, options) => runtime.refreshSnapshot(sessionId, options),
         sessionIdOf: (context) => sessionIdFromContext(context),
         runtime,
       })
