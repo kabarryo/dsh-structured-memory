@@ -30,9 +30,9 @@
 | A3 | 自然语言“请记住…” | 对话说“请记住：…”→ `captureRequestId` → `remember` 工具 | 明确请求签发 token，模型可凭 quote/messageSeq 写 primary L1；普通陈述/疑问/否定不签 token。 | 真实 `handleUserMessage` + tools.execute；`capture-intent` 负例 | ⚠️ 路径存在；`"I can't remember this"`、`"帮我确认一下他记住这个没有"` 误签 token（F12 / U1）；primary 正文可信度问题（F6 / E2） |
 | A4 | remember 工具的门与证据 | `remember` 工具（`captureRequestId`、`quote`/`messageSeq`） | 缺失/过期/重放/跨会话/错 quote 一律 `not-user-request`；合法调用写入 primary L1；正文由用户原话支撑。 | 真实 tools.execute 负例 + 正向；内容 grounding 断言 | ⚠️ 令牌门已有测试；primary 正文与 quote 关系未校验、弱支撑 `statementSupported` 可被单 token/bigram 通过（F6 / E2） |
 | A5 | 作用域 remember | `remember` 工具 / bridge，`scope: workspace` 或 `project` | 记录带上当前 workspace/project 的 path，同一 scope 的会话能注入/检索到；无法解析时明确报错。 | tools.execute + 注入路径断言 | ⚠️→B2：工具/bridge 均从 session scopeCtx 补 path，无法解析时拒绝；有真实工具/bridge 回归，待 B6 独立验收（A4 / R2） |
-| A6 | 压缩成功自动捕获 | DSH 压缩 → `capture-extract` → L1 | 成功压缩产生 primary L1（quote 对回 shadowed 用户/工具消息）；普通/失败压缩不写；捕获不阻塞压缩；模型超时/截断有重试或 checkpoint 兜底。 | 真实 compact 载荷/事件 + 真实模型边界响应（`stop_reason=max_tokens`/超时/坏 JSON）+ temp store | ⚠️ 已有 2 个 captured 产出 10 条 primary；真实模型截断曾失败（旧 8k cap，`741bb8a`）；F6/E2、C2 |
-| A7 | 无模型/失败的兜底与重试 | 压缩 + 模型未配置/超预算/失败 | 保存 checkpoint 兜底（不是 primary）；配置模型/预算恢复后能重试成功补齐 primary；失败原因在 health/doctor 可见；旧 checkpoint 保留。 | 模拟无模型 → 配置 → 重试；job 状态断言 | ❌ `capture_pending` 是终态、不重试；live 有 10 条 pending（A1 / C2） |
-| A8 | 同一压缩捕获幂等 | 同一 `(sessionId, compactionId)` 重复/并发触发 | 只产生一条 L1、一个修订、一次 ledger；重复方返回 duplicate；ledger 指向获胜 detail；token/预算不重复消耗。 | 顺序重复 + 并发/staggered capture 测试 | ❌ 并发/staggered 可写两条 L1、两个修订；ledger upsert 非事务（F11a / C1） |
+| A6 | 压缩成功自动捕获 | DSH 压缩 → `capture-extract` → L1 | 成功压缩产生 primary L1（quote 对回 shadowed 用户/工具消息）；普通/失败压缩不写；捕获不阻塞压缩；模型超时/截断有重试或 checkpoint 兜底。 | 真实 compact 载荷/事件 + 真实模型边界响应（`stop_reason=max_tokens`/超时/坏 JSON）+ temp store | ⚠️→B4：逐字 grounding/截断前处理、失败 checkpoint 兜底、空结果不丢、并发一次写入均有回归；`verify-b4` 核心 CONFIRMED；真实模型截断/超时边界仍待 B6 真实模型 eval |
+| A7 | 无模型/失败的兜底与重试 | 压缩 + 模型未配置/超预算/失败 | 保存 checkpoint 兜底（不是 primary）；配置模型/预算恢复后能重试成功补齐 primary；失败原因在 health/doctor 可见；旧 checkpoint 保留。 | 模拟无模型 → 配置 → 重试；job 状态断言 | ⚠️→B4：`capture_pending` 可重试（attempts/nextRunAt/backoff/budget/maxAttempts；legacy 1 次），旧 checkpoint 保留并关联新 primary；`runtime.health.capture`/doctor 显示 pending/failed/legacy/lastError（重启后仍可见）；`/memory backfill-captures` dry-run+显式 confirm；live 10 条需 operator 确认后 backfill（B6） |
+| A8 | 同一压缩捕获幂等 | 同一 `(sessionId, compactionId)` 重复/并发触发 | 只产生一条 L1、一个修订、一次 ledger；重复方返回 duplicate；ledger 指向获胜 detail；token/预算不重复消耗。 | 顺序重复 + 并发/staggered capture 测试 | ⚠️→B4：ledger claim 在 commit 事务内；跨进程/同进程并发 10/10 一胜一 duplicate、一 L1/一修订；失败回滚 claim/staging；空结果不再抢占 ledger；`verify-b4` CONFIRMED；模型调用仍可能重复（无 pre-model lease，P3 已知） |
 
 ## B. 检索、注入与会话 pin
 
@@ -51,21 +51,21 @@
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
 | C1 | 手动运行梦境 | `/dream now`、面板“立即运行梦境”、保存后运行 | 有可处理输入时创建作业/修订；阶段状态、跳过原因、错误可见；无新内容不调用模型；有 pending 时提示确认。 | 命令 handler + bridge + runner 集成；smoke | ⚠️→B3：证据门控/复核修复完成（E1–E6）；balanced 遇 pending 统一停止后续 stage，auto gate 先报 pending-review；有 runner/e2e 回归；真实模型边界与真机 smoke 待 B6（F4–F8） |
-| C2 | 查看复核与用量 | 面板复核页、`/dream review <id>` | 显示 ops、validator verdict/原因码、模型/usage/baseRevision；usage 显示真实 `in/out`，不是 `—`；stale 明确标注。 | 真实 runner artifact → bridge → client 渲染；命令 handler 输出 | ❌ 客户端与命令读 `patch.usage`，生产永远没有 → 恒 `—`（A5 / U2）；fixture 用了不可能字段 |
+| C2 | 查看复核与用量 | 面板复核页、`/dream review <id>` | 显示 ops、validator verdict/原因码、模型/usage/baseRevision；usage 显示真实 `in/out`，不是 `—`；stale 明确标注。 | 真实 runner artifact → bridge → client 渲染；命令 handler 输出 | ⚠️→B5：从 `artifact.job`/`artifact.validation` 读真实 model/usage（in/out/total），缺失时诚实 `—`；pending update 显示旧→新 diff；stale 标注；`audit:wiring` 0；待 B6 真机视觉 |
 | C3 | 复核接受/拒绝/部分处理 | 面板按钮、`/dream apply`、`/dream reject` | 只提交待确认 ops；全部接受/部分接受/拒绝/关闭 stale 都能走通；低置信候选给出明确不可接受原因；混合批次不被同 cycle 下游提交弄 stale；输入不丢失。 | 真实 runner 混合批次 + 真实 bridge 路由 + UI 点击；负例 | ⚠️→B3：统一 barrier（pending 后不跑下游、review 保持 current）；低置信为 inert candidate/明确不可接受错误；userAccepted 持久化并保护；accept/reject/partial/stale 的 cursor 输入处理与重试回归；UI/命令标注可接受性；待 B6 真机验收（F8/A8 / E4、E5） |
-| C4 | 回滚 | `/dream rollback <id>`、面板回滚 | 回滚生成新修订（不复用旧号）；后续写入不撞号；旧 baseRevision 提案全部 stale/不可接受。 | 命令/bridge + store 断言 | ❓ 有 runner/store 测试；需真实入口独立验证 |
+| C4 | 回滚 | `/dream rollback <id>`、面板回滚 | 回滚生成新修订（不复用旧号）；后续写入不撞号；旧 baseRevision 提案全部 stale/不可接受。 | 命令/bridge + store 断言 | ⚠️→B3/B4：rollback 隐私 overlay+bump epoch、legacy 不可修复 store 回滚修复、review lock 串行化；有 runner/store/命令回归；真实面板 rollback 待 B6 视觉验收 |
 | C5 | 用户反馈与传播 | 面板反馈按钮、`/memory feedback`、`feedback` bridge | `useful` 标 verified；`useless/expired/corrected` 使目标降级并把下游 active L3/L4 标 contested/不可注入；有审计；不物理删。 | 真实 bridge/命令 + store/注入断言 | ⚠️→B3：feedback 沿 derivedFrom 传递闭包降级 active 下游为 contested+needsReview 并写 cascade 审计；unrelated sibling 不动；useful 不级联/不复活；有 lifecycle/注入回归；待 B6 独立验收（F7 / E6） |
 | C6 | L4 泛化与验证 | `/dream now generalize`、复核页 | 自动 active 仅当 ≥2 个真实不同情境的 active/primary-rooted L3，或插件/operator 签发的成功验证；模型自填 validation 不计；context 身份不可由模型伪造。 | runner + validators 反例；真实 artifact 审查 | ⚠️→B3：model validations schema 拒绝/不计数；context 由 primary evidence 派生；auto active 仅 ≥2 个 live active/primary-rooted derived L3 且 derived context distinct；单情境 review/userAccept；operator helper 写 primary 证据签名；candidate 不可 promotion/generalize 不可解锁；有对抗回归；待 B6 独立验收（F4/A2 / E3） |
-| C7 | 证据门槛诊断 | 面板“为什么 L3/L4 还是 0”卡、概览告警、运行 toast | 显示 primary/checkpoint、primary-rooted L2、来源族、L3/L4 门槛与跳过原因；与实际 store 一致。 | 真实 bridge → client 渲染；与 `evidence` 诊断断言 | ❓ 88e4ada 新增，需真机/真实数据验证；live 已从 0 primary 变 10 primary（2 族），需确认文案/数字更新 |
+| C7 | 证据门槛诊断 | 面板“为什么 L3/L4 还是 0”卡、概览告警、运行 toast | 显示 primary/checkpoint、primary-rooted L2、来源族、L3/L4 门槛与跳过原因；与实际 store 一致。 | 真实 bridge → client 渲染；与 `evidence` 诊断断言 | ⚠️→B5：诊断改用真实激活谓词/派生 context/operator validation/真实 `selectStageInputs`；claimed context 与 model validation 不再误报 ready；client 卡片显示“满足证据 active L3/总数、派生情境、operator 验证”；有 bridge/UI 测试；待 B6 live 数据核对 |
 
 ## D. 自动调度与补录
 
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
-| D1 | 空闲自动梦境门控 | 自动（无手动入口），`/dream status`、面板状态卡 | 空闲 ≥10 分钟、无 running agent/lease、无排队阻塞、冷却/日上限/预算生效；一个空闲期最多一个 cycle；只有新捕获 L1 或显式反馈才重新武装。 | 模拟时钟 + 真实 scheduler + 真实 runner；状态断言 | ⚠️ 门控/冷却存在；任意活动都 re-arm 过宽（A6 / C4）；真实宿主 `agent/turn-stopping` 未 live 验证（M0） |
-| D2 | 梦境崩溃后自动继续 | 作业 running 时进程退出 → 重启/下一 tick | 过期或 dead worker 的作业被回收为可执行并被自动 claim；不重复应用；不永久停在 `active-jobs`；live worker 不被抢。 | 模拟崩溃/failpoint + 子进程/pid 测试 | ❌ 恢复出的 queued job 永久挡自动调度；workerId 格式识别错误；lease 不续期（F11c/d / C4） |
-| D3 | 离线期间压缩补录 | 启动时 `startupCatchUp`（sessionQuery/sessionPersistence） | 离线期间成功压缩能在重启后按 compactionId 补录；不重复；服务缺失时 doctor 标 `catchup-unavailable`；会话多于此前的 100 也能补。 | 假 sessionQuery + 真实 capture 模块；>100 会话测试；真实 DSH 服务形状 | ❌ 默认只扫最新 100 个会话、无持久游标，更旧压缩永久漏（F11b / C3） |
-| D4 | 模型恢复后的捕获补齐 | 无模型/超预算/失败时写入 checkpoint，之后配置模型或预算恢复 | 失败可重试（有次数/预算/退避）；成功后追加 primary L1 并关联旧 checkpoint；不重复；suppression/private 不复活。 | 失败→重试集成测试；operator backfill 入口测试 | ❌ `capture_pending` 不重试、无 backfill；live 10 条 pending（A1 / C2） |
+| D1 | 空闲自动梦境门控 | 自动（无手动入口），`/dream status`、面板状态卡 | 空闲 ≥10 分钟、无 running agent/lease、无排队阻塞、冷却/日上限/预算生效；一个空闲期最多一个 cycle；只有新捕获 L1 或显式反馈才重新武装。 | 模拟时钟 + 真实 scheduler + 真实 runner；状态断言 | ⚠️→B4：再武装改为持久 seenDetailIds（新 L1/显式反馈）；普通 activity 不 re-arm；blocked_no_model/paused/skipped 不消耗 fresh；queued job 可执行；有 scheduler 回归；真实宿主 `agent/turn-stopping` 待 B6 live |
+| D2 | 梦境崩溃后自动继续 | 作业 running 时进程退出 → 重启/下一 tick | 过期或 dead worker 的作业被回收为可执行并被自动 claim；不重复应用；不永久停在 `active-jobs`；live worker 不被抢。 | 模拟崩溃/failpoint + 子进程/pid 测试 | ⚠️→B4：worker 两种格式均按 pidAlive；dead pid 即使 lease 未到期立即 requeue；live 不抢；queued job tick/manual claim；heartbeat 续 lease；锁丢失安全中止；真实子进程 SIGKILL 一 tick 恢复由 `verify-b4` CONFIRMED；待 B6 live crash smoke |
+| D3 | 离线期间压缩补录 | 启动时 `startupCatchUp`（sessionQuery/sessionPersistence） | 离线期间成功压缩能在重启后按 compactionId 补录；不重复；服务缺失时 doctor 标 `catchup-unavailable`；会话多于此前的 100 也能补。 | 假 sessionQuery + 真实 capture 模块；>100 会话测试；真实 DSH 服务形状 | ⚠️→B4：默认不再 100 截断；持久 cursor/watermark 支持分页/重启/unordered persistence；101 会话最旧可恢复且幂等；`verify-b4` CONFIRMED；真实 DSH session service 形状待 B6 live |
+| D4 | 模型恢复后的捕获补齐 | 无模型/超预算/失败时写入 checkpoint，之后配置模型或预算恢复 | 失败可重试（有次数/预算/退避）；成功后追加 primary L1 并关联旧 checkpoint；不重复；suppression/private 不复活。 | 失败→重试集成测试；operator backfill 入口测试 | ⚠️→B4/B5：`retryPendingCaptures`/`/memory backfill-captures` dry-run→显式 confirm、bridge `captures.backfill`、UI 预览→确认；旧 checkpoint 保留/关联、CAS ledger、预算/次数/退避/幂等/抑制/private 回归；live 10 条 pending 需用户确认后 operator 显式 backfill（B6） |
 
 ## E. 命令、遗忘与隐私
 
@@ -94,8 +94,8 @@
 
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
-| G1 | 所有界面动作可达 | 面板全部按钮/动作 | 每个按钮调用 bridge 中存在且路由的动作；无孤儿 handler；点击后有成功/错误反馈并刷新状态。 | `npm run audit:wiring` + client 点击测试 + 独立验收 | ⚠️→B2：`remember` 孤儿已接 UI；`audit:wiring` 11→3（余 3 条为 U2 用量形状，待 B5）；待 B6 独立验收（F12 / U1） |
-| G2 | 所有宣称命令存在 | README/help/tool prompt/skill/空态文案 | 文案中出现的每个 slash 命令都已注册且可执行；不再宣传不存在的入口；工具失败提示指向真实可用入口。 | `npm run audit:wiring` + 命令注册测试 + 独立验收 | ⚠️→B2：`/remember` 已注册；`audit:wiring` 无未注册命令；README 命令表补 `/remember` 归 U3；待 B6 验收（F12 / U1） |
+| G1 | 所有界面动作可达 | 面板全部按钮/动作 | 每个按钮调用 bridge 中存在且路由的动作；无孤儿 handler；点击后有成功/错误反馈并刷新状态。 | `npm run audit:wiring` + client 点击测试 + 独立验收 | ⚠️→B5：`audit:wiring` 0（17 bridge actions 全部有 client caller；remember/backfill/validate 接 UI）；有 UI VM 点击与真实 bridge 路由测试；待 B6 真机视觉验收 |
+| G2 | 所有宣称命令存在 | README/help/tool prompt/skill/空态文案 | 文案中出现的每个 slash 命令都已注册且可执行；不再宣传不存在的入口；工具失败提示指向真实可用入口。 | `npm run audit:wiring` + 命令注册测试 + 独立验收 | ⚠️→B5：`audit:wiring` 0；`/remember`、`/memory` 子命令（含 backfill/validate/pin/unpin）已注册，README/U3 同步中；待 B6 最终验收 |
 | G3 | 键盘/窄屏/主题体验 | 面板（视觉/交互） | 窄屏不横向溢出；键盘可 focus/操作；浅/深色可读；复核/迁移关键流可完成。 | 用户视觉确认 + 独立验收员基础操作 | ❓ 仅 CSS/静态测试；需用户视觉验收（M6） |
 
 ## 更新记录
@@ -106,6 +106,7 @@
 | 2026-12-15 | B1 / S1–S4 实现并提交 `9954b92`；三项新增回归文件共 24 条，`npm test` 346/346；独立 `verify-b1` 无 P0/P1。F2/F3/F6 标为“修复实现、待 B6 独立入口验收”，其余行状态未变。 | 整改实施 |
 | 2026-12-15 | B2 / P1–P4、R1–R2、U1 实现并提交 `2b4312c`、`5cc39a1`；`npm test` 372/372；`audit:wiring` 11→3。独立 `verify-b2` 发现 6 组问题（token meta 泄漏、legacy scrub 卡顿、共享根 over-hide/children 泄漏、嵌入否定、cwd 变化、rollback 复活遗忘内容），已由 `634caa5` 修复并加 10 条回归；`npm test` 382/382（随后修复后 382/382）。相关行标为“修复实现、待 B6 独立入口验收”。 | 整改实施 |
 | 2026-12-15 | B3 / E1–E6 实现并提交 `318e78b`（E1–E3 证据核心）、`5ba7aa9`（E4–E6 保护记录/接受规则/pending barrier/feedback 级联）；HEAD `npm test` 411/411（另 B4 捕获恢复已并行开发、未提交）；`audit:wiring` 余 3 条 U2。相关行标为“修复实现、待独立验收/真机验收”；`verify-b3a`、`verify-b3b` 正在工作树外独立复核。 | 整改实施 |
+| 2026-12-15 | B4 / C1–C4 实现并提交 `d0c71ca`、`800a0b5`、`f35764e`；独立 `verify-b4`：C1/C2/C3/C4 核心全部 CONFIRMED（跨进程并发一次写入、重试/预算/抑制、101 会话 catch-up、真实 SIGKILL 一 tick 恢复/lease/re-arm），3 个 P3 与 doctor 可见性已修。B5 U2/operator：`0e591a7`、`771e38d`，`audit:wiring` 0。全量 **490/490**。相关行标为“修复实现、待 B6 live/真机验收”。 | 整改实施 |
 
 ---
 

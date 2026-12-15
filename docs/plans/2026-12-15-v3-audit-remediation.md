@@ -152,8 +152,8 @@
 | **B1 M1 存储与迁移**（已完成，待 B6 独立验收） | S1–S4 全部实现并提交 `9954b92`；新增 24 条回归（含复核后补的 profile 旧 active key supersede、retention 读重试）。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿（346/346）；独立 `verify-b1` 未发现 P0/P1 阻断；历史 P2/P3 备注见 §9。 |
 | **B2 M2/M5 隐私与注入**（已完成，待 B6 独立验收） | P1、P2、P3、P4、R1、R2、U1 实现并提交 `2b4312c`、`5cc39a1`；独立 `verify-b2` 的 6 组发现由 `634caa5` 修复；新增隐私/注入/入口/post-verify 回归 36 条（382/382）。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；`/remember` 命令+面板入口；`audit:wiring` 11→3（余 U2）。 |
 | **B3 M3 证据与复核**（已完成，待独立验收） | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。已提交 `318e78b`（E1–E3）、`5ba7aa9`（E4–E6）；`verify-b3a`/`verify-b3b` 正在独立复核。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
-| **B4 M4 捕获与调度** | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
-| **B5 M6 入口/UI/文档** | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
+| **B4 M4 捕获与调度**（已完成，待 B6 独立验收） | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。已提交 `d0c71ca`（C1–C3）、`800a0b5`（C4）、`f35764e`（verify-b4 P3）；`verify-b4` 核心 CONFIRMED，C2 operator 入口由 B5 补齐。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
+| **B5 M6 入口/UI/文档**（U1/U2/operator 已完成；U3 收尾） | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。已提交 `0e591a7`（U2）、`771e38d`（operator entries：backfill/validate/pin + diagnostics）；`audit:wiring` 0；U3 文档同步进行中。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
 | **B6 M0/M7 验收** | V1 回归矩阵收口 → V2 live smoke → V3 eval → V4 发布演练；失败则回到对应批次。 | G0–G5 全部满足；`docs/v3/eval-baseline.md` 与 M0 结果落盘；迁移/恢复/回滚演练通过；再决定是否发布 v3.0.0。 |
 
 关键路径：**S1/S2 → E1/E2/E3 → E5/C1 → C2 → V2/V3**。B1 与 B2 的 P1 可并行；B3 的证据谓词会影响 C2、E5、E6，应先把 E1 spec 冻结再写其余实现。
@@ -291,6 +291,27 @@
 - B3-B 的 pending barrier 使 balanced 在混合批次不再自动跑后续 stage（预期变化）；conservative 模式下低置信 create 仍可能以 review 形式出现，接受后只落 candidate，不 active。
 - B3-A 的 feedback 级联在 B3-B 扩展为完整传递闭包与审计；`useful` 不自动升级。
 - 真实 DSH live smoke 与真实模型 eval 未跑；`verify-b3a`/`verify-b3b` 结果待修并回填本节。
+
+### B4 — 捕获与调度恢复（2026-12-15，提交 `d0c71ca`、`800a0b5`、`f35764e`）
+
+已完成 C1–C4：
+
+- **C1 原子 once-only capture**：`Repository._commit` 新增同步 `coordinationWrite(coord, ctx)`，在 CAS 后、token consume/publish/setCurrent 前执行；`Coordination.claimCompaction` 用 `INSERT … ON CONFLICT DO NOTHING` 在同一 SQLite 事务内 claim ledger。候选/fallback 路径均使用该 hook；并发/跨进程 capture 只产生一条 L1、一个修订、一个 ledger winner，loser 返回 `duplicate`，不改 job/ledger/staging；commit 失败回滚 claim/token/staging。空结果（no-candidates/no-summary/suppressed-summary/all-suppressed）不再消费 ledger，改为可重试 `capture_pending`（N1 修复）；legacy NULL-detail ledger 可被真实 commit 接管。
+- **C2 capture_pending 重试/历史补提**：新增 `retryPendingCaptures`/`runtime.backfillCaptures`（默认 dry-run，显式 confirm 才写）；无模型/失败写 checkpoint + `capture_pending` job（scrubbed `retryInputs`），重试成功后追加新的 primary L1（旧 checkpoint 不可变，`corrects`+`source.replacesDetailId`/`capturedFrom` 关联），CAS 更新 ledger/job；预算/maxAttempts/backoff/nextRunAt/legacy maxAttempts=1、suppression/tombstone/private 不复活、并发重试一次成功、missing inputs 诚实报告均已测。B5 已补 `/memory backfill-captures` 命令、bridge `captures.backfill`、UI 预览→显式确认入口。doctor/runtime health 现在显示持久 capture job 计数（total/captured/pending/failed/legacyPending/checkpointOnly/nullDetailLedger）与最后错误（重启后仍可见）。
+- **C3 catch-up 全量/持久游标**：移除默认 100 会话截断；`maxSessions` 只作显式分页；`capture_cursor:catchup:<source>` 持久 scanned-id pass 游标 + 每会话 watermark，支持 sessionQuery/sessionPersistence（无序）分页与重启续扫；101 会话最旧 compaction 可恢复、重复调用幂等；瞬时读错误不再被标记为已扫描，下次重试（N2 修复）。
+- **C4 调度恢复/lease/再武装**：`worker_<pid>` 与 `dream-runner:<pid>:<nonce>` 均按 `pidAlive` 判断；dead pid 即使 lease 未过期也立即 requeue，live 不抢；queued job 是可执行工作，tick/manual 优先 claim 现有 queued job（不再永久 `active-jobs`）；running job 在 heartbeat 同步续 lease（默认 60s heartbeat/10min TTL），长阶段不被误抢；锁/lease 丢失 `dream-lock-lost` 安全中止、不提交不覆盖；`freshIdleSignal` 只由新捕获 L1 或显式反馈再武装，普通 activity 只延后 idle；blocked_no_model/paused_budget/skipped/仅执行非 integrate 的 queued cycle 不再消耗 fresh 再武装（N3 修复）。
+
+回归：`tests/v3-capture-recovery.test.mjs`（19 条含并发/空结果/重试/catch-up/health）、`tests/v3-scheduler-recovery.test.mjs`（9 条）、v3-capture/dream-runner/dsh-events 更新。独立 `verify-b4` 在干净 worktree 复核：C1 跨进程并发 10/10 一次写入、C2 重试/预算/抑制/跨进程、C3 101 会话/分页/重启、C4 真实子进程 SIGKILL 后一 tick 恢复/lease/再武装均 CONFIRMED；发现的 P3（空结果抢占 ledger、瞬时读错误游标、fresh 被空 cycle 消耗）与 doctor 可见性已在 `f35764e` 修复。仍记录：retry job 未加 worker lease（可能重复模型调用但只一个 commit）；restore 等 B1 遗留不变。
+
+### B5 — 入口/UI/文档（2026-12-15，提交 `0e591a7`、`771e38d`；U3 进行中）
+
+- **U2 复核用量/旧值/pin 注入卡**：复核页与 `/dream review` 改为从 `artifact.job`/`artifact.validation` 读取 usage/model/provider（不再读生产不存在的 `patch.usage`/`patch.model`），显示真实 in/out/total、缺失时诚实 `—`；pending update 展示旧→新字段 diff；injection card 显示实际 pinned snapshot/revision/scope 或明确“未 pin”，不把 latest 当 pinned；`/memory status` 同步；`src/review-view.js` 共享解析/格式化；`audit:wiring` 11→3→0。
+- **B5 operator 入口**：`/memory backfill-captures [--confirm] [--limit N] [--id ...]`（dry-run 列表 + 显式确认，bridge `captures.backfill`，设置页预览→确认 UI）；`/memory validate <capabilityId> <l3Id> <success|failure> [--note]`（调用 operator-only `recordCapabilityValidation`，bridge `capabilities.validate` + L4 详情 arm→confirm UI；不是模型工具）；`/memory pin <id>` / `/memory unpin <id>`（仅 active L2–L4，operator helper，命令入口；无 UI）；证据诊断 `buildEvidenceDiagnostics` 改用真实激活谓词/派生 context/operator validation/真实 `selectStageInputs`，client 证据门槛卡显示“满足证据的 active L3/总 L3、派生情境、operator 验证”等诚实计数。
+- **U3 文档**：README/BUILD-CONTRACT/spec-freeze/ADR/EVALUATION/M0/UI/MIGRATION 正在做最终同步；`tests/README` 与验收矩阵由 lead 更新。
+
+当前全量回归 **490/490**（109 v2 + 381 v3），`audit:wiring` 0，`git diff --check` 干净。
+
+仍未完成（B6）：独立黑盒验收（`verify-final` 进行中）、真实 DSH 桌面/Web 视觉与 live smoke、真实模型 eval（需用户批准费用/模型）、迁移/恢复/回滚 live-like 演练、发布门禁；本机 live 数据与自动路径未改。
 
 ---
 
