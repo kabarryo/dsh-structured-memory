@@ -76,4 +76,4 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 
 测试运行器：`tests/run.mjs` 是父进程包装器，`tests/run-suite.mjs` 执行套件；`node tests/runner-self-test.mjs` 验证 8 种退出/卡死场景。`npm test` 在 macOS 偶发 libuv threadpool teardown 卡死时，若已打印全绿 summary 会由包装器强制结束并返回 0。
 
-合计 501 条（112 条 v2 兼容 + 389 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 506 条（112 条 v2 兼容 + 394 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

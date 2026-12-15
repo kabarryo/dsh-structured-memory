@@ -104,7 +104,7 @@ L4、受保护冲突、低置信/未解冲突、隐私硬擦除进入人工流�
   符合“功能涉及模型选择或费用时必须由用户选择”的约束）。
 - 截至 2026-12-15 HEAD `f35764e`：整改轮 **B1–B5** 已提交，包括 B3-A/B 证据与复核、
   B4 捕获/调度恢复、B5 复核/注入卡/诊断与操作员入口（`/memory backfill-captures`、
-  `/memory validate`、`/memory pin|unpin`）。`npm test` **501/501** 通过（112 条 v2 兼容 +
+  `/memory validate`、`/memory pin|unpin`）。`npm test` **506/506** 通过（112 条 v2 兼容 +
   381 条 v3，假时钟 + 假 LLM/假宿主，**不是 live 验收**）；`npm run audit:wiring`
   **0 violations**。真实宿主 live smoke 与真实模型 eval 尚未完成；**v3.0.0 未发布**。
 - `docs/v3/M0-runtime-verification.md` 记录了未在真实宿主上验证的项（真实 `/compact`

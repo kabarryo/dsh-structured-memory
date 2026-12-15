@@ -315,11 +315,11 @@
 
 - **独立黑盒验收（`verify-final`，完成）**：干净 worktree `f35764e` 上 163/163 公开入口检查 PASS；`/remember`、`/memory` 全部子命令、bridge 17 actions、`/dream status|now|review|apply|reject|rollback`、migration/export/import/backup/restore/evidence/operator 入口均通过。A/B/C/D/E 组 PASS；F2/F3/F4/F6 PASS；F1（live settings.mutate）与 F5/G3（视觉/键盘）仍待用户。结论：B1–B5 代码整改 **ACCEPT**，无 P0/P1 实现阻断。
 - **隔离真实 DSH smoke（`smoke-isolated`，完成）**：DSH 0.3.0-rc.2 安装包 runtime + 活动槽位 0.3.0-rc.1 两套临时 HOME/profile、真实 `commands.execute`/bridge/HTTP；`/remember`（含 `<private>` 剥离）、status/doctor、feedback 负例、forget suppress/archive、purge 文本、export/import、refresh/pin、bridge 鉴权/CSRF/overview、settings.save、maintenance.scan、dream blocked_no_model 均通过；无真实模型调用/费用，临时服务已停止。证据 `/tmp/dsh-smoke-v3-20261215-evidence/SUMMARY.md`。
-- **隐私红队（`verify-privacy`，完成 → 已修）**：发现 3 P1（否定极性、forget capability 破坏 L3 invariant、operator 验证证据 L1 残留）+ 5 P2（remember/capture 子串丢否定、capture retry payload private、v2 元数据迁移、text purge 未覆盖 tags/files/externalRefs、operator context 非独立）+ P3；已由提交 `8a1f60e` 修复并加 8 条回归，复跑脚本通过。
+- **隐私红队（`verify-privacy` 两轮，完成 → 已修）**：第一轮 3 P1（否定极性、forget capability 破坏 L3 invariant、operator 验证证据 L1 残留）+ 5 P2 + P3 由 `8a1f60e` 修复；独立 recheck 发现的残余 P1（禁止/避免等否定词按总计数而非子句作用域、lexicon 变体）与 P2（混合大小写 `<PRIVATE>` 进入 v2 迁移备份）由 `5593b84` 修复；`v3-privacy-followup` 现 13 条回归，复跑绕过样例均拒绝。
 - **测试运行器稳定性**：macOS 偶发 libuv threadpool teardown 卡死（490/490 后 exit 137）；`tests/run.mjs` 改为父进程包装器，检测全绿 summary 后 5s 宽限强杀卡死 child 并返回 0，失败/早退仍非零；`node tests/runner-self-test.mjs` 8/8；负载下多轮全绿。
 - **B6 eval harness**（`aa0b40e`）：`scripts/eval/run.mjs` 默认 dry-run、零网络；fake-model 17 PASS + real-model-batch SKIP；真实模型路径仅在 `--real-model` + 显式 provider/model + `DSH_EVAL_ALLOW_REAL_MODEL=1` + transport 全部具备时可用，无默认模型/费用。`docs/v3/eval-protocol.md` 含协议/模板/估算（2–6 calls，约 15k–40k input / 4k–12k output，硬上限 6 calls/120k tokens）。
 
-**剩余（必须由用户/真实环境完成，未伪造）**：真实 live DSH 桌面/Web 视觉、键盘/窄屏（F1/F5/G3）；真实 `/compact` 事件顺序、sessionQuery 形状、tokenMeter 精确计数；真实模型 eval（需你批准 provider/model/费用并填 `docs/v3/eval-baseline.md`）；发布 v3.0.0 前最终视觉签收。当前全量 **501/501**，`audit:wiring` 0；本机 live 数据与自动路径未改，未推 GitHub。
+**剩余（必须由用户/真实环境完成，未伪造）**：真实 live DSH 桌面/Web 视觉、键盘/窄屏（F1/F5/G3）；真实 `/compact` 事件顺序、sessionQuery 形状、tokenMeter 精确计数；真实模型 eval（需你批准 provider/model/费用并填 `docs/v3/eval-baseline.md`）；发布 v3.0.0 前最终视觉签收。当前全量 **506/506**，`audit:wiring` 0；本机 live 数据与自动路径未改，未推 GitHub。
 
 ---
 

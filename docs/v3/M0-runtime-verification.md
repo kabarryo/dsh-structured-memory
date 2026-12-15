@@ -33,7 +33,7 @@
 | `systemPrompt.context` 同步 `text(context)` 语义、session id 可得、disposer | **源码已核实** | §6 |
 | 适配器行为（不阻塞、失败不捕获、幂等、lease、pin、catch-up） | **契约测试 20/20 通过** | `tests/v3-dsh-events.test.mjs` |
 | B2 注入/入口/隐私真实路径回归（假宿主 + 真实 runtime/repository，非 live） | **通过**：`v3-runtime-injection` 10、`v3-remember-entry` 7、`v3-b2-followup` 10、`v3-privacy-loop` 7 | §7.3、§9.2 |
-| B3–B5 证据/复核/捕获/调度/操作员回归（假时钟 + 假 LLM/假宿主，非 live） | **通过**：`v3-evidence-adversarial` 13、`v3-b3a-followup` 9、`v3-review-protection` 14、`v3-b3b-followup` 19、`v3-capture-recovery` 19、`v3-scheduler-recovery` 9、`v3-u2-review` 4、`v3-operator-entries` 12、`v3-privacy-followup` 8；全量 501/501 | §9.5 |
+| B3–B5 证据/复核/捕获/调度/操作员回归（假时钟 + 假 LLM/假宿主，非 live） | **通过**：`v3-evidence-adversarial` 13、`v3-b3a-followup` 9、`v3-review-protection` 14、`v3-b3b-followup` 19、`v3-capture-recovery` 19、`v3-scheduler-recovery` 9、`v3-u2-review` 4、`v3-operator-entries` 12、`v3-privacy-followup` 13；全量 506/506 | §9.5 |
 | 适配器 → 真实 `captureCompaction` / 真实临时 repo 写入 checkpoint | **集成测试通过** | 同测试文件末尾 2 例 |
 | 真实 DSH 上 `/compact` 与压力压缩实跑观察事件顺序 | **未验证（需 live smoke）** | §9 |
 | 真实 tokenMeter 与 12 KiB 注入块精确 token 数对照 | **未验证（非本模块范围）** | §9 |
@@ -718,7 +718,7 @@ epoch 本地/第二 runtime 缓存失效、`/remember` 与面板「记住此条�
   `33d17e3`）；B3-B 保护更新/接受/pending barrier/cursor/review lock（`5ba7aa9`、
   `ff3b973`）；B4 捕获原子/重试/回填/全量 catch-up/调度恢复/持久化 health（`d0c71ca`、
   `800a0b5`、`f35764e`）；B5 复核/注入卡/诊断/操作员入口（`0e591a7`、`771e38d`）。
-- 全量 `npm test`：**501/501** 通过（112 条 v2 兼容 + 389 条 v3；假时钟 + 假 LLM + 临时
+- 全量 `npm test`：**506/506** 通过（112 条 v2 兼容 + 394 条 v3；假时钟 + 假 LLM + 临时
   store/假宿主，**不构成 live smoke**）。
 - `npm run audit:wiring`：**0 violations**（注册命令 3、bridge actions 17、client post
   全部接线）。
