@@ -1020,15 +1020,64 @@ function writeCaptureJob(coord, { jobId, sessionId, compactionId, status, nowMs,
 }
 
 /**
- * Claim the ledger outside a generation commit (outcomes with no L1 detail,
- * e.g. "model found nothing durable" or a suppressed summary). A single
- * `INSERT ... ON CONFLICT DO NOTHING` is atomic; unlike the old upsert it never
- * overwrites a winning row. Returns false when another capture won.
+ * A ledger row only blocks a fresh capture when it points at a committed L1
+ * detail. Rows with `detailId === NULL` are legacy "null-detail" markers from
+ * earlier no-detail outcomes (no-candidates / suppressed / no-summary): they
+ * must stay retryable and never beat a valid in-flight primary. Null-detail
+ * commits migrate such a row with a NULL-safe CAS inside the generation
+ * commit (see commitDetailsWithRetry).
  */
-function claimCompactionDirect(coord, { sessionId, compactionId, summarySeq, detailId = null, capturedAt }) {
-  if (coord === null || coord === undefined || typeof coord.claimCompaction !== 'function') return false
-  const run = () => coord.claimCompaction(sessionId, compactionId, detailId, { summarySeq, capturedAt }) === true
-  return typeof coord.transaction === 'function' ? coord.transaction(run) : run()
+function hasCapturedCompaction(coord, sessionId, compactionId) {
+  if (coord === null || coord === undefined || typeof coord.hasCompaction !== 'function') return false
+  if (typeof coord.getCompaction === 'function') {
+    const row = coord.getCompaction(sessionId, compactionId)
+    if (row === null) return false
+    return row.detailId !== null && row.detailId !== undefined
+  }
+  return coord.hasCompaction(sessionId, compactionId) === true
+}
+
+/**
+ * Persist a pending capture job for a null-detail outcome without consuming
+ * the ledger. The check + write share one short SQLite transaction so a
+ * concurrent detail commit either wins before us (we skip and return false,
+ * never overwriting the winner's job) or commits after (it overwrites our
+ * pending job with `captured` and keeps its detail).
+ */
+function writePendingJobUnlessClaimed(coord, params) {
+  if (coord === null || coord === undefined) return false
+  const run = () => {
+    if (hasCapturedCompaction(coord, params.sessionId, params.compactionId)) return false
+    writeCaptureJob(coord, params)
+    return true
+  }
+  try {
+    return typeof coord.transaction === 'function' ? coord.transaction(run) : run()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Backfill equivalent: only write a retry-pending job when the ledger still
+ * points at the expected old detail (checkpoint or NULL). If a concurrent
+ * retry already moved it, leave the winner's job/payload alone.
+ */
+function writeBackfillPendingJobIfUnchanged(coord, params, { sessionId, compactionId, expectedDetailId }) {
+  if (coord === null || coord === undefined) return false
+  const run = () => {
+    if (typeof coord.getCompaction === 'function') {
+      const row = coord.getCompaction(sessionId, compactionId)
+      if (row === null || (row.detailId ?? null) !== (expectedDetailId ?? null)) return false
+    }
+    writeCaptureJob(coord, params)
+    return true
+  }
+  try {
+    return typeof coord.transaction === 'function' ? coord.transaction(run) : run()
+  } catch {
+    return false
+  }
 }
 
 function isStaleError(error) {
@@ -1056,15 +1105,16 @@ function isDuplicateCompactionError(error) {
  *     old checkpoint to the newly appended primary with a NULL-safe CAS; a
  *     losing concurrent retry likewise returns `duplicate:true`.
  *
- * `hasCompaction` is rechecked at the top of every retry attempt, so a stale
- * loser of a concurrent capture becomes a duplicate instead of a fallback
- * checkpoint.
+ * `hasCapturedCompaction` (ledger row with a non-NULL detailId) is rechecked
+ * at the top of every retry attempt, so a stale loser of a concurrent capture
+ * becomes a duplicate instead of a fallback checkpoint, while legacy
+ * null-detail rows remain retryable.
  */
 async function commitDetailsWithRetry(repo, buildFn, { nowMs, reason, extra, attempts = MAX_QUOTE_MATCH_ATTEMPTS, claim = null }) {
   let lastError = null
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (claim !== null && claim.kind !== 'backfill' && typeof repo.coordination.hasCompaction === 'function'
-      && repo.coordination.hasCompaction(claim.sessionId, claim.compactionId)) {
+    if (claim !== null && claim.kind !== 'backfill'
+      && hasCapturedCompaction(repo.coordination, claim.sessionId, claim.compactionId)) {
       return { committed: false, duplicate: true, revision: (await repo.readCurrent()).revision, built: null }
     }
     const current = await repo.readCurrent()
@@ -1102,7 +1152,20 @@ async function commitDetailsWithRetry(repo, buildFn, { nowMs, reason, extra, att
               summarySeq: claim.summarySeq,
               capturedAt: nowMs,
             })
-            if (!inserted) throw new DuplicateCompactionError(claim.sessionId, claim.compactionId)
+            if (!inserted) {
+              // A legacy NULL-detail ledger row is not a finished capture: take
+              // it over with a CAS only while it still has no detail. A real
+              // winner (detailId non-NULL) makes this a duplicate.
+              if (typeof coord.updateCompactionDetail === 'function') {
+                const migrated = coord.updateCompactionDetail(claim.sessionId, claim.compactionId, built.details[0].id, {
+                  expectedDetailId: null,
+                  summarySeq: claim.summarySeq,
+                  capturedAt: nowMs,
+                })
+                if (migrated) return
+              }
+              throw new DuplicateCompactionError(claim.sessionId, claim.compactionId)
+            }
           },
         }),
       })
@@ -1257,7 +1320,7 @@ export async function captureCompaction(input = {}) {
     // The optimistic pre-check avoids a model call for sequential duplicates;
     // the authoritative check is the atomic claim inside the commit tx below.
     if (backfill === null) {
-      if (coord.hasCompaction(sessionId, compactionId)) {
+      if (hasCapturedCompaction(coord, sessionId, compactionId)) {
         return { ok: true, status: 'duplicate', detailIds: [], revision: current0.revision, compactionId, jobId }
       }
     } else {
@@ -1288,11 +1351,10 @@ export async function captureCompaction(input = {}) {
         }
       }
       if (summaryRaw.trim().length > 0) {
-        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
-        if (!claimed) {
-          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
-        }
-        writeCaptureJob(coord, {
+        // No L1 detail → never consume the ledger. Leave a retryable pending
+        // job so catch-up / C2 backfill can recover when the summary or config
+        // becomes usable, and so a valid in-flight primary can still win.
+        const written = writePendingJobUnlessClaimed(coord, {
           ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current0.revision, payload: {
             reason,
             summarySeq: comp.summarySeq,
@@ -1300,6 +1362,9 @@ export async function captureCompaction(input = {}) {
             audit: auditFingerprint(summaryRaw),
           },
         })
+        if (!written) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
       }
       return {
         ok: false,
@@ -1452,7 +1517,7 @@ export async function captureCompaction(input = {}) {
         }
       }
       // Another worker may have completed the same compaction while we modeled.
-      if (coord.hasCompaction(sessionId, compactionId)) {
+      if (hasCapturedCompaction(coord, sessionId, compactionId)) {
         return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
       }
       const lifecycle = await loadLifecycle()
@@ -1503,22 +1568,22 @@ export async function captureCompaction(input = {}) {
       const detailIds = Array.isArray(built.details) ? built.details.map((detail) => detail.id) : []
 
       if (built.suppressedSummary === true) {
-        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
-        if (!claimed) {
+        // A suppressed summary has no L1 detail; do NOT consume the ledger.
+        // Keep the job pending/retryable (without storing the suppressed text)
+        // and let a valid concurrent primary still commit.
+        const written = writePendingJobUnlessClaimed(coord, {
+          ...baseCtx, status: jobStatus, nowMs, baseRevision: fallback.revision, error,
+          payload: {
+            ...truncationInfo, ...extra, reason: 'summary-suppressed', fallback: true,
+            suppressedSummary: true, summaryAudit: auditFingerprint(summaryText),
+            model: modelUsed?.model ?? null, provider: modelUsed?.provider ?? null,
+            summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
+            ...(usageRecorded !== null ? { usage: usageRecorded } : {}),
+          },
+        })
+        if (!written) {
           return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
         }
-        try {
-          writeCaptureJob(coord, {
-            ...baseCtx, status: jobStatus, nowMs, baseRevision: fallback.revision, error,
-            payload: {
-              ...truncationInfo, ...extra, reason: 'summary-suppressed', fallback: true,
-              suppressedSummary: true, summaryAudit: auditFingerprint(summaryText),
-              model: modelUsed?.model ?? null, provider: modelUsed?.provider ?? null,
-              summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
-              ...(usageRecorded !== null ? { usage: usageRecorded } : {}),
-            },
-          })
-        } catch { /* ignore */ }
         return {
           ok: true,
           status: 'checkpoint',
@@ -1770,26 +1835,45 @@ export async function captureCompaction(input = {}) {
           usageRecorded,
         })
       }
-      // A valid "nothing durable" answer: consume the compaction without writing L1.
-      if (backfill === null) {
-        if (coord.hasCompaction(sessionId, compactionId)) {
-          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+      // A valid "nothing durable" answer has NO L1 detail: never consume the
+      // ledger here. An empty result must not beat an in-flight primary; keep
+      // the job pending with its scrubbed retry inputs so catch-up/C2 can
+      // recover if the model later returns candidates.
+      const current = await repo.readCurrent()
+      const noCandidatesPayload = {
+        ...truncationInfo, retryInputs: buildRetryInputs(), candidateCount: 0, detailIds: [],
+        reason: 'no-candidates', fallback: backfill !== null,
+        ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
+        summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
+        model: usedModel.model, provider: usedModel.provider,
+        ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
+      }
+      if (backfill !== null) {
+        const written = writeBackfillPendingJobIfUnchanged(coord, {
+          ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current.revision, payload: noCandidatesPayload,
+        }, { sessionId, compactionId, expectedDetailId: backfillId })
+        if (!written) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId, alreadyBackfilled: true }
         }
-        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
-        if (!claimed) {
-          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        return {
+          ok: false,
+          status: 'retry-pending',
+          detailIds: [],
+          revision: current.revision,
+          compactionId,
+          fallbackReason: 'no-candidates',
+          error: 'no-candidates',
+          model: usedModel.model,
+          provider: usedModel.provider,
+          jobId,
         }
       }
-      const current = await repo.readCurrent()
-      writeCaptureJob(coord, {
-        ...baseCtx, status: 'captured', nowMs, baseRevision: current.revision, payload: {
-          ...truncationInfo, candidateCount: 0, detailIds: [], reason: 'no-candidates', fallback: false,
-          summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
-          model: usedModel.model, provider: usedModel.provider,
-          ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
-          ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
-        },
+      const written = writePendingJobUnlessClaimed(coord, {
+        ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current.revision, payload: noCandidatesPayload,
       })
+      if (!written) {
+        return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+      }
       return {
         ok: true,
         status: 'captured',
@@ -1946,23 +2030,47 @@ export async function captureCompaction(input = {}) {
       // Suppressed candidates must NEVER be reintroduced through the summary fallback.
       if (suppressedCount > 0) {
         const current = await repo.readCurrent()
-        if (backfill === null) {
-          const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
-          if (!claimed) {
-            return { ok: true, status: 'duplicate', detailIds: [], revision: current.revision, compactionId, jobId }
+        // No L1 detail (all candidates suppressed) → do NOT consume the ledger;
+        // keep a retryable pending job (with scrubbed retry inputs) so a later
+        // retry can recover if the suppression is lifted, and a valid primary
+        // racing this capture is not blocked.
+        const allSuppressedPayload = {
+          ...truncationInfo, retryInputs: buildRetryInputs(), candidateCount: rawCandidates.length, detailIds: [],
+          fallback: backfill !== null,
+          reason: 'all-candidates-suppressed', suppressedCandidates: suppressedCount,
+          suppressionAudit: suppressedAudit.slice(0, 20), droppedCandidates: dropped.slice(0, 20),
+          summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
+          model: usedModel.model, provider: usedModel.provider,
+          ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
+          ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
+        }
+        if (backfill !== null) {
+          const written = writeBackfillPendingJobIfUnchanged(coord, {
+            ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current.revision, payload: allSuppressedPayload,
+          }, { sessionId, compactionId, expectedDetailId: backfillId })
+          if (!written) {
+            return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId, alreadyBackfilled: true }
+          }
+          return {
+            ok: false,
+            status: 'retry-pending',
+            detailIds: [],
+            revision: current.revision,
+            compactionId,
+            fallbackReason: 'all-candidates-suppressed',
+            error: 'all-candidates-suppressed',
+            model: usedModel.model,
+            provider: usedModel.provider,
+            suppressedCount,
+            jobId,
           }
         }
-        writeCaptureJob(coord, {
-          ...baseCtx, status: 'captured', nowMs, baseRevision: current.revision, payload: {
-            ...truncationInfo, candidateCount: rawCandidates.length, detailIds: [], fallback: false,
-            reason: 'all-candidates-suppressed', suppressedCandidates: suppressedCount,
-            suppressionAudit: suppressedAudit.slice(0, 20), droppedCandidates: dropped.slice(0, 20),
-            summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
-            model: usedModel.model, provider: usedModel.provider,
-            ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
-            ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
-          },
+        const written = writePendingJobUnlessClaimed(coord, {
+          ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current.revision, payload: allSuppressedPayload,
         })
+        if (!written) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
         return {
           ok: true,
           status: 'captured',
@@ -2382,7 +2490,11 @@ async function buildRetryTargets({ repo, coord, opts, cfg, nowMs, lifecycle, sto
     const ledgerRow = ledgerRowHint !== undefined
       ? ledgerRowHint
       : (typeof coord.getCompaction === 'function' ? coord.getCompaction(sessionId, compactionId) : null)
-    const oldDetailId = ledgerRow?.detailId ?? payload.detailIds?.[0] ?? payload.previousDetailIds?.[0] ?? null
+    // The ledger is authoritative when a row exists (a NULL detailId is a
+    // legacy/retryable placeholder, not a reason to fall back to payload ids).
+    const oldDetailId = ledgerRow !== null && ledgerRow !== undefined
+      ? (ledgerRow.detailId ?? null)
+      : (payload.detailIds?.[0] ?? payload.previousDetailIds?.[0] ?? null)
     const oldDetail = oldDetailId !== null && oldDetailId !== undefined ? (detailsById.get(oldDetailId) ?? null) : null
     const jobId = job?.id ?? jobIdFor(sessionId, compactionId)
     const attempts = Number(job?.attempts ?? 0) || 0
@@ -2471,14 +2583,19 @@ async function buildRetryTargets({ repo, coord, opts, cfg, nowMs, lifecycle, sto
   }
   // Ledger rows whose detail is a checkpoint but whose pending job row is
   // missing (legacy captures / manual cleanups) are still operator-backfillable.
+  // Null-detail ledger rows (legacy no-candidates / suppressed / no-summary
+  // markers) are retryable too: a real detail commit/backfill can replace them.
   for (const row of ledgerRows) {
-    if (row.detailId === null || row.detailId === undefined) continue
     const key = `${row.sessionId}\u0000${row.compactionId}`
     if (seen.has(key)) continue
-    const detail = detailsById.get(row.detailId)
-    if (detail === undefined || detail.evidenceGrade !== 'checkpoint') continue
     const job = typeof coord.getJob === 'function' ? coord.getJob(jobIdFor(row.sessionId, row.compactionId)) : null
-    if (job !== null && job !== undefined && !RETRYABLE_JOB_STATUSES.includes(job.status)) continue
+    if (row.detailId !== null && row.detailId !== undefined) {
+      const detail = detailsById.get(row.detailId)
+      if (detail === undefined || detail.evidenceGrade !== 'checkpoint') continue
+      if (job !== null && job !== undefined && !RETRYABLE_JOB_STATUSES.includes(job.status)) continue
+    } else if (job !== null && job !== undefined && job.status === 'rejected') {
+      continue
+    }
     await pushTarget(job, row, { sessionId: row.sessionId, compactionId: row.compactionId })
   }
   return targets
@@ -2591,13 +2708,17 @@ export async function retryPendingCaptures(input = {}) {
         continue
       }
       let freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : null
-      if (freshJob !== null && freshJob !== undefined && freshJob.status === 'captured') {
+      const freshLedger = typeof coord.getCompaction === 'function' ? coord.getCompaction(target.sessionId, target.compactionId) : target.ledgerRow
+      const freshDetailId = freshLedger?.detailId ?? null
+      const freshHasDetail = freshLedger !== null && freshLedger !== undefined && freshDetailId !== null && freshDetailId !== undefined
+      // A legacy null-detail ledger row may still have a stale `captured` job
+      // from before N1: it is not a real capture, so allow the retry.
+      if (freshJob !== null && freshJob !== undefined && freshJob.status === 'captured'
+        && (freshHasDetail || target.oldDetailId !== null)) {
         skipped += 1
         results.push({ ...summary, status: 'skipped', reason: 'already-captured' })
         continue
       }
-      const freshLedger = typeof coord.getCompaction === 'function' ? coord.getCompaction(target.sessionId, target.compactionId) : target.ledgerRow
-      const freshDetailId = freshLedger?.detailId ?? null
       const expectedDetailId = target.mode === 'backfill' ? (target.oldDetailId ?? null) : null
       if (target.mode === 'backfill' && freshLedger !== null && freshLedger !== undefined && freshDetailId !== expectedDetailId) {
         duplicate += 1
@@ -2632,9 +2753,13 @@ export async function retryPendingCaptures(input = {}) {
         result = { ok: false, status: 'error', detailIds: [], error: shortError(error), revision: null }
       }
       const resultStatus = result?.status ?? 'error'
+      const resultDetailIds = Array.isArray(result?.detailIds) ? result.detailIds : []
+      const ledgerAfterCapture = typeof coord.getCompaction === 'function' ? coord.getCompaction(target.sessionId, target.compactionId) : null
+      const ledgerAfterHasDetail = ledgerAfterCapture !== null && ledgerAfterCapture.detailId !== null && ledgerAfterCapture.detailId !== undefined
+      const resultHasDetail = resultStatus === 'captured' && (resultDetailIds.length > 0 || ledgerAfterHasDetail)
 
-      if (resultStatus === 'captured') {
-        const detailIds = Array.isArray(result.detailIds) ? result.detailIds : []
+      if (resultHasDetail) {
+        const detailIds = resultDetailIds
         detailsAppended += detailIds.length
         freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : freshJob
         const existingPayload = freshJob?.payload ?? target.job?.payload ?? {}
@@ -2691,7 +2816,7 @@ export async function retryPendingCaptures(input = {}) {
         continue
       }
 
-      const fullError = result?.error ?? result?.fallbackReason ?? resultStatus
+      const fullError = result?.error ?? result?.fallbackReason ?? (resultStatus === 'captured' ? 'no-detail' : resultStatus)
       const errorText = scrubText(fullError).slice(0, 500)
       const errorPayloadPatch = {
         lastError: errorText,
@@ -2977,7 +3102,9 @@ export async function catchUpCompactions(input = {}) {
       for (const compactionId of compactionIds) {
         const key = `${sessionId}\u0000${compactionId}`
         if (attempted.has(key)) continue
-        if (typeof coord.hasCompaction === 'function' && coord.hasCompaction(sessionId, compactionId)) continue
+        // A ledger row with a real detailId is a finished capture. Legacy rows
+        // with detailId NULL are retryable and must not block catch-up.
+        if (hasCapturedCompaction(coord, sessionId, compactionId)) continue
         const extracted = extractCompactionEvents(compactionId, list)
         if (extracted === null) continue
         // Failed compactions are never captured and never added to the ledger.
@@ -3049,7 +3176,11 @@ export async function catchUpCompactions(input = {}) {
           if (scanned >= maxSessions) break
           if (scannedSet.has(sessionId)) continue
           scanned += 1
-          scannedSet.add(sessionId)
+          // Mark scanned only after a successful read/process. A transient
+          // listEvents/readSession error must stay out of the persistent cursor
+          // so the next catch-up call retries this session instead of losing it
+          // until a whole new pass resets.
+          let scannedOk = false
           try {
             let eventRecords = null
             try {
@@ -3062,7 +3193,7 @@ export async function catchUpCompactions(input = {}) {
             // Lightweight type scan only: read the full log only when a
             // compaction/end exists (failed ones are filtered after read).
             const hasCompactionEnd = Array.isArray(eventRecords) && eventRecords.some((record) => record !== null && typeof record === 'object' && record.type === 'compaction/end')
-            if (!hasCompactionEnd) continue
+            if (!hasCompactionEnd) { scannedOk = true; continue }
             let snapshot = null
             try {
               snapshot = await query.readSession(sessionId)
@@ -3071,10 +3202,12 @@ export async function catchUpCompactions(input = {}) {
               continue
             }
             const events = eventsFromSnapshot(snapshot)
-            if (events.length === 0) continue
+            if (events.length === 0) { scannedOk = true; continue }
             recordSessionCursor(sessionId, events, 'sessionQuery')
             await processFullEvents(sessionId, events)
+            scannedOk = true
           } finally {
+            if (scannedOk) scannedSet.add(sessionId)
             persistPass('sessionQuery', ids, scannedSet)
           }
         }
@@ -3101,7 +3234,7 @@ export async function catchUpCompactions(input = {}) {
           if (scanned >= maxSessions) break
           if (scannedSet.has(sessionId)) continue
           scanned += 1
-          scannedSet.add(sessionId)
+          let scannedOk = false
           let handle = null
           try {
             handle = await persistence.open(sessionId, 'read')
@@ -3113,12 +3246,13 @@ export async function catchUpCompactions(input = {}) {
             }
             const events = eventsFromSnapshot(readResult)
             recordSessionCursor(sessionId, events, 'sessionPersistence')
-            if (events.length === 0) continue
+            if (events.length === 0) { scannedOk = true; continue }
             // Persistence listing carries no event types; do not capture from
             // logs without a compaction/end, and never store ordinary chat.
             const hasCompactionEnd = events.some((event) => event !== null && typeof event === 'object' && eventTypeOf(event) === 'compaction/end')
-            if (!hasCompactionEnd) continue
+            if (!hasCompactionEnd) { scannedOk = true; continue }
             await processFullEvents(sessionId, events)
+            scannedOk = true
           } catch (openError) {
             errors.push({ sessionId, stage: 'sessionPersistence.open', error: shortError(openError) })
           } finally {
@@ -3128,6 +3262,7 @@ export async function catchUpCompactions(input = {}) {
                 else if (typeof handle[Symbol.asyncDispose] === 'function') await handle[Symbol.asyncDispose]()
               } catch { /* ignore */ }
             }
+            if (scannedOk) scannedSet.add(sessionId)
             persistPass('sessionPersistence', ids, scannedSet)
           }
         }

@@ -28,7 +28,7 @@ import { runDreamCycle, acceptProposal, rejectProposal, rollbackDream, createMod
 import { setupV3Tools, writeRememberEntry } from './tools.js'
 import { installBridge } from './adapters/bridge.js'
 import { installSessionEventAdapter, registerSessionInjectionContext, startupCatchUp, collectRunningAgents } from './adapters/dsh-events.js'
-import { captureCompaction, retryPendingCaptures } from './adapters/compaction-capture.js'
+import { captureCompaction, retryPendingCaptures, CAPTURE_JOB_KIND } from './adapters/compaction-capture.js'
 import { detectExplicitMemoryRequest, detectForgetRequest, issueCaptureIntentToken } from './capture-intent.js'
 import { migrateV2Store, checkV2Dirty, isV2StorePresent } from './store/migration-v2.js'
 import {
@@ -205,6 +205,124 @@ function sessionIdFromContext(context) {
 }
 
 /**
+ * Persisted capture-job/ledger health for doctor/health (A7). Reads only the
+ * coordination database and the current store snapshot, so failure reasons,
+ * pending/failed counts and legacy `capture_pending` jobs stay visible after a
+ * restart even when the in-memory `lastCompaction` is gone.
+ */
+function summarizeCaptureHealth({ coordination, store, now = Date.now() } = {}) {
+  const emptyCounts = { total: 0, captured: 0, pending: 0, capturePending: 0, retryPending: 0, failed: 0, legacyPending: 0 }
+  const empty = {
+    ok: true,
+    ...emptyCounts,
+    counts: { ...emptyCounts },
+    checkpointOnly: 0,
+    nullDetailLedger: 0,
+    ledger: { total: 0, checkpointOnly: 0, nullDetail: 0 },
+    lastError: null,
+    lastErrorReason: null,
+    lastErrorAt: null,
+    lastErrorJobId: null,
+    lastErrorSessionId: null,
+    lastErrorCompactionId: null,
+    lastIssue: null,
+    pendingJobs: [],
+    failedJobs: [],
+    legacyPendingJobs: [],
+    updatedAt: now,
+  }
+  if (coordination === null || coordination === undefined || typeof coordination.listJobs !== 'function') return empty
+  let jobs = []
+  try {
+    jobs = coordination.listJobs({ kind: CAPTURE_JOB_KIND, limit: 100000 })
+  } catch {
+    return empty
+  }
+  let ledgerRows = []
+  try {
+    if (typeof coordination.listAllCompactions === 'function') ledgerRows = coordination.listAllCompactions()
+  } catch { ledgerRows = [] }
+  const detailsById = new Map((Array.isArray(store?.details) ? store.details : []).map((detail) => [detail.id, detail]))
+  const summaries = jobs.map((job) => {
+    const payload = job?.payload !== null && job?.payload !== undefined && typeof job.payload === 'object' ? job.payload : {}
+    const hasRetryInputs = payload.retryInputs !== null && payload.retryInputs !== undefined
+    const error = job?.error !== null && job?.error !== undefined
+      ? String(job.error)
+      : (payload.lastError !== null && payload.lastError !== undefined ? String(payload.lastError) : null)
+    const reason = payload.lastFallbackReason ?? payload.reason ?? null
+    return {
+      jobId: job.id,
+      sessionId: payload.sessionId ?? null,
+      compactionId: payload.compactionId ?? null,
+      status: job.status,
+      attempts: Number(job.attempts) || 0,
+      maxAttempts: Number(job.maxAttempts) || 0,
+      error,
+      reason,
+      hasRetryInputs,
+      legacy: job.status === 'capture_pending' && !hasRetryInputs,
+      nextRunAt: payload.nextRunAt ?? null,
+      updatedAt: job.updatedAt ?? job.createdAt ?? null,
+      createdAt: job.createdAt ?? null,
+    }
+  })
+  const byStatus = (status) => summaries.filter((item) => item.status === status)
+  const pendingJobs = summaries.filter((item) => item.status === 'capture_pending' || item.status === 'retry_pending')
+  const failedJobs = byStatus('failed')
+  const legacyPendingJobs = summaries.filter((item) => item.legacy === true)
+  const issueCandidates = summaries.filter((item) => item.error !== null || item.reason !== null
+    || item.status === 'failed' || item.status === 'retry_pending' || item.status === 'capture_pending')
+  issueCandidates.sort((left, right) => Number(right.updatedAt ?? 0) - Number(left.updatedAt ?? 0))
+  const latestIssue = issueCandidates.find((item) => item.error !== null) ?? issueCandidates[0] ?? null
+  let checkpointOnly = 0
+  let nullDetailLedger = 0
+  for (const row of ledgerRows) {
+    if (row.detailId === null || row.detailId === undefined) {
+      nullDetailLedger += 1
+      continue
+    }
+    const detail = detailsById.get(row.detailId)
+    if (detail !== undefined && detail.evidenceGrade === 'checkpoint') checkpointOnly += 1
+  }
+  const counts = {
+    total: summaries.length,
+    captured: byStatus('captured').length,
+    pending: pendingJobs.length,
+    capturePending: byStatus('capture_pending').length,
+    retryPending: byStatus('retry_pending').length,
+    failed: failedJobs.length,
+    legacyPending: legacyPendingJobs.length,
+  }
+  const trim = (list) => list.slice(0, 20)
+  return {
+    ok: counts.failed === 0,
+    ...counts,
+    counts,
+    pendingCount: counts.pending,
+    failedCount: counts.failed,
+    capturePendingCount: counts.capturePending,
+    legacyCapturePending: counts.legacyPending,
+    checkpointOnly,
+    nullDetailLedger,
+    ledger: { total: ledgerRows.length, checkpointOnly, nullDetail: nullDetailLedger },
+    lastError: latestIssue?.error ?? null,
+    lastErrorReason: latestIssue?.reason ?? null,
+    lastReason: latestIssue?.reason ?? null,
+    lastErrorAt: latestIssue?.updatedAt ?? null,
+    lastErrorJobId: latestIssue?.jobId ?? null,
+    lastErrorSessionId: latestIssue?.sessionId ?? null,
+    lastErrorCompactionId: latestIssue?.compactionId ?? null,
+    lastErrorJob: latestIssue,
+    lastFailure: latestIssue,
+    lastIssue: latestIssue,
+    pendingJobs: trim(pendingJobs),
+    failedJobs: trim(failedJobs),
+    legacyPendingJobs: trim(legacyPendingJobs),
+    updatedAt: now,
+  }
+}
+
+/**
  * Create the runtime facade shared by tools, bridge, commands and the event
  * adapter. All privileged state lives here; the modules themselves are pure.
  */
@@ -221,7 +339,7 @@ export function createRuntime(ctx, rawConfig = {}) {
     modelClient: null,
     lastCompaction: null,
     catchup: null,
-    health: { coordinator: 'ok', catchupUnavailable: false, initError: null, backup: { status: 'idle', error: null, revision: null, at: null } },
+    health: { coordinator: 'ok', catchupUnavailable: false, initError: null, backup: { status: 'idle', error: null, revision: null, at: null }, capture: null },
     pendingCapture: new Map(),
     sessionContexts: new Map(),
     snapshotCache: new Map(),
@@ -644,6 +762,8 @@ export function createRuntime(ctx, rawConfig = {}) {
     const migration = await runtime.migrationStatus()
     const recentRevisions = await runtime.recentRevisions(8)
     const snapshot = await runtime.refreshSnapshot()
+    const capture = summarizeCaptureHealth({ coordination: runtime.repo.coordination, store: current.store, now: runtime.now() })
+    runtime.health.capture = capture
     return {
       revision: current.revision,
       counts,
@@ -660,7 +780,19 @@ export function createRuntime(ctx, rawConfig = {}) {
       injection: { metrics: snapshot.metrics, text: snapshot.text },
       model: runtime.modelInfo(),
       transfer: null,
+      capture,
+      health: { ...runtime.health, capture },
     }
+  }
+
+  /** Persisted capture job/ledger health (A7, survives restart). */
+  runtime.captureHealth = async () => {
+    await runtime.ensureReady()
+    let store = null
+    try { store = (await runtime.repo.readCurrent()).store } catch { /* best effort */ }
+    const capture = summarizeCaptureHealth({ coordination: runtime.repo?.coordination, store, now: runtime.now() })
+    runtime.health.capture = capture
+    return capture
   }
 
   runtime.doctor = async () => {
@@ -692,6 +824,8 @@ export function createRuntime(ctx, rawConfig = {}) {
     let backups = []
     try { backups = (await runtime.repo.listBackups()).slice(0, 5).map((item) => ({ name: item.name, revision: item.revision, createdAt: item.createdAt })) } catch { /* ignore */ }
     const backup = runtime.health.backup ?? { status: 'idle', error: null, revision: null, at: null }
+    const capture = summarizeCaptureHealth({ coordination: runtime.repo.coordination, store: current.store, now: runtime.now() })
+    runtime.health.capture = capture
     return {
       ok: invariants.ok && index.ok !== false && backup.status !== 'error',
       node: process.version,
@@ -710,6 +844,9 @@ export function createRuntime(ctx, rawConfig = {}) {
       backups,
       backupsOnStartup: runtime.backupsOnStartup,
       backup: { ...backup },
+      capture,
+      captures: capture,
+      health: { ...runtime.health, capture },
     }
   }
 
@@ -966,6 +1103,10 @@ export function createRuntime(ctx, rawConfig = {}) {
     }
     if (result.ok === true && result.status === 'captured' && typeof sessionId === 'string') runtime.clearNotes(sessionId)
     try { await runtime.refreshSnapshot() } catch { /* best effort */ }
+    try {
+      const current = await runtime.repo.readCurrent()
+      runtime.health.capture = summarizeCaptureHealth({ coordination: runtime.repo.coordination, store: current.store, now: runtime.now() })
+    } catch { /* best effort */ }
     return result
   }
 
@@ -988,6 +1129,10 @@ export function createRuntime(ctx, rawConfig = {}) {
     if (result.ok === true && result.captured > 0) {
       try { await runtime.refreshSnapshot() } catch { /* best effort */ }
     }
+    try {
+      const current = await runtime.repo.readCurrent()
+      runtime.health.capture = summarizeCaptureHealth({ coordination: runtime.repo.coordination, store: current.store, now: runtime.now() })
+    } catch { /* best effort */ }
     return result
   }
   runtime.retryPendingCaptures = runtime.backfillCaptures
@@ -1038,6 +1183,7 @@ export function createRuntime(ctx, rawConfig = {}) {
     try {
       const current = await runtime.repo.readCurrent()
       runtime.latest = await computeSnapshot(current.revision, current.store, {})
+      runtime.health.capture = summarizeCaptureHealth({ coordination: runtime.repo.coordination, store: current.store, now: runtime.now() })
     } catch { /* keep empty snapshot */ }
 
     runtime.scheduler = new DreamScheduler({

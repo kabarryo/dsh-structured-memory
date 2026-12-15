@@ -926,3 +926,326 @@ test('v3 capture C3: explicit maxSessions/limit pages persist across restarts; u
     await ctxP.dispose()
   }
 })
+
+// ---------------------------------------------------------------------------
+// N1 — null-detail outcomes must not consume the ledger / beat a valid primary
+// ---------------------------------------------------------------------------
+
+test('v3 capture N1: simultaneous empty-candidates capture vs valid primary loses nothing (one detail/revision, valid wins)', async () => {
+  const ctx = await setup(MODEL_OVERRIDES)
+  try {
+    const fx = fixture()
+    let waiting = 0
+    let release = null
+    const releasePromise = new Promise((resolve) => { release = resolve })
+    const makeBarrierClient = (candidates) => ({
+      calls: 0,
+      async complete() {
+        this.calls += 1
+        waiting += 1
+        if (waiting === 2) release()
+        await releasePromise
+        return {
+          text: JSON.stringify({ schema: CAPTURE_SCHEMA, candidates }),
+          usage: { inputTokens: 1, outputTokens: 1 },
+          provider: 'test-provider', model: 'capture-model',
+        }
+      },
+    })
+    const emptyClient = makeBarrierClient([])
+    const validClient = makeBarrierClient([PRIMARY_CANDIDATE])
+    const [emptyResult, validResult] = await Promise.all([
+      runCapture({ repo: ctx.repo, config: ctx.config, client: emptyClient, ...fx }),
+      runCapture({ repo: ctx.repo, config: ctx.config, client: validClient, ...fx }),
+    ])
+    assertEqual(validResult.status, 'captured', 'valid primary must win the commit')
+    assertEqual(validResult.detailIds.length, 1)
+    assert(emptyResult.status === 'duplicate' || (emptyResult.status === 'captured' && emptyResult.detailIds.length === 0),
+      `empty result must be duplicate or a no-detail pending result, got ${emptyResult.status}`)
+
+    const current = await ctx.repo.readCurrent()
+    assertEqual(current.revision, 1, 'exactly one revision')
+    assertEqual(current.store.details.length, 1, 'exactly one detail; no checkpoint/empty overwrite')
+    assertEqual(current.store.details[0].id, validResult.detailIds[0])
+    assertEqual(current.store.details[0].evidenceGrade, 'primary')
+    const ledger = ctx.repo.coordination.listCompactions('s_1')
+    assertEqual(ledger.length, 1)
+    assertEqual(ledger[0].detailId, validResult.detailIds[0], 'ledger points at the valid primary detail')
+    const job = ctx.repo.coordination.getJob(validResult.jobId)
+    assertEqual(job.status, 'captured', 'winner job is not clobbered by the empty capture')
+    assertEqual(job.payload.detailIds, validResult.detailIds)
+    assertEqual(await stagingDirs(ctx.repo), [])
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('v3 capture N1: standalone empty capture leaves job capture_pending/no ledger and C2 backfill recovers the primary', async () => {
+  const ctx = await setup(MODEL_OVERRIDES)
+  try {
+    const fx = fixture()
+    const emptyClient = fakeClient([])
+    const empty = await runCapture({ repo: ctx.repo, config: ctx.config, client: emptyClient, ...fx })
+    assertEqual(empty.status, 'captured')
+    assertEqual(empty.detailIds, [])
+    assertEqual(await ctx.repo.currentRevision(), 0, 'no revision for an empty result')
+    assertEqual(await readDetails(ctx.repo), [])
+    assertEqual(ctx.repo.coordination.listCompactions('s_1'), [], 'empty result must not claim the ledger')
+    const job = ctx.repo.coordination.getJob(empty.jobId)
+    assertEqual(job.status, 'capture_pending', 'empty result leaves a retryable pending job')
+    assertEqual(job.payload.reason, 'no-candidates')
+    assert(job.payload.retryInputs !== undefined && job.payload.retryInputs !== null, 'empty capture keeps scrubbed retry inputs')
+
+    const validClient = fakeClient([PRIMARY_CANDIDATE])
+    const dry = await retryPendingCaptures({ repo: ctx.repo, config: ctx.config, client: validClient, now: NOW })
+    assertEqual(dry.total, 1)
+    assertEqual(dry.pending[0].retryable, true)
+    assertEqual(dry.pending[0].mode, 'claim')
+    const run = await retryPendingCaptures({ repo: ctx.repo, config: ctx.config, client: validClient, confirm: true, now: NOW })
+    assertEqual(run.captured, 1)
+    assertEqual(run.detailsAppended, 1)
+    const details = await readDetails(ctx.repo)
+    assertEqual(details.length, 1)
+    assertEqual(details[0].evidenceGrade, 'primary')
+    assertEqual(details[0].content, PRIMARY_CANDIDATE.content)
+    const ledger = ctx.repo.coordination.listCompactions('s_1')
+    assertEqual(ledger.length, 1)
+    assertEqual(ledger[0].detailId, details[0].id)
+    assertEqual(ctx.repo.coordination.getJob(empty.jobId).status, 'captured')
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('v3 capture N1: a completed empty capture cannot block a later valid capture (no ledger, one detail/revision)', async () => {
+  const ctx = await setup(MODEL_OVERRIDES)
+  try {
+    const fx = fixture()
+    const empty = await runCapture({ repo: ctx.repo, config: ctx.config, client: fakeClient([]), ...fx })
+    assertEqual(empty.detailIds, [])
+    assertEqual(empty.status, 'captured')
+    assertEqual(ctx.repo.coordination.listCompactions('s_1'), [])
+    assertEqual(await ctx.repo.currentRevision(), 0)
+    assertEqual(ctx.repo.coordination.getJob(empty.jobId).status, 'capture_pending')
+
+    const valid = await runCapture({ repo: ctx.repo, config: ctx.config, client: fakeClient([PRIMARY_CANDIDATE]), ...fx })
+    assertEqual(valid.status, 'captured')
+    assertEqual(valid.detailIds.length, 1)
+    const details = await readDetails(ctx.repo)
+    assertEqual(details.length, 1)
+    assertEqual(details[0].evidenceGrade, 'primary')
+    assertEqual(await ctx.repo.currentRevision(), 1)
+    const ledger = ctx.repo.coordination.listCompactions('s_1')
+    assertEqual(ledger.length, 1)
+    assertEqual(ledger[0].detailId, details[0].id)
+    const job = ctx.repo.coordination.getJob(valid.jobId)
+    assertEqual(job.status, 'captured')
+    assertEqual(job.payload.detailIds, valid.detailIds)
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('v3 capture N1: legacy null-detail ledger row is retryable and can be taken over by a real detail commit', async () => {
+  const ctx = await setup(MODEL_OVERRIDES)
+  try {
+    const fx = fixture()
+    const empty = await runCapture({ repo: ctx.repo, config: ctx.config, client: fakeClient([]), ...fx })
+    const job = ctx.repo.coordination.getJob(empty.jobId)
+    // Simulate pre-N1 state: a NULL-detail ledger row + a stale "captured" job.
+    ctx.repo.coordination.recordCompaction({ sessionId: 's_1', compactionId: 'cmp_1', summarySeq: 6, detailId: null, capturedAt: NOW })
+    ctx.repo.coordination.updateJob(job.id, { status: 'captured', payload: { ...job.payload, detailIds: [] }, updatedAt: NOW })
+    const validClient = fakeClient([PRIMARY_CANDIDATE])
+    const dry = await retryPendingCaptures({ repo: ctx.repo, config: ctx.config, client: validClient, now: NOW })
+    assertEqual(dry.total, 1)
+    assertEqual(dry.pending[0].retryable, true, 'null-detail ledger row must not look already captured')
+    assertEqual(dry.pending[0].oldDetailId, null)
+    const run = await retryPendingCaptures({ repo: ctx.repo, config: ctx.config, client: validClient, confirm: true, now: NOW })
+    assertEqual(run.captured, 1)
+    assertEqual(run.detailsAppended, 1)
+    const details = await readDetails(ctx.repo)
+    assertEqual(details.length, 1)
+    assertEqual(details[0].evidenceGrade, 'primary')
+    const ledger = ctx.repo.coordination.listCompactions('s_1')
+    assertEqual(ledger.length, 1)
+    assertEqual(ledger[0].detailId, details[0].id, 'NULL ledger detail was migrated to the committed primary')
+    assertEqual(ctx.repo.coordination.getJob(job.id).status, 'captured')
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// N2 — transient read errors must not be persisted as scanned
+// ---------------------------------------------------------------------------
+
+test('v3 capture N2: transient listEvents/readSession errors are retried on the next catch-up call', async () => {
+  const ctx = await setup(MODEL_OVERRIDES)
+  try {
+    const eventsA = makeEvents({ compactionId: 'cmp_list' })
+    const eventsB = makeEvents({ compactionId: 'cmp_read' })
+    const state = { listFailures: 1, readFailures: 1 }
+    const calls = { listEvents: [], read: [] }
+    const query = {
+      async listSessions() {
+        return [{ header: { id: 's_list' } }, { header: { id: 's_read' } }, { header: { id: 's_plain' } }]
+      },
+      async listEvents(id) {
+        calls.listEvents.push(id)
+        if (id === 's_list' && state.listFailures > 0) {
+          state.listFailures -= 1
+          throw new Error('transient listEvents failure')
+        }
+        if (id === 's_list') return eventsA.map((event) => ({ sessionId: id, seq: event.seq, type: event.type, time: event.time }))
+        if (id === 's_read') return eventsB.map((event) => ({ sessionId: id, seq: event.seq, type: event.type, time: event.time }))
+        return []
+      },
+      async readSession(id) {
+        calls.read.push(id)
+        if (id === 's_read' && state.readFailures > 0) {
+          state.readFailures -= 1
+          throw new Error('transient readSession failure')
+        }
+        if (id === 's_list') return { session: { id }, events: eventsA }
+        if (id === 's_read') return { session: { id }, events: eventsB }
+        return { session: { id }, events: [] }
+      },
+    }
+    const client = fakeClient([PRIMARY_CANDIDATE])
+    const first = await catchUpCompactions({ repo: ctx.repo, config: ctx.config, client, sessionQuery: query, now: NOW })
+    assertEqual(first.recovered, 0)
+    assertEqual(first.errors.length, 2, 'both transient read errors are reported')
+    assertEqual(first.scanned, 3)
+    const cursorAfterFirst = ctx.repo.coordination.getCatchUpCursor('sessionQuery')
+    assertEqual(cursorAfterFirst.complete, false, 'failed sessions keep the pass incomplete')
+    assertEqual(cursorAfterFirst.scannedIds, ['s_plain'], 'only the successfully scanned session is persisted')
+    assertEqual(ctx.repo.coordination.hasCompaction('s_list', 'cmp_list'), false)
+    assertEqual(ctx.repo.coordination.hasCompaction('s_read', 'cmp_read'), false)
+
+    const second = await catchUpCompactions({ repo: ctx.repo, config: ctx.config, client, sessionQuery: query, now: NOW + 1000 })
+    assertEqual(second.errors, [])
+    assertEqual(second.recovered, 2, 'both failed sessions are retried and recovered')
+    assertEqual(second.scanned, 2, 'only the previously failed sessions are rescanned')
+    assertEqual(ctx.repo.coordination.getCatchUpCursor('sessionQuery').complete, true)
+    assertEqual(ctx.repo.coordination.hasCompaction('s_list', 'cmp_list'), true)
+    assertEqual(ctx.repo.coordination.hasCompaction('s_read', 'cmp_read'), true)
+    assertEqual((await readDetails(ctx.repo)).length, 2)
+    assertEqual(calls.listEvents.filter((id) => id === 's_list').length, 2)
+    assertEqual(calls.listEvents.filter((id) => id === 's_plain').length, 1, 'successfully scanned sessions are skipped on resume')
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('v3 capture N2: transient sessionPersistence open error is not marked scanned and is retried', async () => {
+  const ctxP = await setup(MODEL_OVERRIDES)
+  try {
+    const events = makeEvents({ compactionId: 'cmp_p' })
+    const base = fakeSessionPersistence([{ id: 's_p', events }])
+    let openFailed = false
+    const persistence = {
+      ...base,
+      async open(id, access) {
+        if (!openFailed) {
+          openFailed = true
+          throw new Error('transient persistence open failure')
+        }
+        return base.open(id, access)
+      },
+    }
+    const client = fakeClient([PRIMARY_CANDIDATE])
+    const first = await catchUpCompactions({ repo: ctxP.repo, config: ctxP.config, client, sessionPersistence: persistence, now: NOW })
+    assertEqual(first.recovered, 0)
+    assertEqual(first.errors.length, 1)
+    assertEqual(first.scanned, 1)
+    assertEqual(ctxP.repo.coordination.getCatchUpCursor('sessionPersistence').complete, false)
+    assertEqual(ctxP.repo.coordination.getCatchUpCursor('sessionPersistence').scannedIds, [])
+    const second = await catchUpCompactions({ repo: ctxP.repo, config: ctxP.config, client, sessionPersistence: persistence, now: NOW + 1000 })
+    assertEqual(second.errors, [])
+    assertEqual(second.recovered, 1)
+    assertEqual(second.scanned, 1)
+    assertEqual(ctxP.repo.coordination.hasCompaction('s_p', 'cmp_p'), true)
+    assertEqual((await readDetails(ctxP.repo)).length, 1)
+    assertEqual(persistence.calls.close.length, persistence.calls.open.length)
+  } finally {
+    await ctxP.dispose()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// P-B — persisted capture health/visibility in doctor & runtime.health
+// ---------------------------------------------------------------------------
+
+test('v3 capture P-B: doctor/health expose persisted pending/failed/legacy capture state after restart', async () => {
+  const temp = await tempStore()
+  const configNoModel = normalizeConfig({ memoryDir: temp.dir, ...NO_MODEL_OVERRIDES })
+  const { createRuntime } = await import('../src/plugin.js')
+  const ctx = { get: () => undefined }
+  const runtime1 = createRuntime(ctx, configNoModel)
+  runtime1.now = () => NOW
+  let runtime2 = null
+  try {
+    await runtime1.ensureReady()
+    try { await runtime1.startupBackup } catch { /* best effort */ }
+    // 1) modern pending job (has scrubbed retryInputs)
+    const pending = await captureCompaction({
+      repo: runtime1.repo, config: configNoModel, client: null, ...fixture({ compactionId: 'cmp_pending' }), now: NOW,
+    })
+    assertEqual(pending.status, 'checkpoint')
+    // 2) legacy pending job: capture_pending with no retryInputs
+    const legacy = await captureCompaction({
+      repo: runtime1.repo, config: configNoModel, client: null, ...fixture({ compactionId: 'cmp_legacy' }), now: NOW,
+    })
+    const legacyJob = runtime1.repo.coordination.getJob(legacy.jobId)
+    const legacyPayload = { ...legacyJob.payload }
+    delete legacyPayload.retryInputs
+    runtime1.repo.coordination.updateJob(legacyJob.id, { payload: legacyPayload, updatedAt: NOW })
+    // 3) failed job after a real retry exhaustion with a model error
+    const failedCapture = await captureCompaction({
+      repo: runtime1.repo, config: configNoModel, client: null, ...fixture({ compactionId: 'cmp_failed' }), now: NOW,
+    })
+    const modelCfg = normalizeConfig({ memoryDir: temp.dir, ...MODEL_OVERRIDES })
+    const failing = fakeClient([], { error: 'provider 503 down' })
+    for (let i = 1; i <= 3; i += 1) {
+      await retryPendingCaptures({
+        repo: runtime1.repo, config: modelCfg, client: failing, confirm: true, ids: [failedCapture.jobId], now: NOW + i * 1000,
+      })
+    }
+    assertEqual(runtime1.repo.coordination.getJob(failedCapture.jobId).status, 'failed')
+    runtime1.repo.close()
+
+    // Simulated restart: a fresh runtime on the same store sees the persisted state.
+    runtime2 = createRuntime(ctx, configNoModel)
+    runtime2.now = () => NOW + 5000
+    await runtime2.ensureReady()
+    try { await runtime2.startupBackup } catch { /* best effort */ }
+    assert(runtime2.health.capture !== null && runtime2.health.capture !== undefined, 'health.capture is populated at startup')
+    assertEqual(runtime2.health.capture.failed, 1)
+    assertEqual(runtime2.health.capture.pending, 2)
+    assertEqual(runtime2.health.capture.legacyPending, 1)
+
+    const doctor = await runtime2.doctor()
+    assertEqual(doctor.capture.failed, 1)
+    assertEqual(doctor.capture.pending, 2)
+    assertEqual(doctor.capture.capturePending, 2)
+    assertEqual(doctor.capture.retryPending, 0)
+    assertEqual(doctor.capture.legacyPending, 1)
+    assert(doctor.capture.lastError !== null && doctor.capture.lastError.includes('provider 503'),
+      `last error should be visible after restart: ${doctor.capture.lastError}`)
+    assertEqual(doctor.capture.lastErrorReason, 'model-error')
+    assert(doctor.capture.failedJobs.some((job) => job.jobId === failedCapture.jobId && String(job.error).includes('provider 503')),
+      'failed job list includes error')
+    assert(doctor.capture.pendingJobs.some((job) => job.jobId === pending.jobId))
+    assert(doctor.capture.legacyPendingJobs.some((job) => job.jobId === legacy.jobId))
+    assert(doctor.captures !== undefined && doctor.captures.failed === 1)
+    assert(doctor.health !== undefined && doctor.health.capture !== undefined && doctor.health.capture.failed === 1)
+    assertEqual(runtime2.health.capture.failed, 1)
+
+    const status = await runtime2.inspectStatus()
+    assert(status.capture !== undefined && status.capture.failed === 1, 'inspectStatus exposes capture health')
+  } finally {
+    try { runtime2?.repo?.close() } catch { /* ignore */ }
+    try { runtime1.repo?.close() } catch { /* ignore */ }
+    await temp.dispose()
+  }
+})

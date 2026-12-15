@@ -925,9 +925,12 @@ test('v3 capture: a suppressed summary is not written as a checkpoint fallback',
     assert(result.fallbackReason === 'summary-suppressed')
     assertEqual(result.detailIds, [])
     assertEqual(await readDetails(ctx.repo), [], 'suppressed summary must not be written as checkpoint L1')
-    assertEqual(ctx.repo.coordination.listCompactions('s_1').length, 1, 'compaction ledger still marks it handled')
+    // N1: a null-detail outcome must NOT consume the ledger; the pending job is
+    // retryable and must not beat a valid in-flight primary.
+    assertEqual(ctx.repo.coordination.listCompactions('s_1'), [], 'suppressed summary leaves no null-detail ledger claim')
     const job = jobOf(ctx.repo, result)
     assert(job.status === 'capture_pending')
+    assert(job.payload.retryInputs === undefined, 'suppressed summary text is not persisted as retry input')
     assert(job.payload.reason === 'summary-suppressed')
     assert(!JSON.stringify(job).includes('prefers pnpm'), 'audit must not contain suppressed summary text')
   } finally {
