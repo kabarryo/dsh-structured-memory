@@ -46,7 +46,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { ensureConfig } from '../config.js'
-import { sha256Hex, stripPrivateSpans } from '../schema/privacy.js'
+import { sha256Hex, stripPrivateSpans, scrubValue, findPrivateMarkers } from '../schema/privacy.js'
 import { PROFILE_SECTIONS, DETAIL_KINDS, makeDetail, makeKey } from '../schema/layers.js'
 import { emptyStore, validateStore } from '../schema/invariants.js'
 import { backupDirOf, readGeneration } from './generations.js'
@@ -265,7 +265,7 @@ function detailKindForCategory(category) {
 }
 
 function oneLine(text) {
-  return String(text ?? '').replace(/\s+/g, ' ').trim()
+  return stripPrivateSpans(String(text ?? '')).text.replace(/\s+/g, ' ').trim()
 }
 
 function truncate(text, max) {
@@ -324,7 +324,10 @@ function safeSessionId(value, fallback = undefined) {
  * @returns {{details: object[], keys: object[], experiences: object[], capabilities: object[], suppressions: object[]}}
  */
 export function mapV2ToV3(v2, { now = Date.now(), revision = 1 } = {}) {
-  const source = v2 !== null && typeof v2 === 'object' ? v2 : {}
+  // Strip <private> spans from EVERY v2 value before mapping. Metadata-derived
+  // text (titles, categories, tags, triggers, session ids, ...) could
+  // otherwise carry a marker into the v3 store and fail validation.
+  const source = v2 !== null && typeof v2 === 'object' ? scrubValue(v2) : {}
   const profile = source.profile !== null && typeof source.profile === 'object' && !Array.isArray(source.profile) ? source.profile : null
   const globals = Array.isArray(source.global) ? source.global : []
   const sessions = Array.isArray(source.sessions) ? source.sessions : []
@@ -344,7 +347,7 @@ export function mapV2ToV3(v2, { now = Date.now(), revision = 1 } = {}) {
       const content = stripPrivateSpans(String(memory.content ?? '')).text
       if (content.trim().length === 0) continue
       const oldId = memory.id !== undefined && memory.id !== null && String(memory.id).length > 0 ? String(memory.id) : `${sid}#${index}`
-      const category = typeof memory.category === 'string' ? memory.category.trim() : ''
+      const category = typeof memory.category === 'string' ? stripPrivateSpans(memory.category).text.trim() : ''
       const kind = detailKindForCategory(category)
       const at = isoAt(memory.updatedAt ?? memory.createdAt ?? session.updatedAt, now)
       const files = normalizeLegacyFiles(memory.files)
@@ -382,7 +385,7 @@ export function mapV2ToV3(v2, { now = Date.now(), revision = 1 } = {}) {
     const keyPoints = oneLine(entry.keyPoints)
     let content = stripPrivateSpans([title, keyPoints].filter((part) => part.length > 0).join('\n')).text
     if (content.trim().length === 0) content = `legacy global entry ${entryId}`
-    const category = typeof entry.category === 'string' ? entry.category.trim() : ''
+    const category = typeof entry.category === 'string' ? stripPrivateSpans(entry.category).text.trim() : ''
     const sid = safeSessionId(entry.sessionId)
     const at = isoAt(entry.lastActivity, now)
     const detailId = legacyIdFor('d_', 'global', entryId, content)
@@ -412,9 +415,10 @@ export function mapV2ToV3(v2, { now = Date.now(), revision = 1 } = {}) {
     const sections = profile.sections
     const known = PROFILE_SECTIONS.filter((section) => Array.isArray(sections[section]))
     const extra = Object.keys(sections).filter((section) => !PROFILE_SECTIONS.includes(section) && Array.isArray(sections[section]))
-    for (const sectionKey of [...known, ...extra]) {
+    for (const rawSectionKey of [...known, ...extra]) {
+      const sectionKey = stripPrivateSpans(rawSectionKey).text.trim() || 'personal'
       const mappedSection = PROFILE_SECTIONS.includes(sectionKey) ? sectionKey : 'personal'
-      const points = sections[sectionKey]
+      const points = sections[rawSectionKey]
       for (let index = 0; index < points.length; index++) {
         const text = stripPrivateSpans(String(points[index] ?? '')).text
         if (text.trim().length === 0) continue
@@ -463,7 +467,7 @@ export function mapV2ToV3(v2, { now = Date.now(), revision = 1 } = {}) {
     const supersedes = (Array.isArray(row.supersedes) ? row.supersedes : [])
       .map((fragment) => oneLine(fragment))
       .filter((fragment) => fragment.length > 0)
-    const trigger = typeof row.trigger === 'string' && row.trigger.length > 0 ? row.trigger : 'correction'
+    const trigger = typeof row.trigger === 'string' && row.trigger.length > 0 ? oneLine(row.trigger) : 'correction'
     const sid = safeSessionId(row.sessionId) ?? 'corrections-log'
     const at = isoAt(row.at, now)
     const parts = []
@@ -747,6 +751,22 @@ async function writeV2Backup({ root, memoryDir, v2, fingerprint, now }) {
       bytes = Buffer.from(v2.rawFiles[file.relativePath], 'utf8')
     } else {
       bytes = await readFile(file.path)
+    }
+    // Never copy raw <private> spans into a v3 backup. Files without markers
+    // stay byte-identical (rollback fidelity); files carrying private spans are
+    // rewritten with those spans removed and the hash matches written bytes.
+    if (bytes.includes(Buffer.from('<private'))) {
+      try {
+        const parsed = JSON.parse(bytes.toString('utf8'))
+        const cleaned = scrubValue(parsed)
+        if (findPrivateMarkers(cleaned).length === 0) {
+          bytes = Buffer.from(JSON.stringify(cleaned, null, 2) + '\n', 'utf8')
+        } else {
+          bytes = Buffer.from(stripPrivateSpans(bytes.toString('utf8')).text, 'utf8')
+        }
+      } catch {
+        bytes = Buffer.from(stripPrivateSpans(bytes.toString('utf8')).text, 'utf8')
+      }
     }
     await writeFile(target, bytes)
     fileHashes[file.relativePath] = createHash('sha256').update(bytes).digest('hex')

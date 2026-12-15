@@ -1197,13 +1197,10 @@ test('importBundle: round-trip remaps every id, keeps legacyId, repairs refs, do
       assertEqual(newEA.context.contextKey, seed.eA.context.contextKey, 'context preserved')
       assertEqual(newCB.derivedFrom, [byLegacy.get(seed.eB.id).id])
       assertEqual(newCA.derivedFrom, [newEA.id], 'capability derivedFrom remapped to new experience id')
-      assertEqual(newCA.validations.length, 1)
-      assertEqual(newCA.validations[0].l3Id, newEA.id, 'validation l3Id remapped')
-      assertEqual(newCA.validations[0].contextKey, seed.cA.validations[0].contextKey)
-      assertEqual(newCA.validations[0].outcome, 'success')
-      assertEqual(newCA.validations[0].createdBy, 'operator')
-      const mappedEvidence = byLegacy.get(seed.cA.validations[0].evidenceDetailId)
-      assert(mappedEvidence === undefined || typeof newCA.validations[0].evidenceDetailId === 'string')
+      // Imported validations are never portable: the evidence L1 is downgraded
+      // to checkpoint/import, so replaying them could make a later activation
+      // fail invariant validation. Every imported capability starts with none.
+      assertEqual(newCA.validations, [], 'operator validations are dropped on import')
       assertEqual(byLegacy.get(seed.cB.id).validations, [], 'no validations invented')
 
       // second import into the same (non-empty) store appends, revision advances
@@ -1425,8 +1422,7 @@ test('importBundle: broken references are repaired/dropped deterministically (no
       const importedExperience = store.experiences[0]
       const importedCapability = store.capabilities[0]
       assertEqual(importedCapability.derivedFrom, [importedExperience.id])
-      assertEqual(importedCapability.validations.length, 1, 'validation for the dropped experience removed')
-      assertEqual(importedCapability.validations[0].l3Id, importedExperience.id)
+      assertEqual(importedCapability.validations, [], 'all validations are dropped on import')
       assertEqual(store.keys[0].derivedFrom.length, 1)
       assertEqual(store.keys[0].derivedFrom[0], store.details[0].id)
       // key-to-key refs pointing at a dropped key are removed, not left dangling

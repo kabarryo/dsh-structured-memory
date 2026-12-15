@@ -356,6 +356,10 @@ export function formatValidationFailure(result, { capabilityId, l3Id, outcome } 
       return `验证失败：L3 ${l3Id ?? '?'} 的证据不足（需要 ≥2 个不同来源族的 live primary L1，且没有失效的下层记录）。`
     case 'validation-context-same':
       return '验证失败：这次的独立情境与源 L3 的插件派生情境相同（同一批 session 来源）。请在另一个会话/情境中完成验证后再记录。'
+    case 'validation-context-overlap':
+      return `验证失败：当前会话是源 L3 ${l3Id ?? '?'} 的来源 session 之一，不能算作独立情境。请在另一个与 L3 证据来源无关的宿主会话中重新运行 /memory validate。${usage}`
+    case 'validation-context-reused':
+      return `验证失败：当前会话已被该能力的另一条操作员验证使用；每条验证必须来自彼此独立的会话/情境。请换一个未使用过的独立会话。${usage}`
     default:
       return `验证失败（${code}）${message ? `：${message}` : ''}。`
   }
@@ -555,8 +559,10 @@ export function createCommandHandlers(runtime) {
         }
       }
       if (verbLower === 'purge') {
-        const text = rest.filter((token) => token !== '--confirm' && token !== 'confirm').join(' ')
-        const confirmed = rest.includes('--confirm') || rest.includes('confirm')
+        // Only the literal `--confirm` flag confirms; the word "confirm" may
+        // be part of the purge text itself and must stay intact.
+        const confirmed = rest.includes('--confirm')
+        const text = rest.filter((token) => token !== '--confirm').join(' ')
         if (text.length === 0) return { kind: 'error', text: '用法：/memory purge <id 或文本> --confirm（隐私硬擦除，不可恢复；普通忘记请用 /memory forget）' }
         if (!confirmed) return { kind: 'error', text: '隐私硬擦除需要二次确认：请追加 --confirm。此操作会删除所有层、索引、梦境草稿与备份中的相关正文。' }
         // Resolve a known object id first; otherwise purge by text. Passing a

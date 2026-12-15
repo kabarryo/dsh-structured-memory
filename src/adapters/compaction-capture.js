@@ -43,6 +43,7 @@ import {
   sha256Hex,
   auditFingerprint,
   scrubValue,
+  findPrivateMarkers,
 } from '../schema/privacy.js'
 import {
   DETAIL_KINDS, makeDetail, normalizeScope, validateRecord, checkVerbatimGrounding,
@@ -133,13 +134,33 @@ function deriveTitle(text, fallback = 'Captured memory') {
   return title.length > 0 ? title : fallback
 }
 
-/** Recursively scrub a JSON-ish value (keeps arrays/objects, scrubs strings). */
+/** Recursively scrub a JSON-ish value (keeps arrays/objects, scrubs strings and keys). */
 function scrubDeep(value) {
   try {
-    return scrubValue(value)
+    if (typeof value === 'string') return stripPrivateSpans(value).text
+    if (Array.isArray(value)) return value.map((item) => scrubDeep(item))
+    if (value !== null && typeof value === 'object') {
+      const out = {}
+      for (const [key, child] of Object.entries(value)) {
+        const cleanKey = stripPrivateSpans(key).text
+        if (cleanKey.length === 0) continue
+        out[cleanKey] = scrubDeep(child)
+      }
+      return out
+    }
+    return value
   } catch {
     return value
   }
+}
+
+/** Deep-scrub a job payload and refuse to return it if any marker survived. */
+function scrubPayloadForStorage(payload) {
+  const cleaned = scrubDeep(payload)
+  if (findPrivateMarkers(cleaned).length > 0) {
+    throw new Error('capture payload still contains a <private> marker after scrubbing')
+  }
+  return cleaned
 }
 
 function normalizeFiles(raw) {
@@ -979,12 +1000,18 @@ function jobIdFor(sessionId, compactionId) {
 
 function writeCaptureJob(coord, { jobId, sessionId, compactionId, status, nowMs, baseRevision = null, payload = {}, error = null }) {
   if (coord === null || coord === undefined || typeof coord.insertJob !== 'function') return null
-  const fullPayload = compactObject({
-    ...payload,
-    kind: CAPTURE_JOB_KIND,
-    sessionId,
-    compactionId,
-  })
+  let fullPayload
+  try {
+    fullPayload = compactObject({
+      ...scrubPayloadForStorage(payload),
+      kind: CAPTURE_JOB_KIND,
+      sessionId,
+      compactionId,
+    })
+    if (findPrivateMarkers(fullPayload).length > 0) return null
+  } catch {
+    return null
+  }
   try {
     const existing = typeof coord.getJob === 'function' ? coord.getJob(jobId) : null
     if (existing !== null && existing !== undefined) {
@@ -1470,7 +1497,7 @@ export async function captureCompaction(input = {}) {
     // operator retry/backfill (C2) can re-run extraction after the model/config
     // recovers. Only public (private-stripped) summary/messages/notes are kept;
     // no rawOutput and no <private> spans.
-    const buildRetryInputs = () => ({
+    const buildRetryInputs = () => scrubDeep({
       summary: summaryText,
       summarySeq: comp.summarySeq,
       summaryModel: comp.summaryModel,
@@ -2235,7 +2262,7 @@ function storeRetryInputs(inputs) {
     messages.push(message)
   }
   const seqs = normalizeShadowedSeqs(c.shadowedSeqs)
-  return {
+  return scrubDeep({
     summary,
     summarySeq: toIntOrNull(c.summarySeq) ?? 0,
     summaryModel: firstNonEmpty(c.summaryModel, 'unknown'),
@@ -2248,7 +2275,7 @@ function storeRetryInputs(inputs) {
     notes: (Array.isArray(inputs.notes) ? inputs.notes : [])
       .map((note) => scrubText(typeof note === 'string' ? note : (note?.text ?? note?.content ?? note?.note ?? '')).trim())
       .filter((note) => note.length > 0),
-  }
+  })
 }
 
 async function loadSessionEventsForRetry(sessionId, opts) {
@@ -2425,9 +2452,14 @@ function publicRetryTarget(target) {
 function updateCaptureJobState(coord, { job, jobId, sessionId, compactionId, status, attempts, error, payload, nowMs, baseRevision = null }) {
   if (coord === null || coord === undefined || typeof coord.updateJob !== 'function') return null
   const existing = typeof coord.getJob === 'function' ? coord.getJob(jobId) : null
-  const mergedPayload = payload !== null && payload !== undefined
-    ? payload
-    : { ...(existing?.payload ?? job?.payload ?? {}), kind: CAPTURE_JOB_KIND, sessionId, compactionId }
+  let mergedPayload
+  try {
+    mergedPayload = scrubPayloadForStorage(payload !== null && payload !== undefined
+      ? payload
+      : { ...(existing?.payload ?? job?.payload ?? {}), kind: CAPTURE_JOB_KIND, sessionId, compactionId })
+  } catch {
+    return null
+  }
   if (existing === null || existing === undefined) {
     if (typeof coord.insertJob === 'function') {
       try {

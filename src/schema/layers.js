@@ -68,12 +68,143 @@ export const VALIDATION_MODES = ['conservative', 'balanced', 'autonomous']
  */
 export const MIN_VERBATIM_CHARS = 6
 
+// ---------------------------------------------------------------------------
+// Polarity detection (shared by evidence support and grounding checks)
+// ---------------------------------------------------------------------------
+
+const NON_NEGATING_CJK = [
+  '非常', '特别', '区别', '别人', '别的', '类别', '级别', '性别', '识别', '分别',
+  '告别', '个别', '辨别', '鉴别', '派别', '送别', '道别', '辞别', '惜别',
+  '未来', '无线', '无论', '无比', '无数', '无疑', '非但', '除非', '是非', '是否',
+  '不错', '不仅', '不过', '不少', '不断', '不停', '不禁', '不由得', '不可避免',
+]
+const CJK_NEGATION_CHARS = /[不没非勿别未无]/
+// Multi-character negatives that do not contain a CJK_NEGATION_CHARS character.
+// Phrase matching is deliberately conservative (err toward detecting negation)
+// so an affirmative statement cannot be supported by prohibitive evidence.
+const CJK_NEGATION_PHRASES = [
+  '禁止', '严禁', '禁用', '拒绝', '避免', '取消', '杜绝', '停用', '切勿',
+  '莫要', '莫想', '休要', '休想', '甭想', '甭要',
+]
+const EN_NEGATION_WORDS = new Set([
+  'not', 'no', 'never', 'none', 'nobody', 'nothing', 'nowhere', 'neither', 'nor',
+  'cannot', 'without', 'impossible', 'unable', 'disallow', 'disallows', 'forbid',
+  'forbids', 'forbidden', 'avoid', 'avoids', 'refuse', 'refuses', 'deny', 'denies',
+  'prohibit', 'prohibits', 'prohibited', 'prohibiting', 'ban', 'bans', 'banned',
+  'banning', 'prevent', 'prevents', 'prevented', 'preventing', 'stop', 'stops',
+  'stopped', 'stopping', 'reject', 'rejects', 'rejected', 'rejecting', 'decline',
+  'declines', 'declined', 'declining', 'exclude', 'excludes', 'excluded', 'excluding',
+])
+
+function maskedCjkText(normalizedText) {
+  let masked = String(normalizedText ?? '')
+  for (const compound of NON_NEGATING_CJK) {
+    if (masked.includes(compound)) masked = masked.split(compound).join(' ')
+  }
+  return masked
+}
+
+/**
+ * Number of negation markers in a normalized text. Used both as a boolean
+ * (`> 0`) for support polarity and as a count/parity for grounding: dropping
+ * one of two negations ("不是不喜欢..." -> "不喜欢...") is still a polarity
+ * change even though both sides contain a negation.
+ */
+export function negationCount(normalizedText) {
+  const text = String(normalizedText ?? '')
+  let count = 0
+  const words = text.match(/[a-z]+(?:['’][a-z]+)?/g) ?? []
+  for (const word of words) {
+    if (word.endsWith("n't") || word.endsWith('n’t') || EN_NEGATION_WORDS.has(word)) count += 1
+  }
+  const masked = maskedCjkText(text)
+  for (const phrase of CJK_NEGATION_PHRASES) {
+    let from = 0
+    while (true) {
+      const at = masked.indexOf(phrase, from)
+      if (at < 0) break
+      count += 1
+      from = at + phrase.length
+    }
+  }
+  const chars = masked.match(new RegExp(CJK_NEGATION_CHARS.source, 'g')) ?? []
+  count += chars.length
+  return count
+}
+
+export function hasNegation(normalizedText) {
+  return negationCount(normalizedText) > 0
+}
+
+const CLAUSE_DELIMITER = /[，,、:：。！？!?；;\n]/
+
+/**
+ * The smallest quote span (aligned to sentence/clause boundaries) that covers
+ * `content`. Grounding content may not drop a negation that is present in its
+ * covering clause: "请记住：我不喜欢吃辣的食物" cannot authorise
+ * "喜欢吃辣的食物" even though the latter is a character substring.
+ */
+export function coveringClauseFor(quote, content) {
+  const q = normalizeMemoryText(quote)
+  const c = normalizeMemoryText(content)
+  if (c.length === 0) return ''
+  const at = q.indexOf(c)
+  if (at < 0) return ''
+  let left = at
+  if (left > 0 && !CLAUSE_DELIMITER.test(q[left - 1])) {
+    while (left > 0 && !CLAUSE_DELIMITER.test(q[left - 1])) left -= 1
+  }
+  let right = at + c.length
+  if (right < q.length && !CLAUSE_DELIMITER.test(q[right])) {
+    while (right < q.length && !CLAUSE_DELIMITER.test(q[right])) right += 1
+  }
+  return q.slice(left, right).trim()
+}
+
+function stripGroundingPunctuation(text) {
+  return String(text ?? '').replace(new RegExp('[\\s\\p{P}\\p{S}]+', 'gu'), '')
+}
+
+/**
+ * True when `content` has the same number of negation markers as the smallest
+ * quote clause/window that covers it. Punctuation/whitespace differences are
+ * ignored when locating the window, mirroring the quote containment test.
+ */
+export function groundingPolarityOk(content, quote) {
+  const contentNorm = normalizeMemoryText(content)
+  const quoteNorm = normalizeMemoryText(quote)
+  if (contentNorm.length === 0 || quoteNorm.length === 0) return true
+  if (quoteNorm.includes(contentNorm)) {
+    const covering = coveringClauseFor(quoteNorm, contentNorm)
+    if (covering.length > 0) return negationCount(contentNorm) === negationCount(covering)
+  }
+  const contentForm = stripGroundingPunctuation(contentNorm)
+  if (contentForm.length === 0) return true
+  const clauses = quoteNorm.split(CLAUSE_DELIMITER).map((part) => part.trim()).filter((part) => part.length > 0)
+  if (clauses.length === 0) return negationCount(contentNorm) === negationCount(quoteNorm)
+  const candidates = []
+  for (let start = 0; start < clauses.length; start += 1) {
+    let acc = ''
+    for (let end = start; end < clauses.length; end += 1) {
+      acc = end === start ? clauses[end] : `${acc} ${clauses[end]}`
+      if (stripGroundingPunctuation(acc).includes(contentForm)) {
+        candidates.push(acc)
+        break
+      }
+    }
+  }
+  if (candidates.length === 0) return negationCount(contentNorm) === negationCount(quoteNorm)
+  const windowText = candidates.reduce((best, item) => (item.length < best.length ? item : best), candidates[0])
+  return negationCount(contentNorm) === negationCount(windowText)
+}
+
 /**
  * The strongest mechanical E2 rule: captured primary `content` must be a
  * normalized contiguous substring of the matched source message, and the
- * verified `quote` must cover it (quote includes content). Returns
- * `{ok, reason?}`; used by capture and by `validateDetail` for records that
- * carry the `grounding` marker.
+ * verified `quote` must cover it (quote includes content). The content must
+ * also preserve the polarity of the clause it was taken from (a fragment may
+ * not drop a negation). Returns `{ok, reason?}`; used by capture and by
+ * `validateDetail` for records that carry the `grounding` marker.
  */
 export function checkVerbatimGrounding(content, quote) {
   const normalizedContent = normalizeMemoryText(content)
@@ -83,6 +214,9 @@ export function checkVerbatimGrounding(content, quote) {
   if (normalizedQuote.length === 0) return { ok: false, reason: 'empty-quote' }
   if (normalizedQuote.length < normalizedContent.length || !normalizedQuote.includes(normalizedContent)) {
     return { ok: false, reason: 'quote-does-not-cover-content' }
+  }
+  if (!groundingPolarityOk(normalizedContent, normalizedQuote)) {
+    return { ok: false, reason: 'polarity-mismatch' }
   }
   return { ok: true }
 }

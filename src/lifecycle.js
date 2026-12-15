@@ -34,7 +34,7 @@ import {
 import {
   allRecords, findRecord, getRecord, rootDetailIds, validateStore,
   activationEvidenceForRecord, checkCapabilityEvidence, deriveContextFromDetails,
-  deriveExperienceContext, isLiveUpperRecord,
+  deriveExperienceContext, isLiveUpperRecord, detailSourceFamily,
 } from './schema/invariants.js'
 import {
   listGenerationRevisions, removeGeneration, generationDirOf, readGeneration,
@@ -52,11 +52,20 @@ const COLLECTIONS = Object.freeze({
   capability: 'capabilities',
 })
 
-/** Fields that carry memory text (used for purge matching / suppression). */
-const TEXT_FIELDS = [
+/**
+ * Fields that carry memory prose (used for purge matching / suppression and
+ * for reference/text closure between records). Metadata that can hold
+ * user/artifact text is kept separate: a secret that only appears in tags,
+ * file paths or external refs must still be findable by privacy purge and
+ * hashed into a forget suppression, but generic shared tags must NOT make
+ * purge cascade through unrelated healthy records.
+ */
+const CORE_TEXT_FIELDS = [
   'content', 'quote', 'statement', 'situation', 'insight', 'action', 'outcome',
   'limits', 'principle', 'trigger', 'procedure', 'guardrails',
 ]
+const METADATA_TEXT_FIELDS = ['tags', 'files', 'externalRefs', 'subjectKey']
+const TEXT_FIELDS = [...CORE_TEXT_FIELDS, ...METADATA_TEXT_FIELDS]
 
 /**
  * Coordination-meta key holding the privacy epoch (a unique token).
@@ -285,7 +294,8 @@ export function hiddenRecordIds(store) {
     meta.set(record.id, { layer, record, tombstoned, suppressedRevision })
     return true
   }
-  const suppressionRevisionFor = (record) => {
+  const suppressionInfoFor = (record) => {
+    let legacy = false
     let min = Infinity
     for (const entry of source.suppressions ?? []) {
       if (!isPlainObject(entry)) continue
@@ -294,21 +304,37 @@ export function hiddenRecordIds(store) {
       // Legacy suppressions predate createdRevision: they still hide their own
       // record but have no temporal information, so they do not propagate to
       // family members that may be healthy shared-root siblings.
-      if (!Number.isFinite(revision)) continue
+      if (!Number.isFinite(revision)) { legacy = true; continue }
       if (revision < min) min = revision
     }
-    return Number.isFinite(min) ? min : undefined
+    return { legacy, min: Number.isFinite(min) ? min : undefined, matched: legacy || Number.isFinite(min) }
+  }
+  const suppressionRevisionFor = (record) => {
+    const info = suppressionInfoFor(record)
+    if (info.legacy) return undefined
+    return info.min
   }
 
   const seeds = []
   for (const layer of LAYERS) {
     for (const record of source[COLLECTIONS[layer]] ?? []) {
       if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue
-      if (record.tombstoned === true || isSuppressed(source, record)) {
-        const suppressedRevision = record.tombstoned === true ? undefined : suppressionRevisionFor(record)
-        remember(layer, record, { suppressedRevision })
+      if (record.tombstoned === true) {
+        remember(layer, record, { suppressedRevision: undefined })
         seeds.push({ layer, record })
+        continue
       }
+      const suppressed = suppressionInfoFor(record)
+      if (!suppressed.matched) continue
+      // B2 revision floor: a dated suppression hides the record it was created
+      // for and later revival attempts, not pre-existing records at/before the
+      // suppression revision. Legacy suppressions (no createdRevision) still
+      // hide the matching record itself, but never propagate.
+      const ownRevision = Number(record.createdRevision)
+      const hiddenByFloor = suppressed.legacy || !Number.isFinite(ownRevision) || (suppressed.min !== undefined && ownRevision > suppressed.min)
+      if (!hiddenByFloor) continue
+      remember(layer, record, { suppressedRevision: suppressed.legacy ? undefined : suppressed.min })
+      seeds.push({ layer, record })
     }
   }
 
@@ -356,16 +382,30 @@ export function hiddenRecordIds(store) {
   // records that were only archived as a dependency, leave their other
   // (unrelated) root evidence visible.
   let rootsAdded = false
+  const hideRootDetail = (detail) => {
+    if (detail === null || hidden.has(detail.id)) return
+    // Root evidence is hidden even when shared, but it only propagates to
+    // post-suppression revivals (or if it carries its own suppression).
+    const suppressedRevision = isSuppressed(source, detail) ? suppressionRevisionFor(detail) : undefined
+    if (remember('detail', detail, { suppressedRevision })) rootsAdded = true
+  }
   for (const seed of seeds) {
     if (seed.layer === 'detail') continue
-    if (typeof seed.record.tombstoneReason === 'string' && seed.record.tombstoneReason.startsWith('forgotten-dependency:')) continue
-    for (const detailId of rootDetailIds(source, seed.layer, seed.record.id)) {
-      const detail = getRecord(source, 'detail', detailId)
-      if (detail === null || hidden.has(detailId)) continue
-      // Root evidence is hidden even when shared, but it only propagates to
-      // post-suppression revivals (or if it carries its own suppression).
-      const suppressedRevision = isSuppressed(source, detail) ? suppressionRevisionFor(detail) : undefined
-      if (remember('detail', detail, { suppressedRevision })) rootsAdded = true
+    const dependencyArchived = typeof seed.record.tombstoneReason === 'string' && seed.record.tombstoneReason.startsWith('forgotten-dependency:')
+    if (!dependencyArchived) {
+      for (const detailId of rootDetailIds(source, seed.layer, seed.record.id)) {
+        hideRootDetail(getRecord(source, 'detail', detailId))
+      }
+    }
+    // A capability's operator-validation evidence embeds the capability
+    // principle. It must be hidden even when the capability was only archived
+    // as a dependent of a forgotten L3 (where rootDetailIds of the dependent
+    // are intentionally not expanded).
+    if (seed.layer === 'capability') {
+      for (const validation of Array.isArray(seed.record.validations) ? seed.record.validations : []) {
+        const detailId = validation?.evidenceDetailId
+        if (typeof detailId === 'string' && detailId.length > 0) hideRootDetail(getRecord(source, 'detail', detailId))
+      }
     }
   }
   if (rootsAdded) hideDescendants()
@@ -685,6 +725,32 @@ export async function recordCapabilityValidation(repo, {
         message: 'operator evidence is in the same plugin-derived context as the source L3; validate from a different session/context',
       }
     }
+    // Independence is set-disjointness: when the L3 draws on sessions A and B,
+    // an operator detail authored from session A (or a session string that
+    // embeds A) is a constituent source, not a second situation.
+    const operatorFamilies = new Set(context.family.split('|').filter((item) => item.length > 0))
+    for (const family of l3Evidence.primaryFamilies) {
+      if (operatorFamilies.has(family)) {
+        return {
+          ok: false,
+          code: 'validation-context-overlap',
+          message: `operator validation session (${context.family}) is already one of the source families of L3 ${l3Id} (${l3Evidence.primaryFamilies.join('|')}); validate from a genuinely independent session/context`,
+        }
+      }
+    }
+    for (const other of Array.isArray(capability.validations) ? capability.validations : []) {
+      if (typeof other?.evidenceDetailId !== 'string' || other.evidenceDetailId.length === 0) continue
+      const otherDetail = getRecord(current.store, 'detail', other.evidenceDetailId)
+      if (otherDetail === null) continue
+      const otherFamily = detailSourceFamily(otherDetail)
+      if (operatorFamilies.has(otherFamily)) {
+        return {
+          ok: false,
+          code: 'validation-context-reused',
+          message: `operator validation session (${context.family}) was already used by another validation of ${capabilityId}; each validation must come from an independent session/context`,
+        }
+      }
+    }
     const validation = {
       l3Id,
       contextKey: context.contextKey,
@@ -736,22 +802,62 @@ export async function recordCapabilityValidation(repo, {
 // shared cascade / text / suppression helpers
 // ===========================================================================
 
-/** Texts of a record used for suppression hashes (no derived title). */
-function collectTexts(record, { includeTitle = false } = {}) {
+/** Recursively collect every string leaf of a text-bearing value. */
+function addDeepTexts(value, add) {
+  if (typeof value === 'string') { add(value); return }
+  if (Array.isArray(value)) {
+    for (const item of value) addDeepTexts(item, add)
+    return
+  }
+  if (isPlainObject(value)) {
+    for (const child of Object.values(value)) addDeepTexts(child, add)
+  }
+}
+
+/** Texts of a record (no derived title). Metadata can be excluded for the
+ * live-store text-closure step so shared tags do not purge healthy siblings. */
+function collectTexts(record, { includeTitle = false, includeMetadata = true } = {}) {
   const values = []
   const add = (value) => {
     if (typeof value !== 'string') return
     const trimmed = value.trim()
     if (trimmed.length > 0 && !values.includes(trimmed)) values.push(trimmed)
   }
-  const addMaybeArray = (value) => {
-    if (Array.isArray(value)) for (const item of value) add(item)
-    else add(value)
+  if (isPlainObject(record)) {
+    for (const field of CORE_TEXT_FIELDS) addDeepTexts(record[field], add)
+    if (includeMetadata) {
+      for (const field of METADATA_TEXT_FIELDS) addDeepTexts(record[field], add)
+      // Free-text secondary fields: correction quotes copied into source and
+      // operator notes on validations. Enum/derived fields (scope.level,
+      // profileSection, contextKey, actors) are deliberately excluded so a
+      // purge cannot cascade via shared structural metadata.
+      if (isPlainObject(record.source)) add(record.source.quote)
+      if (Array.isArray(record.validations)) {
+        for (const validation of record.validations) {
+          if (isPlainObject(validation)) add(validation.note)
+        }
+      }
+    }
+    if (includeTitle) add(record.title)
+  }
+  return values
+}
+
+/** Untrimmed string leaves, used to derive exact sha256 hash needles. */
+function collectRawTexts(record, { includeTitle = false, includeMetadata = true } = {}) {
+  const values = []
+  const add = (value) => {
+    if (typeof value !== 'string' || value.length === 0) return
+    if (!values.includes(value)) values.push(value)
   }
   if (isPlainObject(record)) {
-    for (const field of TEXT_FIELDS) {
-      if (field === 'procedure' || field === 'guardrails') addMaybeArray(record[field])
-      else add(record[field])
+    for (const field of CORE_TEXT_FIELDS) addDeepTexts(record[field], add)
+    if (includeMetadata) {
+      for (const field of METADATA_TEXT_FIELDS) addDeepTexts(record[field], add)
+      if (isPlainObject(record.source)) add(record.source.quote)
+      if (Array.isArray(record.validations)) {
+        for (const validation of record.validations) if (isPlainObject(validation)) add(validation.note)
+      }
     }
     if (includeTitle) add(record.title)
   }
@@ -790,6 +896,10 @@ function collectDependents(store, layer, id) {
   const capabilities = store.capabilities ?? []
   if (layer === 'detail') {
     for (const key of keys) if ((key.derivedFrom ?? []).includes(id)) dependents.key.add(key.id)
+    // A capability validation cites a dedicated operator L1 evidence detail.
+    for (const capability of capabilities) {
+      if ((capability.validations ?? []).some((validation) => validation?.evidenceDetailId === id)) dependents.capability.add(capability.id)
+    }
   } else if (layer === 'key') {
     for (const experience of experiences) if ((experience.derivedFrom ?? []).includes(id)) dependents.experience.add(experience.id)
   } else if (layer === 'experience') {
@@ -904,6 +1014,17 @@ export async function forgetObject(repo, { objectId, mode = 'suppress', reason =
         } else {
           for (const detailId of rootDetailIds(draft, found.layer, target.id)) {
             const detail = getRecord(draft, 'detail', detailId)
+            if (detail !== null && !rootDetails.includes(detail)) rootDetails.push(detail)
+          }
+        }
+        // Capabilities archived with the target (directly or as dependents)
+        // carry operator-validation evidence L1 that embeds the capability
+        // principle. Include those details as root evidence so their text is
+        // suppressed too.
+        for (const record of affectedRecords) {
+          if (record?.layer !== 'capability') continue
+          for (const validation of Array.isArray(record.validations) ? record.validations : []) {
+            const detail = getRecord(draft, 'detail', validation?.evidenceDetailId)
             if (detail !== null && !rootDetails.includes(detail)) rootDetails.push(detail)
           }
         }
@@ -1238,14 +1359,25 @@ function computePurgePlan(store, { objectId, text, query }) {
       if (removed.capability.has(capability.id)) continue
       const viaDerived = (capability.derivedFrom ?? []).some((id) => removed.experience.has(id))
       const viaValidation = (capability.validations ?? []).some((validation) => removed.experience.has(validation?.l3Id))
-      if (viaDerived || viaValidation) {
+      const viaEvidence = (capability.validations ?? []).some((validation) => typeof validation?.evidenceDetailId === 'string' && removed.detail.has(validation.evidenceDetailId))
+      if (viaDerived || viaValidation || viaEvidence) {
         if (add('capability', capability)) changed = true
+      }
+    }
+    // Capability validations embed the principle in a dedicated operator L1
+    // detail; removing the capability must remove that evidence too.
+    for (const capability of removed.capability.values()) {
+      for (const validation of Array.isArray(capability.validations) ? capability.validations : []) {
+        const detailId = validation?.evidenceDetailId
+        if (typeof detailId !== 'string' || detailId.length === 0) continue
+        const detail = getRecord(store, 'detail', detailId)
+        if (detail !== null && !removed.detail.has(detailId)) add('detail', detail)
       }
     }
     const texts = []
     for (const layer of LAYERS) {
       for (const record of removed[layer].values()) {
-        for (const value of collectTexts(record, { includeTitle: true })) {
+        for (const value of collectTexts(record, { includeTitle: true, includeMetadata: false })) {
           if (!texts.includes(value)) texts.push(value)
         }
       }
@@ -1253,7 +1385,7 @@ function computePurgePlan(store, { objectId, text, query }) {
     for (const layer of LAYERS) {
       for (const record of store[COLLECTIONS[layer]] ?? []) {
         if (removed[layer].has(record.id)) continue
-        if (collectTexts(record, { includeTitle: true }).some((value) => texts.some((needle) => textMatches(value, needle)))) {
+        if (collectTexts(record, { includeTitle: true, includeMetadata: false }).some((value) => texts.some((needle) => textMatches(value, needle)))) {
           if (add(layer, record)) changed = true
         }
       }
@@ -1262,14 +1394,39 @@ function computePurgePlan(store, { objectId, text, query }) {
 
   const allRemoved = []
   for (const layer of LAYERS) for (const record of removed[layer].values()) allRemoved.push(record)
-  const purgedTexts = []
+  // Core prose always participates in closure/artifact cleanup. Metadata
+  // values (tags/files/externalRefs/subjectKey) are included only when they
+  // do not also occur on a surviving record: a secret that only lives in
+  // metadata is erased everywhere, while a shared generic tag ("vault",
+  // "legacy-v2", ...) cannot make purge delete healthy siblings or flag the
+  // current generation as residue.
+  const corePurgedTexts = []
   for (const record of allRemoved) {
-    for (const value of collectTexts(record, { includeTitle: true })) if (!purgedTexts.includes(value)) purgedTexts.push(value)
+    for (const value of collectTexts(record, { includeTitle: true, includeMetadata: false })) if (!corePurgedTexts.includes(value)) corePurgedTexts.push(value)
   }
-  const hashTexts = []
+  const survivingTexts = []
+  for (const layer of LAYERS) {
+    for (const record of store[COLLECTIONS[layer]] ?? []) {
+      if (removed[layer].has(record.id)) continue
+      for (const value of collectTexts(record, { includeTitle: true })) if (!survivingTexts.includes(value)) survivingTexts.push(value)
+    }
+  }
+  const metadataTexts = []
   for (const record of allRemoved) {
-    for (const value of collectTexts(record)) if (!hashTexts.includes(value)) hashTexts.push(value)
+    for (const value of collectTexts(record, { includeMetadata: true })) {
+      if (corePurgedTexts.includes(value) || metadataTexts.includes(value)) continue
+      if (survivingTexts.some((surviving) => textMatches(surviving, value) || textMatches(value, surviving))) continue
+      metadataTexts.push(value)
+    }
   }
+  const purgedTexts = [...corePurgedTexts]
+  for (const value of metadataTexts) if (!purgedTexts.includes(value)) purgedTexts.push(value)
+  const coreHashTexts = []
+  for (const record of allRemoved) {
+    for (const value of collectTexts(record, { includeMetadata: false })) if (!coreHashTexts.includes(value)) coreHashTexts.push(value)
+  }
+  const hashTexts = [...coreHashTexts]
+  for (const value of metadataTexts) if (!hashTexts.includes(value)) hashTexts.push(value)
   // Raw (untrimmed) text values are kept only to derive extra hash needles for
   // hash-only artifacts; they are never persisted.
   const rawHashTexts = []
@@ -1278,12 +1435,16 @@ function computePurgePlan(store, { objectId, text, query }) {
       for (const item of value) addRawHashText(item)
       return
     }
+    if (isPlainObject(value)) {
+      for (const child of Object.values(value)) addRawHashText(child)
+      return
+    }
     if (typeof value === 'string' && value.length >= 4 && !rawHashTexts.includes(value)) rawHashTexts.push(value)
   }
   for (const record of allRemoved) {
-    for (const field of TEXT_FIELDS) addRawHashText(record[field])
-    addRawHashText(record.title)
+    for (const value of collectRawTexts(record, { includeTitle: true, includeMetadata: false })) addRawHashText(value)
   }
+  for (const value of metadataTexts) addRawHashText(value)
   // An explicit text/query purge is itself a suppression target / residue needle.
   for (const needle of needles) {
     if (!purgedTexts.includes(needle)) purgedTexts.push(needle)
@@ -1312,6 +1473,7 @@ function computePurgePlan(store, { objectId, text, query }) {
     rawHashTexts,
     purgedHashes,
     hashTexts,
+    coreHashTexts,
     sourceRefs,
     subjectKeys,
     scope,
@@ -1475,7 +1637,7 @@ function storeHasAny(store, removedIds, purgedTexts) {
   for (const layer of LAYERS) {
     for (const record of store[COLLECTIONS[layer]] ?? []) {
       if (idWasRemoved(removedIds, record.id)) return true
-      for (const value of collectTexts(record, { includeTitle: true })) {
+      for (const value of collectTexts(record, { includeTitle: true, includeMetadata: false })) {
         if (purgedTexts.some((needle) => textMatches(value, needle))) return true
       }
     }
@@ -2111,7 +2273,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
         plan = computePurgePlan(draft, { query, text })
       }
       if (plan.error !== undefined) throw lifecycleError(plan.error.code, plan.error.message)
-      const { removed, purgedTexts, rawHashTexts, purgedHashes, hashTexts, subjectKeys, sourceRefs, scope, targetSessions } = plan
+      const { removed, purgedTexts, rawHashTexts, purgedHashes, hashTexts, coreHashTexts, subjectKeys, sourceRefs, scope, targetSessions } = plan
       // drop objects
       const removedIds = { details: [], keys: [], experiences: [], capabilities: [] }
       for (const layer of LAYERS) {
@@ -2173,6 +2335,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
         purgedTexts,
         rawHashTexts,
         hashTexts,
+        coreHashTexts,
         purgedHashes,
         targetSessions,
         legacyIds: plan.legacyIds ?? [],
@@ -2210,7 +2373,10 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
     // Also scrub the legacy v2 memory dir kept for rollback (config.memoryDir):
     // profile/global/sessions/corrections/memory-backup snapshots + derived
     // index. Skipped gracefully when config.memoryDir is absent.
-    const legacyTexts = [...planSummary.hashTexts]
+    // Legacy v2 dir: use core prose needles only. Metadata tags such as
+    // "legacy" or "vault" are generic and must not erase unrelated v2 entries
+    // whose session ids/titles merely contain that substring.
+    const legacyTexts = [...(planSummary.coreHashTexts ?? planSummary.hashTexts)]
     if (typeof text === 'string' && text.trim().length > 0) legacyTexts.push(text)
     if (typeof query === 'string' && query.trim().length > 0) legacyTexts.push(query)
     const legacy = await scrubLegacyV2({

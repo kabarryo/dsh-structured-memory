@@ -573,20 +573,12 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
       idMap.capability.delete(record.id)
       continue
     }
+    // Imported operator validations are NOT portable: their evidence L1 is
+    // downgraded to checkpoint/import (never eligible primary), and replaying
+    // them on a candidate could later make an unrelated activation fail the
+    // invariant check. Drop every validation; the candidate must earn its own
+    // evidence in the target store.
     const validations = []
-    for (const validation of Array.isArray(record.validations) ? record.validations : []) {
-      const mappedL3 = idMap.experience.get(validation.l3Id)
-      if (mappedL3 === undefined) continue
-      const mappedEvidence = typeof validation.evidenceDetailId === 'string' ? idMap.detail.get(validation.evidenceDetailId) : undefined
-      // An operator validation without its grounded evidence detail cannot be
-      // replayed/verified after import; drop it instead of dangling.
-      if (validation.createdBy === 'operator' && mappedEvidence === undefined) continue
-      validations.push({
-        ...clone(validation),
-        l3Id: mappedL3,
-        ...(mappedEvidence !== undefined ? { evidenceDetailId: mappedEvidence } : {}),
-      })
-    }
     const capability = {
       ...clone(record),
       id: fresh,

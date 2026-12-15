@@ -9,7 +9,7 @@
 import {
   LAYERS, LAYER_META, UPPER_LAYERS, VALIDATION_OUTCOMES,
   validateRecord, isLayerId, isPrimaryDetail, err,
-  computeContextKey, checkVerbatimGrounding,
+  computeContextKey, checkVerbatimGrounding, hasNegation, negationCount,
 } from './layers.js'
 import {
   findPrivateMarkers, normalizeMemoryText, hashNormalizedText,
@@ -179,7 +179,17 @@ function matchingSuppressionRevisions(store, record) {
 }
 
 export function isSuppressedRecord(store, record) {
-  return matchingSuppressionRevisions(store, record).length > 0
+  const revisions = matchingSuppressionRevisions(store, record)
+  if (revisions.length === 0) return false
+  // B2 revision floor: a suppression hides the record it was created for and
+  // any later revival attempt, but NOT pre-existing records at or before the
+  // suppression revision. A suppression without createdRevision is legacy and
+  // keeps its conservative "hides the matching record" behaviour; evidence
+  // usability for shared-root siblings is handled separately by
+  // isDetailUsableAsEvidence.
+  const recordRevision = Number(record?.createdRevision)
+  if (!Number.isFinite(recordRevision)) return true
+  return revisions.some((revision) => !Number.isFinite(revision) || recordRevision > revision)
 }
 
 /** A live detail is recorded/corrected, not tombstoned and not suppressed. */
@@ -259,39 +269,13 @@ const CJK_STOPWORDS = new Set([
  * bigram fragments, so without this check the unit-overlap fallback would see
  * ~100% coverage for the opposite claim.
  *
- * The lists are intentionally conservative: they err toward treating a token
- * as negation (blocking support) rather than letting an opposite claim pass.
- * Common non-negating compounds (非常/特别/区别/未来/无线/不错/不仅/...)
- * are masked first so they do not cause spurious mismatches.
+ * Polarity is counted (negation markers on each side must match) rather than
+ * reduced to a boolean, so dropping one of two negations cannot masquerade as
+ * the same polarity. The shared helpers live in schema/layers.js so tracing
+ * grounding and evidence support use the same word lists.
  */
-const NON_NEGATING_CJK = [
-  '非常', '特别', '区别', '别人', '别的', '类别', '级别', '性别', '识别', '分别',
-  '告别', '个别', '辨别', '鉴别', '派别', '送别', '道别', '辞别', '惜别',
-  '未来', '无线', '无论', '无比', '无数', '无疑', '非但', '除非', '是非', '是否',
-  '不错', '不仅', '不过', '不少', '不断', '不停', '不禁', '不由得',
-]
-const CJK_NEGATION_CHARS = /[不没非勿别未无]/
-const EN_NEGATION_WORDS = new Set([
-  'not', 'no', 'never', 'none', 'nobody', 'nothing', 'nowhere', 'neither', 'nor',
-  'cannot', 'without', 'impossible', 'unable', 'disallow', 'disallows', 'forbid',
-  'forbids', 'forbidden', 'avoid', 'avoids', 'refuse', 'refuses', 'deny', 'denies',
-])
-
-function hasNegation(normalizedText) {
-  const text = String(normalizedText ?? '')
-  const words = text.match(/[a-z]+(?:['’][a-z]+)?/g) ?? []
-  for (const word of words) {
-    if (word.endsWith("n't") || word.endsWith('n’t') || EN_NEGATION_WORDS.has(word)) return true
-  }
-  let masked = text
-  for (const compound of NON_NEGATING_CJK) {
-    if (masked.includes(compound)) masked = masked.split(compound).join(' ')
-  }
-  return CJK_NEGATION_CHARS.test(masked)
-}
-
 function negationMismatch(statement, evidence) {
-  return hasNegation(statement) !== hasNegation(evidence)
+  return negationCount(statement) !== negationCount(evidence)
 }
 
 /** Meaningful (stopword-filtered) ASCII tokens + CJK bigrams of a text. */
@@ -645,6 +629,15 @@ export function rootDetailIds(store, layer, id, seen = new Set()) {
   for (const childId of record.derivedFrom ?? []) {
     for (const detailId of rootDetailIds(store, childLayer, childId, seen)) out.add(detailId)
   }
+  // An operator validation embeds the capability principle in a dedicated
+  // operator L1 detail. That detail is root evidence for the capability even
+  // though it is referenced via validations[] rather than derivedFrom.
+  if (layer === 'capability') {
+    for (const validation of Array.isArray(record.validations) ? record.validations : []) {
+      const detailId = validation?.evidenceDetailId
+      if (typeof detailId === 'string' && detailId.length > 0 && getRecord(store, 'detail', detailId) !== null) out.add(detailId)
+    }
+  }
   return out
 }
 
@@ -739,6 +732,22 @@ export function checkOperatorValidation(store, capability, validation) {
   if (evidenceDetail.source?.actor !== 'operator') return { valid: false, reason: 'evidence-not-operator-authored' }
   const derivedContext = deriveContextFromDetails(store, [evidenceDetail])
   if (derivedContext.contextKey !== validation.contextKey) return { valid: false, reason: 'context-not-derived-from-evidence' }
+  const evidenceFamilies = new Set(derivedContext.family.split('|').filter((item) => item.length > 0))
+  // Independence is a set-disjointness property, not equality of the combined
+  // contextKey: when the L3 draws on sessions A and B, an operator detail from
+  // session A (a constituent source) is not an independent situation.
+  for (const family of l3Evidence.primaryFamilies) {
+    if (evidenceFamilies.has(family)) return { valid: false, reason: 'validation-context-overlap' }
+  }
+  for (const other of Array.isArray(capability.validations) ? capability.validations : []) {
+    if (other === validation) continue
+    if (typeof other?.evidenceDetailId !== 'string' || other.evidenceDetailId.length === 0) continue
+    if (other.evidenceDetailId === validation.evidenceDetailId) return { valid: false, reason: 'validation-context-reused' }
+    const otherDetail = getRecord(store, 'detail', other.evidenceDetailId)
+    if (otherDetail === null) continue
+    const otherFamily = detailSourceFamily(otherDetail)
+    if (evidenceFamilies.has(otherFamily)) return { valid: false, reason: 'validation-context-reused' }
+  }
   const l3Context = deriveExperienceContext(store, l3)
   if (derivedContext.contextKey === l3Context.contextKey) return { valid: false, reason: 'validation-context-same' }
   return { valid: true }

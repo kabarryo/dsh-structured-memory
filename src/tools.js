@@ -37,6 +37,7 @@ import {
   normalizeScope,
   makeDetail,
   newId,
+  groundingPolarityOk,
 } from './schema/layers.js'
 import {
   stripPrivateSpans,
@@ -91,7 +92,7 @@ export function contentGroundedInBoundMessage(content, quote, tokenRow) {
   if (Array.isArray(tokenRow?.quoteHashes) && tokenRow.quoteHashes.includes(contentHash)) return true
   const contentForm = groundingForm(content)
   const quoteForm = groundingForm(quote)
-  return contentForm.length > 0 && quoteForm.length > 0 && quoteForm.includes(contentForm)
+  return contentForm.length > 0 && quoteForm.length > 0 && quoteForm.includes(contentForm) && groundingPolarityOk(content, quote)
 }
 
 // ---------------------------------------------------------------------------
