@@ -25,9 +25,10 @@ import { emptyStore, validateStore, isAllowedDetailEdit } from '../schema/invari
 import { normalizeMemoryText, sha256Hex, quoteHashesForText } from '../schema/privacy.js'
 import { Coordination, CoordinationError, TokenError } from './coordination.js'
 import {
-  readGeneration, writeStagingGeneration, publishGeneration, quarantineDirectory,
-  cleanupOrphans, createBackup, listBackups, restoreBackup, pruneBackups,
-  listGenerationRevisions, removeGeneration, generationDirOf, generationsDirOf,
+  readGeneration, writeStagingGeneration, publishGeneration, publishGenerationSync, quarantineDirectory,
+  cleanupOrphans, cleanupOrphansSync, createBackup, listBackups, restoreBackup, pruneBackups,
+  listGenerationRevisions, listGenerationRevisionsSync, removeGenerationSync,
+  validateBackupSync, generationDirOf, generationsDirOf,
   indexDirOf, dreamsDirOf, capturesDirOf, locksDirOf, backupDirOf, quarantineDirOf,
   indexFileOf, manifestDigest, GenerationError,
 } from './generations.js'
@@ -65,6 +66,23 @@ export class Repository {
     this.now = now
     this.coordination = coordination
     this.closed = false
+    // In-process async write mutex: serializes the whole read → stage → SQLite
+    // transaction → prune sequence for this Repository instance. Unlike the
+    // old shared `depth` check, a second caller waits instead of joining the
+    // first caller's open transaction and losing its update.
+    this._writeTail = Promise.resolve()
+  }
+
+  async _withWriteLock(fn) {
+    const previous = this._writeTail
+    let release
+    this._writeTail = new Promise((resolve) => { release = resolve })
+    await previous
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
   }
 
   // ------------------------------------------------------------------ reading
@@ -78,21 +96,32 @@ export class Repository {
   }
 
   async readCurrent() {
-    const { revision, generation } = this.coordination.getCurrent()
-    if (!Number.isFinite(revision) || revision <= 0 || generation === null) return this._emptyCurrent()
-    let loaded
-    try {
-      loaded = await readGeneration(this.root, generation)
-    } catch (error) {
-      if (error instanceof GenerationError) {
-        throw new RepositoryError('corrupt-current-generation', `${error.code}: ${error.message}`, { revision: generation })
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { revision, generation } = this.coordination.getCurrent()
+      if (!Number.isFinite(revision) || revision <= 0 || generation === null) return this._emptyCurrent()
+      let loaded
+      try {
+        loaded = await readGeneration(this.root, generation)
+      } catch (error) {
+        // Retention may prune the generation we just read the pointer for
+        // while we await the files. If the pointer has advanced, simply retry
+        // against the new generation; only report corruption when the pointer
+        // still names the missing generation.
+        if (error instanceof GenerationError) {
+          const now = this.coordination.getCurrent()
+          if ((Number(now.revision) !== Number(revision) || Number(now.generation) !== Number(generation)) && attempt < 7) continue
+          throw new RepositoryError('corrupt-current-generation', `${error.code}: ${error.message}`, { revision: generation })
+        }
+        throw error
       }
-      throw error
+      if (Number(loaded.manifest.revision) !== Number(revision)) {
+        const now = this.coordination.getCurrent()
+        if ((Number(now.revision) !== Number(revision) || Number(now.generation) !== Number(generation)) && attempt < 7) continue
+        throw new RepositoryError('pointer-mismatch', `coordination current_revision ${revision} but generation manifest revision ${loaded.manifest.revision}`)
+      }
+      return { revision, generation, manifest: loaded.manifest, store: loaded.store }
     }
-    if (Number(loaded.manifest.revision) !== Number(revision)) {
-      throw new RepositoryError('pointer-mismatch', `coordination current_revision ${revision} but generation manifest revision ${loaded.manifest.revision}`)
-    }
-    return { revision, generation, manifest: loaded.manifest, store: loaded.store }
+    throw new RepositoryError('corrupt-current-generation', 'current generation kept changing while it was being read')
   }
 
   async readRevision(revision) {
@@ -122,8 +151,46 @@ export class Repository {
    * @param {number} [options.now]
    */
   async commit(mutate, options = {}) {
+    return this._withWriteLock(() => this._commit(mutate, options))
+  }
+
+  /**
+   * Apply coordination meta entries atomically (no new generation). Used for
+   * migration checkpoints/fingerprints that must be in the same transaction as
+   * the generation commit — and for metadata-only reimport updates.
+   */
+  async setCoordinationMeta(entries, { baseRevision } = {}) {
+    return this._withWriteLock(() => this._setCoordinationMetaUnlocked(entries, baseRevision))
+  }
+
+  _setCoordinationMetaUnlocked(entries, baseRevision) {
+    if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) {
+      throw new RepositoryError('schema', 'setCoordinationMeta requires a plain object')
+    }
+    return this.coordination.transaction(() => {
+      const live = this.coordination.getCurrent()
+      if (baseRevision !== undefined && baseRevision !== null && Number(baseRevision) !== Number(live.revision)) {
+        throw new StaleRevisionError(Number(baseRevision), Number(live.revision))
+      }
+      for (const [key, value] of Object.entries(entries)) {
+        if (typeof key !== 'string' || key.length === 0) throw new RepositoryError('schema', 'coordination meta key must be a non-empty string')
+        this.coordination.setMeta(key, value)
+      }
+      return { revision: live.revision, keys: Object.keys(entries) }
+    })
+  }
+
+  async _commit(mutate, options = {}) {
     if (this.closed) throw new RepositoryError('closed', 'repository is closed')
     const now = options.now ?? this.now()
+    if (options.coordinationMeta !== undefined && options.coordinationMeta !== null) {
+      if (typeof options.coordinationMeta !== 'object' || Array.isArray(options.coordinationMeta)) {
+        throw new RepositoryError('schema', 'coordinationMeta must be a plain object')
+      }
+      for (const key of Object.keys(options.coordinationMeta)) {
+        if (typeof key !== 'string' || key.length === 0) throw new RepositoryError('schema', 'coordination meta key must be a non-empty string')
+      }
+    }
     const current = await this.readCurrent()
     const baseRevision = options.baseRevision === undefined ? current.revision : Number(options.baseRevision)
     if (baseRevision !== current.revision) throw new StaleRevisionError(baseRevision, current.revision)
@@ -146,6 +213,21 @@ export class Repository {
     }
 
     if (deepEqual(current.store, draft)) {
+      if (options.coordinationMeta !== undefined && options.coordinationMeta !== null) {
+        // Metadata-only update (e.g. reimport where only timestamps/fields not
+        // represented in the store changed): CAS-checked meta write, no new
+        // revision.
+        this._setCoordinationMetaUnlocked(options.coordinationMeta, baseRevision)
+        return {
+          revision: current.revision,
+          generation: current.generation,
+          manifest: current.manifest,
+          store: draft,
+          changed: false,
+          noop: true,
+          metaUpdated: true,
+        }
+      }
       return {
         revision: current.revision,
         generation: current.generation,
@@ -202,7 +284,10 @@ export class Repository {
 
     let published = false
     try {
-      await this.coordination.transactionAsync(async () => {
+      // Keep this critical section fully synchronous: the write mutex is held,
+      // BEGIN IMMEDIATE is owned by this connection, and no `await` may yield
+      // to another same-process writer between publish and COMMIT.
+      this.coordination.transaction(() => {
         const live = this.coordination.getCurrent()
         if (Number(live.revision) !== current.revision) {
           throw new StaleRevisionError(baseRevision, Number(live.revision))
@@ -217,7 +302,7 @@ export class Repository {
             now,
           })
         }
-        await publishGeneration(this.root, stagingDir, newRevision)
+        publishGenerationSync(this.root, stagingDir, newRevision)
         published = true
         this.coordination.setCurrent(newRevision, newRevision)
         this.coordination.setMeta('last_commit', {
@@ -226,6 +311,15 @@ export class Repository {
           reason: options.reason ?? 'commit',
           at: now,
         })
+        if (options.coordinationMeta !== undefined && options.coordinationMeta !== null) {
+          if (typeof options.coordinationMeta !== 'object' || Array.isArray(options.coordinationMeta)) {
+            throw new RepositoryError('schema', 'coordinationMeta must be a plain object')
+          }
+          for (const [key, value] of Object.entries(options.coordinationMeta)) {
+            if (typeof key !== 'string' || key.length === 0) throw new RepositoryError('schema', 'coordination meta key must be a non-empty string')
+            this.coordination.setMeta(key, value)
+          }
+        }
       })
     } catch (error) {
       if (!published) {
@@ -237,7 +331,7 @@ export class Repository {
     // Retention pruning happens after the commit; failures here must never
     // invalidate a committed revision.
     try {
-      await this.pruneHistory()
+      await this._pruneHistory()
     } catch { /* best effort */ }
     try {
       this.coordination.purgeExpiredTokens({ now })
@@ -254,12 +348,23 @@ export class Repository {
   }
 
   async pruneHistory() {
-    const current = this.coordination.getCurrent()
-    const keep = Math.max(1, Number(this.config.retainGenerations) || 20)
-    const revisions = await listGenerationRevisions(this.root)
-    const older = revisions.filter((rev) => rev !== current.revision).sort((a, b) => b - a).slice(Math.max(0, keep - 1))
-    for (const revision of older) await removeGeneration(this.root, revision)
-    return older
+    return this._withWriteLock(() => this._pruneHistory())
+  }
+
+  async _pruneHistory() {
+    // Run the list + remove inside the same cross-process write transaction
+    // that backups and heal use. A concurrent backup holds BEGIN IMMEDIATE
+    // while it copies generations; without this lock it could observe a
+    // generation directory being removed underneath it. All removals are
+    // synchronous so no await can yield while the DB write lock is held.
+    return this.coordination.transaction(() => {
+      const current = this.coordination.getCurrent()
+      const keep = Math.max(1, Number(this.config.retainGenerations) || 20)
+      const revisions = listGenerationRevisionsSync(this.root)
+      const older = revisions.filter((rev) => rev !== current.revision).sort((a, b) => b - a).slice(Math.max(0, keep - 1))
+      for (const revision of older) removeGenerationSync(this.root, revision)
+      return older
+    })
   }
 
   /**
@@ -267,22 +372,24 @@ export class Repository {
    * The old revision numbers are never reused and old proposals become stale.
    */
   async rollback(targetRevision, { reason = null, now = this.now(), createdBy = 'operator' } = {}) {
-    const target = await this.readRevision(targetRevision)
-    const current = await this.readCurrent()
-    if (current.revision === target.revision) {
-      return { revision: current.revision, noop: true, changed: false, manifest: current.manifest, store: current.store }
-    }
-    return this.commit((draft) => {
-      for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
-        draft[key] = clone(target.store[key] ?? [])
+    return this._withWriteLock(async () => {
+      const target = await this.readRevision(targetRevision)
+      const current = await this.readCurrent()
+      if (current.revision === target.revision) {
+        return { revision: current.revision, noop: true, changed: false, manifest: current.manifest, store: current.store }
       }
-    }, {
-      baseRevision: current.revision,
-      reason: reason ?? `rollback to revision ${targetRevision}`,
-      revertedTo: target.revision,
-      allowDetailMutation: true,
-      createdBy,
-      now,
+      return this._commit((draft) => {
+        for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
+          draft[key] = clone(target.store[key] ?? [])
+        }
+      }, {
+        baseRevision: current.revision,
+        reason: reason ?? `rollback to revision ${targetRevision}`,
+        revertedTo: target.revision,
+        allowDetailMutation: true,
+        createdBy,
+        now,
+      })
     })
   }
 
@@ -310,11 +417,13 @@ export class Repository {
   // ------------------------------------------------------------------ backups
 
   async backup({ label = '', now = this.now() } = {}) {
-    const created = await createBackup({ root: this.root, coordination: this.coordination, label, now })
-    try {
-      await pruneBackups(this.root, { retainDays: this.config.backupRetainDays, now })
-    } catch { /* best effort */ }
-    return created
+    return this._withWriteLock(async () => {
+      const created = await createBackup({ root: this.root, coordination: this.coordination, label, now })
+      try {
+        await pruneBackups(this.root, { retainDays: this.config.backupRetainDays, now })
+      } catch { /* best effort */ }
+      return created
+    })
   }
 
   async listBackups() {
@@ -322,18 +431,46 @@ export class Repository {
   }
 
   async restoreBackup(backupDir) {
-    this.coordination.close()
-    await restoreBackup(backupDir, { root: this.root })
-    this.coordination = new Coordination(join(this.root, 'coordination.db'), { now: this.now })
-    this.coordination.open()
-    return this.readCurrent()
+    return this._withWriteLock(async () => {
+      // Validate the candidate before closing the live connection or touching
+      // the root: a bad backup must leave the repository open and unchanged.
+      validateBackupSync(backupDir)
+      this.coordination.close()
+      let failure = null
+      try {
+        await restoreBackup(backupDir, { root: this.root })
+      } catch (error) {
+        failure = error
+      }
+      // Reopen at the root in every case: the restored store on success, the
+      // untouched original store when restore itself failed.
+      this.coordination = new Coordination(join(this.root, 'coordination.db'), { now: this.now })
+      try {
+        this.coordination.open()
+      } catch (error) {
+        if (failure === null) throw error
+        // Keep the original restore failure visible; the reopened handle still
+        // points at the root so a later heal can inspect it.
+      }
+      if (failure !== null) throw failure
+      return this.readCurrent()
+    })
   }
 
   // ------------------------------------------------------------------ hygiene
 
   async healOrphans() {
-    const current = this.coordination.getCurrent()
-    return cleanupOrphans(this.root, { currentRevision: current.revision, retainGenerations: this.config.retainGenerations })
+    return this._withWriteLock(() => this.coordination.transaction(() => {
+      // Read current inside the same BEGIN IMMEDIATE transaction as the scan:
+      // a generation published by another writer while we were waiting is
+      // already reflected here and can never be mistaken for an orphan.
+      const current = this.coordination.getCurrent()
+      return cleanupOrphansSync(this.root, {
+        currentRevision: current.revision,
+        retainGenerations: this.config.retainGenerations,
+        now: this.now(),
+      })
+    }))
   }
 
   close() {

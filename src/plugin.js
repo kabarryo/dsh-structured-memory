@@ -215,12 +215,13 @@ export function createRuntime(ctx, rawConfig = {}) {
     modelClient: null,
     lastCompaction: null,
     catchup: null,
-    health: { coordinator: 'ok', catchupUnavailable: false, initError: null },
+    health: { coordinator: 'ok', catchupUnavailable: false, initError: null, backup: { status: 'idle', error: null, revision: null, at: null } },
     pendingCapture: new Map(),
     sessionContexts: new Map(),
     snapshotCache: new Map(),
     latest: { revision: 0, text: '', metrics: null },
     backupsOnStartup: false,
+    startupBackup: null,
     initError: null,
     lastSessionId: null,
   }
@@ -575,8 +576,9 @@ export function createRuntime(ctx, rawConfig = {}) {
     const lock = inspectDreamLock(config.root, { now: runtime.now() })
     let backups = []
     try { backups = (await runtime.repo.listBackups()).slice(0, 5).map((item) => ({ name: item.name, revision: item.revision, createdAt: item.createdAt })) } catch { /* ignore */ }
+    const backup = runtime.health.backup ?? { status: 'idle', error: null, revision: null, at: null }
     return {
-      ok: invariants.ok && index.ok !== false,
+      ok: invariants.ok && index.ok !== false && backup.status !== 'error',
       node: process.version,
       revision: current.revision,
       counts: current.manifest?.counts ?? null,
@@ -592,6 +594,7 @@ export function createRuntime(ctx, rawConfig = {}) {
       pendingReviews: pending.map((item) => item.id),
       backups,
       backupsOnStartup: runtime.backupsOnStartup,
+      backup: { ...backup },
     }
   }
 
@@ -792,16 +795,33 @@ export function createRuntime(ctx, rawConfig = {}) {
       throw error
     }
 
-    // Optional daily backup on startup (best effort, never blocks init).
-    try {
-      const backups = await runtime.repo.listBackups()
-      const latest = backups[0]
-      const stale = latest === undefined || !Number.isFinite(Date.parse(latest.createdAt ?? '')) || Date.now() - Date.parse(latest.createdAt) > 24 * 60 * 60 * 1000
-      if (stale && runtime.repo.coordination.getCurrent().revision > 0) {
+    // Optional daily backup on startup. The backup itself is never awaited here
+    // (initialize must not block on it); the tracked promise plus
+    // runtime.health.backup make success/failure observable via runtime.doctor().
+    const startupRevision = runtime.repo.coordination.getCurrent().revision
+    runtime.health.backup = { status: 'pending', error: null, revision: startupRevision, at: runtime.now() }
+    runtime.startupBackup = (async () => {
+      try {
+        const backups = await runtime.repo.listBackups()
+        const latest = backups[0]
+        const latestAt = Date.parse(latest?.createdAt ?? '')
+        const stale = latest === undefined || !Number.isFinite(latestAt) || runtime.now() - latestAt > 24 * 60 * 60 * 1000
+        if (!stale || startupRevision <= 0) {
+          runtime.health.backup = { status: 'idle', error: null, revision: startupRevision, at: runtime.now(), skipped: true }
+          return { ok: true, skipped: true, revision: startupRevision }
+        }
+        const created = await runtime.repo.backup({ label: 'auto', now: runtime.now() })
+        // Only a completed, validated backup counts as a startup backup.
         runtime.backupsOnStartup = true
-        runtime.repo.backup({ label: 'auto', now: runtime.now() }).catch(() => {})
+        runtime.health.backup = { status: 'ok', error: null, revision: created?.meta?.revision ?? startupRevision, at: runtime.now(), dir: created?.dir ?? null }
+        return { ok: true, ...created }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        runtime.health.backup = { status: 'error', error: message, code: error?.code ?? null, revision: startupRevision, at: runtime.now() }
+        try { console.error('[dsh-structured-memory] startup backup failed:', message) } catch { /* ignore */ }
+        return { ok: false, error: message, revision: startupRevision }
       }
-    } catch { /* backups are best effort */ }
+    })()
 
     // Compute the initial snapshot directly (refreshSnapshot awaits
     // ensureReady, which would deadlock inside initialize).

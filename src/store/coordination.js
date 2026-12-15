@@ -118,12 +118,14 @@ export class TokenError extends CoordinationError {
 }
 
 export class Coordination {
-  constructor(path, { now = () => Date.now(), DatabaseSyncImpl } = {}) {
+  constructor(path, { now = () => Date.now(), DatabaseSyncImpl, readOnly = false } = {}) {
     this.path = path
     this.now = now
     this.db = null
     this.DatabaseSyncImpl = DatabaseSyncImpl
+    this.readOnly = readOnly === true
     this.depth = 0
+    this._asyncTxnTail = Promise.resolve()
     this.closed = false
   }
 
@@ -143,6 +145,14 @@ export class Coordination {
     }
     try {
       let db
+      if (this.readOnly) {
+        // Read-only diagnostics (dirty check, backup validation) must never
+        // create a database, switch journal mode or write pragmas.
+        db = new DatabaseSync(this.path, { readOnly: true })
+        this.db = db
+        this.db.exec('PRAGMA busy_timeout = 10000;')
+        return this
+      }
       try {
         db = new DatabaseSync(this.path, { timeout: 15000 })
       } catch {
@@ -231,26 +241,37 @@ export class Coordination {
    */
   async transactionAsync(fn) {
     if (this.depth > 0) {
-      this.depth += 1
-      try {
-        return await fn()
-      } finally {
-        this.depth -= 1
-      }
+      // Never treat a concurrent async caller as a "nested transaction": on a
+      // shared connection it would silently join another caller's transaction.
+      throw new CoordinationError('nested-transaction', 'transactionAsync cannot join an already-open transaction; serialize async writers with the repository write lock')
     }
-    this.db.exec('BEGIN IMMEDIATE')
-    this.depth = 1
+    // Serialize async write transactions on this connection. The repository
+    // write lock is the primary in-process mutex; this is defence in depth for
+    // direct Coordination users.
+    const previous = this._asyncTxnTail
+    let release
+    this._asyncTxnTail = new Promise((resolve) => { release = resolve })
     try {
-      const result = await fn()
-      this.db.exec('COMMIT')
-      return result
-    } catch (error) {
+      await previous
+      if (this.depth > 0) {
+        throw new CoordinationError('nested-transaction', 'transactionAsync cannot join an already-open transaction; serialize async writers with the repository write lock')
+      }
+      this.db.exec('BEGIN IMMEDIATE')
+      this.depth = 1
       try {
-        this.db.exec('ROLLBACK')
-      } catch { /* already rolled back */ }
-      throw error
+        const result = await fn()
+        this.db.exec('COMMIT')
+        return result
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch { /* already rolled back */ }
+        throw error
+      } finally {
+        this.depth = 0
+      }
     } finally {
-      this.depth = 0
+      release()
     }
   }
 
@@ -272,14 +293,27 @@ export class Coordination {
   }
 
   getCurrent() {
-    const revision = this.getMeta('current_revision', 0)
-    const generation = this.getMeta('current_generation', null)
-    return { revision: Number(revision) || 0, generation: generation === null || generation === undefined ? null : Number(generation) }
+    // One statement = one SQLite snapshot: revision and generation can never
+    // come from two different commits.
+    const rows = this.db.prepare("SELECT key, value FROM meta WHERE key IN ('current_revision', 'current_generation')").all()
+    let revision = 0
+    let generation = null
+    for (const row of rows) {
+      let value
+      try { value = JSON.parse(row.value) } catch { value = row.value }
+      if (row.key === 'current_revision') revision = Number(value) || 0
+      else if (row.key === 'current_generation') generation = value === null || value === undefined ? null : Number(value)
+    }
+    return { revision, generation }
   }
 
   setCurrent(revision, generation = revision) {
-    this.setMeta('current_revision', Number(revision))
-    this.setMeta('current_generation', Number(generation))
+    // Direct callers get the same atomic pointer update as Repository.commit;
+    // inside an existing commit transaction this simply joins it.
+    this.transaction(() => {
+      this.setMeta('current_revision', Number(revision))
+      this.setMeta('current_generation', Number(generation))
+    })
   }
 
   // --------------------------------------------------------------------- tokens

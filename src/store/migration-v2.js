@@ -22,19 +22,37 @@
  *
  * IDs are derived deterministically from the legacy identity (+ content), so a
  * repeated mapping yields the same ids and a re-import can be reconciled by id.
+ *
+ * Atomicity / completeness (S4):
+ *  - migration meta (`v2_migration`, `v2_fingerprint`) is written in the same
+ *    SQLite transaction as the generation commit (or as a CAS-checked
+ *    metadata-only write when no generation changes); the generation manifest
+ *    carries a copy of the fingerprint + file hashes so a missing meta copy can
+ *    be reconstructed;
+ *  - one v2 snapshot is read, mapped, fingerprinted and backed up; the backup
+ *    writes the snapshot's raw bytes and hashes what it wrote, and the v2 files
+ *    are re-read after backup so a concurrent write aborts before commit;
+ *  - reimport is record-level: when a mapped record's content-derived id is
+ *    unchanged but its semantic projection changed (title/kind/tags/files/
+ *    source.at/...), a deterministic `legacyVariant` record with the same
+ *    legacyId is appended (the original L1/L2 record stays untouched). A
+ *    reimport that produces no additions is a metadata-only fingerprint update
+ *    (allowed only because the mapped store already represents the new v2
+ *    state); it creates no new revision.
  */
 
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { ensureConfig } from '../config.js'
 import { sha256Hex, stripPrivateSpans } from '../schema/privacy.js'
 import { PROFILE_SECTIONS, DETAIL_KINDS, makeDetail, makeKey } from '../schema/layers.js'
 import { emptyStore, validateStore } from '../schema/invariants.js'
-import { backupDirOf } from './generations.js'
+import { backupDirOf, readGeneration } from './generations.js'
 import { Coordination } from './coordination.js'
 import { openRepository } from './repository.js'
-import { clone, nowIso, sha256, stableStringify } from '../util.js'
+import { clone, deepEqual, nowIso, sha256, stableStringify } from '../util.js'
 
 /** Coordination meta keys that record the migration fingerprint. */
 export const V2_META_KEY = 'v2_migration'
@@ -91,12 +109,16 @@ function parseJson(raw, relativePath) {
   }
 }
 
-async function readV2File(dir, relativePath, kind, files) {
+async function readV2File(dir, relativePath, kind, files, rawFiles) {
   const path = join(dir, relativePath)
   if (!existsSync(path)) return null
   const raw = await readFile(path, 'utf8')
-  const stat = { path, relativePath: relativePath.split('\\').join('/'), kind, sha256: sha256Hex(raw), bytes: Buffer.byteLength(raw, 'utf8') }
+  const normalizedRelativePath = relativePath.split('\\').join('/')
+  const stat = { path, relativePath: normalizedRelativePath, kind, sha256: sha256Hex(raw), bytes: Buffer.byteLength(raw, 'utf8') }
   files.push(stat)
+  // Keep the exact bytes that produced `sha256` so the backup is a copy of the
+  // snapshot this migration maps and fingerprints — never a second live read.
+  rawFiles[normalizedRelativePath] = raw
   return raw
 }
 
@@ -105,19 +127,20 @@ async function readV2File(dir, relativePath, kind, files) {
  * `v2-invalid` (with `.code`) on malformed JSON / shape so the caller can abort
  * before current moves.
  *
- * @returns {Promise<{profile: object|null, global: object[], sessions: object[], corrections: object[], files: {path:string,relativePath:string,kind:string,sha256:string,bytes:number}[]}>}
+ * @returns {Promise<{profile: object|null, global: object[], sessions: object[], corrections: object[], files: {path:string,relativePath:string,kind:string,sha256:string,bytes:number}[], rawFiles: Record<string,string>}>}
  */
 export async function readV2Store(memoryDir) {
   if (typeof memoryDir !== 'string' || memoryDir.length === 0) throw v2Error('schema', 'readV2Store requires a memoryDir')
   const dir = resolve(memoryDir)
   const files = []
+  const rawFiles = {}
   if (!existsSync(dir)) {
-    return { profile: null, global: [], sessions: [], corrections: [], files }
+    return { profile: null, global: [], sessions: [], corrections: [], files, rawFiles }
   }
 
   // profile.json
   let profile = null
-  const profileRaw = await readV2File(dir, 'profile.json', 'profile', files)
+  const profileRaw = await readV2File(dir, 'profile.json', 'profile', files, rawFiles)
   if (profileRaw !== null) {
     const parsed = parseJson(profileRaw, 'profile.json')
     if (parsed === null) profile = null
@@ -129,7 +152,7 @@ export async function readV2Store(memoryDir) {
 
   // global.json
   let global = []
-  const globalRaw = await readV2File(dir, 'global.json', 'global', files)
+  const globalRaw = await readV2File(dir, 'global.json', 'global', files, rawFiles)
   if (globalRaw !== null) {
     const parsed = parseJson(globalRaw, 'global.json')
     if (!Array.isArray(parsed)) throw v2Error('v2-invalid', 'v2 global.json must be an array')
@@ -147,7 +170,7 @@ export async function readV2Store(memoryDir) {
   }
   for (const name of sessionNames) {
     const relativePath = `sessions/${name}`
-    const raw = await readV2File(dir, relativePath, 'session', files)
+    const raw = await readV2File(dir, relativePath, 'session', files, rawFiles)
     if (raw === null) continue
     const parsed = parseJson(raw, relativePath)
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -161,14 +184,14 @@ export async function readV2Store(memoryDir) {
 
   // corrections-log.json (optional; not present in every v2 install)
   let corrections = []
-  const correctionsRaw = await readV2File(dir, 'corrections-log.json', 'corrections', files)
+  const correctionsRaw = await readV2File(dir, 'corrections-log.json', 'corrections', files, rawFiles)
   if (correctionsRaw !== null) {
     const parsed = parseJson(correctionsRaw, 'corrections-log.json')
     if (!Array.isArray(parsed)) throw v2Error('v2-invalid', 'v2 corrections-log.json must be an array')
     corrections = parsed
   }
 
-  return { profile, global, sessions, corrections, files }
+  return { profile, global, sessions, corrections, files, rawFiles }
 }
 
 // ---------------------------------------------------------------------------
@@ -496,15 +519,138 @@ export function v2Counts(v2) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// record-level diffing (metadata-only reimports)
+// ---------------------------------------------------------------------------
+
 /**
- * Full reconciliation check: every legacy record has its expected v3 object,
- * every L2 profile key derives from its L1 detail, and evidence families are
- * unchanged (`legacy-profile` for all migrated profile points).
+ * Generated/envelope fields that never carry v2 meaning. Everything else —
+ * title, kind, tags, files, content, source.at, legacy flags, ... — is the
+ * semantic projection used to detect metadata-only changes on a stable id.
+ */
+const GENERATED_PROJECTION_FIELDS = new Set([
+  'id', 'layer', 'schemaVersion', 'createdAt', 'createdRevision', 'generatedBy', 'contentHash',
+  // markers added only to historical variant records; they are not semantic
+  'legacyVariant', 'legacyBaseId',
+])
+
+export function semanticProjection(record) {
+  const out = {}
+  for (const key of Object.keys(record ?? {})) {
+    if (!GENERATED_PROJECTION_FIELDS.has(key)) out[key] = record[key]
+  }
+  return out
+}
+
+function layerPrefixOfId(id) {
+  const text = String(id ?? '')
+  const index = text.indexOf('_')
+  return index >= 0 ? text.slice(0, index + 1) : 'x_'
+}
+
+/**
+ * Deterministic id for a historical variant: same layer prefix as the base
+ * mapped record, derived from the base id + the semantic projection. The same
+ * v2 state therefore always maps onto the same variant id (idempotent reimport).
+ */
+export function legacyVariantId(baseId, projection) {
+  return `${layerPrefixOfId(baseId)}var_${sha256(stableStringify({ v: 1, baseId, projection })).slice(0, 24)}`
+}
+
+/**
+ * Compute the records a reimport must append. Original content-derived ids are
+ * never changed or removed. When a mapped record's original id already exists
+ * but its semantic projection differs (title/category/files/updatedAt/...),
+ * append a deterministic variant record with the same legacyId instead of
+ * silently dropping the change.
+ */
+function diffMappedAdditions(store, mapped) {
+  const additions = { details: [], keys: [], experiences: [], capabilities: [] }
+  for (const collection of ['details', 'keys', 'experiences', 'capabilities']) {
+    const existing = new Map((store?.[collection] ?? []).map((record) => [record.id, record]))
+    const planned = new Set()
+    for (const record of mapped?.[collection] ?? []) {
+      const base = existing.get(record.id)
+      const projection = semanticProjection(record)
+      if (base === undefined) {
+        if (!planned.has(record.id)) {
+          planned.add(record.id)
+          additions[collection].push(clone(record))
+        }
+        continue
+      }
+      if (deepEqual(semanticProjection(base), projection)) continue
+      const variantId = legacyVariantId(record.id, projection)
+      if (existing.has(variantId) || planned.has(variantId)) continue
+      planned.add(variantId)
+      const variant = clone(record)
+      variant.id = variantId
+      variant.legacyVariant = true
+      variant.legacyBaseId = record.id
+      additions[collection].push(variant)
+    }
+  }
+  // Profile keys are the only L2 objects produced by the v2 mapper and they are
+  // active immediately. When a profile point's text/order changes, its mapped
+  // key gets a new id; the old active key (same legacyId) must not stay active
+  // alongside the new one. Supersede it with a link to the new key (or archive
+  // it when the point disappeared). L2 is mutable; L1 originals stay untouched.
+  const keyUpdates = []
+  const existingKeys = new Map((store?.keys ?? []).map((key) => [key.id, key]))
+  const desiredByLegacy = new Map()
+  for (const record of mapped?.keys ?? []) {
+    if (typeof record?.legacyId !== 'string' || record.legacyId.length === 0) continue
+    const base = existingKeys.get(record.id)
+    let targetId = record.id
+    if (base !== undefined && !deepEqual(semanticProjection(base), semanticProjection(record))) {
+      targetId = legacyVariantId(record.id, semanticProjection(record))
+    }
+    desiredByLegacy.set(record.legacyId, targetId)
+  }
+  for (const key of store?.keys ?? []) {
+    if (key?.kind !== 'profile' || key?.status !== 'active') continue
+    if (typeof key.legacyId !== 'string' || key.legacyId.length === 0) continue
+    const desiredId = desiredByLegacy.get(key.legacyId)
+    if (desiredId === undefined) {
+      keyUpdates.push({ id: key.id, fields: { status: 'archived' } })
+    } else if (desiredId !== key.id) {
+      keyUpdates.push({ id: key.id, fields: { status: 'superseded', supersededBy: desiredId } })
+    }
+  }
+  return { additions, keyUpdates }
+}
+
+function additionsCount(additions) {
+  return {
+    details: additions.details.length,
+    keys: additions.keys.length,
+    experiences: additions.experiences.length,
+    capabilities: additions.capabilities.length,
+  }
+}
+
+/**
+ * Full reconciliation check: every legacy record that the mapper keeps has its
+ * expected v3 object. Expected counts are derived from the mapper itself, so
+ * private-only/empty legacy entries (which the mapper skips on purpose) no
+ * longer false-fail. Extra historical originals and `legacyVariant` records
+ * are allowed; migration must still never invent L3/L4 objects, and profile
+ * keys must keep their migration markers and evidence links.
+ *
+ * `v2Counts(v2)` stays the raw source count helper used by the UI.
  *
  * @returns {{ok: boolean, expected: object, actual: object, missing: string[], errors: string[]}}
  */
-export function reconcileV2Migration(v2, store) {
-  const expected = v2Counts(v2)
+export function reconcileV2Migration(v2, store, { allowedExperiences = 0, allowedCapabilities = 0 } = {}) {
+  const mapped = mapV2ToV3(v2, { now: 0, revision: 1 })
+  const raw = v2Counts(v2)
+  const expected = {
+    ...raw,
+    expectedDetails: mapped.details.length,
+    expectedKeys: mapped.keys.length,
+    expectedExperiences: mapped.experiences.length,
+    expectedCapabilities: mapped.capabilities.length,
+  }
   const actual = {
     details: store?.details?.length ?? 0,
     keys: store?.keys?.length ?? 0,
@@ -513,39 +659,51 @@ export function reconcileV2Migration(v2, store) {
   }
   const errors = []
   const missing = []
+  const mappedByCollection = {
+    details: mapped.details,
+    keys: mapped.keys,
+    experiences: mapped.experiences,
+    capabilities: mapped.capabilities,
+  }
+  for (const [collection, expectedRecords] of Object.entries(mappedByCollection)) {
+    const presentIds = new Set((store?.[collection] ?? []).map((record) => record.id))
+    const singular = collection.endsWith('ies') ? `${collection.slice(0, -3)}y` : collection.slice(0, -1)
+    for (const record of expectedRecords) {
+      if (!presentIds.has(record.id)) missing.push(`${singular}:${record.legacyId ?? record.id}`)
+    }
+  }
+  // Migration itself never creates L3/L4. Reimport into a live store may
+  // legitimately already contain dream-created upper layers, so the caller can
+  // pass how many predate the reimport; anything beyond that is invented.
+  if (actual.experiences > allowedExperiences || actual.capabilities > allowedCapabilities) {
+    errors.push('migration must not invent L3/L4 objects')
+  }
   const detailIds = new Set((store?.details ?? []).map((detail) => detail.id))
-  const legacyDetails = new Set((store?.details ?? []).map((detail) => detail.legacyId).filter((value) => typeof value === 'string'))
-  for (const session of Array.isArray(v2?.sessions) ? v2.sessions : []) {
-    for (const memory of Array.isArray(session?.memories) ? session.memories : []) {
-      const legacyId = memory?.id !== undefined && memory?.id !== null ? String(memory.id) : null
-      if (legacyId !== null && !legacyDetails.has(legacyId)) missing.push(`detail:${legacyId}`)
-    }
-  }
-  for (const entry of Array.isArray(v2?.global) ? v2.global : []) {
-    const legacyId = `global:${entry?.id ?? ''}`
-    if (!legacyDetails.has(legacyId)) missing.push(`detail:${legacyId}`)
-  }
-  let profileIndex = 0
-  for (const points of Object.values(v2?.profile?.sections ?? {})) {
-    if (!Array.isArray(points)) continue
-    for (const point of points) {
-      const expectedText = stripPrivateSpans(String(point ?? '')).text
-      if (expectedText.trim().length === 0) continue
-      const key = (store?.keys ?? []).find((item) => item.kind === 'profile' && item.statement === expectedText)
-      if (key === undefined) missing.push(`key:profile:${profileIndex}`)
-      profileIndex += 1
-    }
-  }
-  if (actual.details !== expected.expectedDetails) errors.push(`details ${actual.details} != expected ${expected.expectedDetails}`)
-  if (actual.keys !== expected.expectedKeys) errors.push(`keys ${actual.keys} != expected ${expected.expectedKeys}`)
-  if (actual.experiences !== 0 || actual.capabilities !== 0) errors.push('migration must not invent L3/L4 objects')
   for (const key of store?.keys ?? []) {
     if (key.kind !== 'profile') continue
+    if (key.legacyVariant === true) {
+      if (typeof key.legacyId !== 'string' || key.legacyId.length === 0) errors.push(`variant key ${key.id} missing legacyId`)
+      continue
+    }
+    const looksMigrated = key.generatedBy?.kind === 'migration' || key.legacyComposite === true || key.migrationAccepted === true || typeof key.legacyId === 'string'
+    if (!looksMigrated) continue
     if (!key.legacyComposite) errors.push(`profile key ${key.id} missing legacyComposite`)
     if (!key.migrationAccepted) errors.push(`profile key ${key.id} missing migrationAccepted`)
     if (!(key.derivedFrom ?? []).every((id) => detailIds.has(id))) errors.push(`profile key ${key.id} has dangling derivedFrom`)
   }
   for (const detail of store?.details ?? []) {
+    const looksMigrated = detail.generatedBy?.kind === 'migration' || detail.legacySummary === true || detail.legacyProfile === true || detail.legacyVariant === true || typeof detail.legacyId === 'string'
+    if (!looksMigrated) continue
+    if (detail.legacyVariant === true) {
+      if (typeof detail.legacyId !== 'string' || detail.legacyId.length === 0) errors.push(`variant detail ${detail.id} missing legacyId`)
+      if (typeof detail.legacyBaseId === 'string') {
+        if (!detailIds.has(detail.legacyBaseId)) errors.push(`variant detail ${detail.id} has missing base ${detail.legacyBaseId}`)
+        else if (legacyVariantId(detail.legacyBaseId, semanticProjection(detail)) !== detail.id) {
+          errors.push(`variant detail ${detail.id} id is not deterministic for its base/projection`)
+        }
+      }
+      continue
+    }
     if (detail.legacyProfile === true && detail.legacySourceFamily !== 'legacy-profile') {
       errors.push(`profile detail ${detail.id} not in legacy-profile family`)
     }
@@ -576,10 +734,22 @@ async function writeV2Backup({ root, memoryDir, v2, fingerprint, now }) {
   }
   await mkdir(dir, { recursive: true })
   const copied = []
+  const fileHashes = {}
   for (const file of v2.files ?? []) {
     const target = join(dir, file.relativePath)
     await mkdir(dirname(target), { recursive: true })
-    await copyFile(file.path, target)
+    // Write the exact bytes captured by readV2Store (never re-copy the live
+    // file). If a hand-built snapshot has no raw bytes, fall back to reading
+    // once and hash exactly what was written so backup.json still matches the
+    // backup files' real SHA-256.
+    let bytes
+    if (v2.rawFiles !== null && typeof v2.rawFiles === 'object' && typeof v2.rawFiles[file.relativePath] === 'string') {
+      bytes = Buffer.from(v2.rawFiles[file.relativePath], 'utf8')
+    } else {
+      bytes = await readFile(file.path)
+    }
+    await writeFile(target, bytes)
+    fileHashes[file.relativePath] = createHash('sha256').update(bytes).digest('hex')
     copied.push(file.relativePath)
   }
   const meta = {
@@ -592,7 +762,7 @@ async function writeV2Backup({ root, memoryDir, v2, fingerprint, now }) {
     sourceMemoryDir: memoryDir,
     fingerprint,
     files: copied,
-    fileHashes: Object.fromEntries((v2.files ?? []).map((file) => [file.relativePath, file.sha256])),
+    fileHashes,
     counts: v2Counts(v2),
   }
   await writeFile(join(dir, 'backup.json'), JSON.stringify(meta, null, 2) + '\n')
@@ -635,30 +805,177 @@ function migrationMetaFor({ memoryDir, fingerprint, v2, now, revision, backupDir
   }
 }
 
-async function reimportInto(repo, mapped, { v2, fingerprint, memoryDir, meta, now, cfg }) {
+// ---------------------------------------------------------------------------
+// migration metadata recovery (manifest extra.migration is the backup copy)
+// ---------------------------------------------------------------------------
+
+function plainFileHashes(value) {
+  if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) return null
+  const out = {}
+  for (const key of Object.keys(value)) {
+    if (typeof value[key] !== 'string') return null
+    out[key] = value[key]
+  }
+  return out
+}
+
+function migrationExtraOfManifest(manifest) {
+  // writeStagingGeneration spreads `extra` into the manifest top level; accept
+  // both shapes so older/alternate manifests remain readable.
+  const migration = manifest?.migration ?? manifest?.extra?.migration
+  if (migration === null || migration === undefined || typeof migration !== 'object' || Array.isArray(migration)) return null
+  if (typeof migration.fingerprint !== 'string' || migration.fingerprint.length === 0) return null
+  return migration
+}
+
+function reconstructMigrationMeta({ current, migration, memoryDir, now }) {
+  const migratedAt = migration.migratedAt !== undefined && migration.migratedAt !== null && Number.isFinite(Number(migration.migratedAt))
+    ? Number(migration.migratedAt)
+    : now
+  return {
+    schemaVersion: 1,
+    source: 'v2',
+    memoryDir: typeof migration.memoryDir === 'string' ? migration.memoryDir : memoryDir,
+    fingerprint: migration.fingerprint,
+    fileHashes: plainFileHashes(migration.fileHashes),
+    counts: migration.counts !== undefined && migration.counts !== null ? migration.counts : countsOfStore(current.store),
+    revision: current.revision,
+    backupDir: typeof migration.backupDir === 'string' ? migration.backupDir : null,
+    migratedAt,
+    createdAt: nowIso(migratedAt),
+    recoveredFromManifest: true,
+    recoveredAt: now,
+  }
+}
+
+/**
+ * Find the newest generation whose manifest carries `extra.migration` (the
+ * current manifest is preferred). Used only when the coordination meta copy is
+ * missing (crash simulation / manual deletion): the commit-time manifest copy
+ * lets migrate/reimport repair the fingerprint instead of refusing with
+ * `v3-already-initialized`.
+ */
+async function findMigrationManifestInfo(repo, current) {
+  const currentMigration = migrationExtraOfManifest(current?.manifest)
+  if (currentMigration !== null) return currentMigration
+  let revisions = []
+  try { revisions = await repo.listRevisions() } catch { revisions = [] }
+  for (const revision of [...revisions].sort((a, b) => b - a)) {
+    if (Number(revision) === Number(current.revision)) continue
+    try {
+      const loaded = await readGeneration(repo.root, revision)
+      const migration = migrationExtraOfManifest(loaded.manifest)
+      if (migration !== null) return migration
+    } catch { /* try older generations */ }
+  }
+  return null
+}
+
+async function runTestHook(hooks, name, payload) {
+  if (hooks === null || hooks === undefined || typeof hooks !== 'object') return
+  const fn = hooks[name]
+  if (typeof fn === 'function') await fn(payload)
+}
+
+async function v2ChangedSinceSnapshot(memoryDir, fingerprint) {
+  try {
+    const fresh = await readV2Store(memoryDir)
+    const currentFingerprint = v2Fingerprint(fresh)
+    if (currentFingerprint === fingerprint) return null
+    return { currentFingerprint }
+  } catch (error) {
+    return { currentFingerprint: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+function v2ChangedResult({ revision, fingerprint, currentFingerprint, backupDir, error }) {
+  return {
+    ok: false,
+    migrated: false,
+    code: 'v2-changed-during-migration',
+    error: error ?? 'v2 store changed on disk while the migration was preparing its backup; nothing was committed, retry the migration',
+    revision,
+    fingerprint,
+    currentFingerprint: currentFingerprint ?? null,
+    backupDir: backupDir ?? null,
+    dirty: true,
+  }
+}
+
+async function reimportInto(repo, mapped, { v2, fingerprint, memoryDir, meta, now, testHooks }) {
   // Backup the changed v2 state before writing anything.
   const backup = await writeV2Backup({ root: repo.root, memoryDir, v2, fingerprint, now })
+  await runTestHook(testHooks, 'afterBackup', { backup, memoryDir, fingerprint, v2 })
   const current = await repo.readCurrent()
-  const existing = new Set()
-  for (const key of ['details', 'keys', 'experiences', 'capabilities']) {
-    for (const record of current.store[key] ?? []) existing.add(record.id)
+
+  // Re-read v2 after the backup and before any commit/meta write. If an old v2
+  // process wrote while we were mapping/backing up, abort: current revision and
+  // migration meta stay untouched and the backup (from the snapshot bytes) is
+  // still internally hash-consistent.
+  const changed = await v2ChangedSinceSnapshot(memoryDir, fingerprint)
+  if (changed !== null) {
+    return v2ChangedResult({
+      revision: current.revision,
+      fingerprint,
+      currentFingerprint: changed.currentFingerprint,
+      backupDir: backup.dir,
+      error: changed.error,
+    })
   }
-  const additions = { details: [], keys: [], experiences: [], capabilities: [] }
+
+  const { additions, keyUpdates } = diffMappedAdditions(current.store, mapped)
+  const addedCounts = additionsCount(additions)
+  const hasAdditions = addedCounts.details + addedCounts.keys + addedCounts.experiences + addedCounts.capabilities > 0
+  const hasChanges = hasAdditions || keyUpdates.length > 0
+  const fileHashes = fileHashMapOf(v2) ?? {}
+
+  // Pre-commit reconciliation of the exact prospective store: changes may only
+  // be represented (originals + variants) before dirty can be cleared.
+  const prospective = clone(current.store)
   for (const key of ['details', 'keys', 'experiences', 'capabilities']) {
-    for (const record of mapped[key] ?? []) {
-      if (!existing.has(record.id)) additions[key].push(record)
+    for (const record of additions[key]) prospective[key].push(clone(record))
+  }
+  for (const update of keyUpdates) {
+    const target = (prospective.keys ?? []).find((key) => key.id === update.id)
+    if (target !== undefined) Object.assign(target, update.fields)
+  }
+  const upperAllowance = {
+    allowedExperiences: current.store.experiences?.length ?? 0,
+    allowedCapabilities: current.store.capabilities?.length ?? 0,
+  }
+  const preReconcile = reconcileV2Migration(v2, prospective, upperAllowance)
+  if (!preReconcile.ok) {
+    return {
+      ok: false,
+      migrated: false,
+      reimported: false,
+      code: 'migration-reconcile-failed',
+      error: `reimported v3 store failed reconciliation: ${preReconcile.errors.join('; ') || preReconcile.missing.join(', ')}`,
+      revision: current.revision,
+      added: addedCounts,
+      counts: countsOfStore(current.store),
+      backupDir: backup.dir,
+      fingerprint,
+      dirty: true,
+      reconcile: preReconcile,
     }
   }
-  const addedCounts = {
-    details: additions.details.length,
-    keys: additions.keys.length,
-    experiences: additions.experiences.length,
-    capabilities: additions.capabilities.length,
-  }
-  if (addedCounts.details + addedCounts.keys + addedCounts.experiences + addedCounts.capabilities === 0) {
-    const updated = { ...meta, fingerprint, fileHashes: fileHashMapOf(v2) ?? {}, lastCheckedAt: now, backupDir: backup.dir }
-    repo.coordination.setMeta(V2_META_KEY, updated)
-    repo.coordination.setMeta(V2_FINGERPRINT_KEY, fingerprint)
+
+  if (!hasChanges) {
+    // Nothing in the mapped store differs (e.g. v2 only changed formatting or
+    // fields that do not map to v3): CAS-checked metadata-only update, no new
+    // revision. Safe because the mapped store already represents v2 fully.
+    const updated = {
+      ...meta,
+      fingerprint,
+      fileHashes,
+      counts: countsOfStore(current.store),
+      revision: current.revision,
+      backupDir: backup.dir,
+      lastCheckedAt: now,
+    }
+    if (typeof updated.createdAt !== 'string') updated.createdAt = nowIso(now)
+    await repo.setCoordinationMeta({ [V2_META_KEY]: updated, [V2_FINGERPRINT_KEY]: fingerprint }, { baseRevision: current.revision })
     return {
       ok: true,
       migrated: false,
@@ -669,44 +986,83 @@ async function reimportInto(repo, mapped, { v2, fingerprint, memoryDir, meta, no
       backupDir: backup.dir,
       fingerprint,
       dirty: false,
+      reconcile: preReconcile,
     }
   }
-  // Deterministic ids mean an addition can only be new legacy content. The
-  // commit validates the merged store; L1 records are append-only.
+
+  // Deterministic base ids + deterministic variant ids; L1 originals are
+  // append-only (variants are new records, never edits of existing ones).
+  const nextRevision = current.revision + 1
+  const counts = countsOfStore(prospective)
+  const updatedMeta = {
+    ...meta,
+    fingerprint,
+    fileHashes,
+    counts,
+    revision: nextRevision,
+    backupDir: backup.dir,
+    lastReimportAt: now,
+  }
+  if (typeof updatedMeta.createdAt !== 'string') updatedMeta.createdAt = nowIso(now)
+  const migrationExtra = {
+    source: 'v2',
+    fingerprint,
+    memoryDir,
+    backupDir: backup.dir,
+    counts,
+    fileHashes,
+    migratedAt: meta.migratedAt ?? now,
+    reimport: true,
+    added: addedCounts,
+  }
   const result = await repo.commit((draft) => {
     for (const key of ['details', 'keys', 'experiences', 'capabilities']) {
       for (const record of additions[key]) draft[key].push(clone(record))
+    }
+    for (const update of keyUpdates) {
+      const target = (draft.keys ?? []).find((key) => key.id === update.id)
+      if (target !== undefined) Object.assign(target, update.fields)
     }
   }, {
     baseRevision: current.revision,
     reason: 'migration:v2-reimport',
     createdBy: 'migration',
     now,
-    extra: { migration: { source: 'v2', fingerprint, reimport: true, added: addedCounts } },
+    extra: { migration: migrationExtra },
+    coordinationMeta: { [V2_META_KEY]: updatedMeta, [V2_FINGERPRINT_KEY]: fingerprint },
   })
-  const counts = countsOfStore(result.store)
-  const updated = {
-    ...meta,
-    fingerprint,
-    fileHashes: fileHashMapOf(v2) ?? {},
-    counts,
-    revision: result.revision,
-    backupDir: backup.dir,
-    lastReimportAt: now,
-    createdAt: nowIso(now),
+
+  const postReconcile = reconcileV2Migration(v2, result.store, upperAllowance)
+  if (!postReconcile.ok) {
+    return {
+      ok: false,
+      migrated: true,
+      reimported: true,
+      revision: result.revision,
+      code: 'migration-reconcile-failed',
+      error: `reimported v3 store failed reconciliation: ${postReconcile.errors.join('; ') || postReconcile.missing.join(', ')}`,
+      added: addedCounts,
+      updatedKeys: keyUpdates.length,
+      counts: countsOfStore(result.store),
+      backupDir: backup.dir,
+      fingerprint,
+      dirty: false,
+      reconcile: postReconcile,
+    }
   }
-  repo.coordination.setMeta(V2_META_KEY, updated)
-  repo.coordination.setMeta(V2_FINGERPRINT_KEY, fingerprint)
+
   return {
     ok: true,
     migrated: true,
     reimported: true,
     revision: result.revision,
     added: addedCounts,
+    updatedKeys: keyUpdates.length,
     counts,
     backupDir: backup.dir,
     fingerprint,
     dirty: false,
+    reconcile: postReconcile,
   }
 }
 
@@ -723,9 +1079,9 @@ async function reimportInto(repo, mapped, { v2, fingerprint, memoryDir, meta, no
  * - the initial generation is committed from an empty base (`baseRevision: 0`)
  *   and is fully validated; any failure leaves current untouched
  *
- * @param {{memoryDir?: string, root?: string, config?: object, now?: number, reimport?: boolean}} options
+ * @param {{memoryDir?: string, root?: string, config?: object, now?: number, reimport?: boolean, __testHooks?: {afterSnapshot?: Function, afterBackup?: Function}}} options
  */
-export async function migrateV2Store({ memoryDir, root, config, now = Date.now(), reimport = false } = {}) {
+export async function migrateV2Store({ memoryDir, root, config, now = Date.now(), reimport = false, __testHooks = null } = {}) {
   let repo = null
   let committedRevision = null
   let paths
@@ -739,7 +1095,8 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
 
     const v2 = await readV2Store(actualMemoryDir)
     const fingerprint = v2Fingerprint(v2)
-    const mapped = mapV2ToV3(v2, { now, revision: 1 })
+    await runTestHook(__testHooks, 'afterSnapshot', { memoryDir: actualMemoryDir, fingerprint, v2 })
+    let mapped = mapV2ToV3(v2, { now, revision: 1 })
     const mappingValidation = validateStore(mapped, { config: paths.cfg })
     if (!mappingValidation.ok) {
       return {
@@ -751,26 +1108,82 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
         revision: 0,
       }
     }
+    const mappedReconcile = reconcileV2Migration(v2, mapped)
+    if (!mappedReconcile.ok) {
+      return {
+        ok: false,
+        migrated: false,
+        code: 'migration-reconcile-failed',
+        error: `mapped v3 store failed reconciliation: ${mappedReconcile.errors.join('; ') || mappedReconcile.missing.join(', ')}`,
+        revision: 0,
+        reconcile: mappedReconcile,
+      }
+    }
 
     repo = await openRepository({ root: actualRoot, config: paths.cfg, now: () => now })
     const current = await repo.readCurrent()
-    const meta = repo.coordination.getMeta(V2_META_KEY, null)
+    let meta = repo.coordination.getMeta(V2_META_KEY, null)
+    if (meta === null || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.fingerprint !== 'string') meta = null
+    let metaRepaired = false
+    if (meta === null) {
+      // Crash-window repair: generation commit and meta are atomic, but a
+      // legacy/broken store may lack the meta copy. The manifest copy written
+      // inside the same commit is authoritative for reconstruction.
+      const manifestMigration = await findMigrationManifestInfo(repo, current)
+      if (manifestMigration !== null) {
+        meta = reconstructMigrationMeta({ current, migration: manifestMigration, memoryDir: actualMemoryDir, now })
+        await repo.setCoordinationMeta({ [V2_META_KEY]: meta, [V2_FINGERPRINT_KEY]: meta.fingerprint }, { baseRevision: current.revision })
+        metaRepaired = true
+      } else {
+        const legacyFingerprint = repo.coordination.getMeta(V2_FINGERPRINT_KEY, null)
+        if (typeof legacyFingerprint === 'string' && legacyFingerprint.length > 0) {
+          meta = {
+            schemaVersion: 1,
+            source: 'v2',
+            memoryDir: actualMemoryDir,
+            fingerprint: legacyFingerprint,
+            // No historical hashes available: report every current file as
+            // changed whenever the fingerprint differs (safe fallback).
+            fileHashes: null,
+            counts: countsOfStore(current.store),
+            revision: current.revision,
+            backupDir: null,
+            migratedAt: now,
+            createdAt: nowIso(now),
+            recoveredFromLegacyFingerprint: true,
+            recoveredAt: now,
+          }
+          await repo.setCoordinationMeta({ [V2_META_KEY]: meta, [V2_FINGERPRINT_KEY]: legacyFingerprint }, { baseRevision: current.revision })
+          metaRepaired = true
+        }
+      }
+    }
+
+    // Keep source.at fallbacks stable across reimports: mapping for diffing uses
+    // the original migration timestamp, so records with no explicit v2 timestamp
+    // do not produce a spurious variant merely because `now` advanced.
+    if (meta !== null && meta.migratedAt !== undefined && meta.migratedAt !== null && Number.isFinite(Number(meta.migratedAt)) && Number(meta.migratedAt) !== now) {
+      mapped = mapV2ToV3(v2, { now: Number(meta.migratedAt), revision: 1 })
+    }
 
     // ---- existing v3 store: idempotency / dirty detection -------------------
-    if (!isEmptyStore(current.store) || current.revision > 0) {
-      if (meta !== null && typeof meta === 'object' && meta.fingerprint === fingerprint) {
+    if (!isEmptyStore(current.store) || current.revision > 0 || meta !== null) {
+      if (meta !== null && meta.fingerprint === fingerprint) {
         return {
           ok: true,
           migrated: false,
+          reimported: false,
           reason: 'already-migrated',
           revision: current.revision,
           counts: countsOfStore(current.store),
+          added: { details: 0, keys: 0, experiences: 0, capabilities: 0 },
           backupDir: meta.backupDir ?? null,
           fingerprint,
           dirty: false,
+          ...(metaRepaired ? { metaRepaired: true } : {}),
         }
       }
-      if (meta !== null && typeof meta === 'object') {
+      if (meta !== null) {
         const changedFiles = changedFilesBetween(meta, v2)
         if (!reimport) {
           return {
@@ -783,9 +1196,11 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
             recordedFingerprint: meta.fingerprint ?? null,
             changedFiles,
             backupDir: meta.backupDir ?? null,
+            ...(metaRepaired ? { metaRepaired: true } : {}),
           }
         }
-        return await reimportInto(repo, mapped, { v2, fingerprint, memoryDir: actualMemoryDir, meta, now, cfg: paths.cfg })
+        const reimported = await reimportInto(repo, mapped, { v2, fingerprint, memoryDir: actualMemoryDir, meta, now, testHooks: __testHooks })
+        return metaRepaired ? { ...reimported, metaRepaired: true } : reimported
       }
       // A non-empty (or already committed) v3 store that was not produced by
       // this migrator must never be overwritten by a migration (fresh v3 data
@@ -801,8 +1216,35 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
 
     // ---- initial migration --------------------------------------------------
     const backup = await writeV2Backup({ root: actualRoot, memoryDir: actualMemoryDir, v2, fingerprint, now })
+    await runTestHook(__testHooks, 'afterBackup', { backup, memoryDir: actualMemoryDir, fingerprint, v2 })
+    const changed = await v2ChangedSinceSnapshot(actualMemoryDir, fingerprint)
+    if (changed !== null) {
+      return v2ChangedResult({
+        revision: current.revision,
+        fingerprint,
+        currentFingerprint: changed.currentFingerprint,
+        backupDir: backup.dir,
+        error: changed.error,
+      })
+    }
     const mappedCounts = countsOfStore(mapped)
     const sourceCounts = v2Counts(v2)
+    const counts = { ...mappedCounts, ...sourceCounts }
+    const fileHashes = fileHashMapOf(v2) ?? {}
+    // An entirely private-only/empty v2 maps to an empty store. Repository
+    // commit treats an unchanged store as a metadata-only no-op (no revision),
+    // so the meta revision must match the revision the commit will actually have.
+    const willCreateRevision = !isEmptyStore(mapped)
+    const expectedRevision = willCreateRevision ? current.revision + 1 : current.revision
+    const metaValue = migrationMetaFor({
+      memoryDir: actualMemoryDir,
+      fingerprint,
+      v2,
+      now,
+      revision: expectedRevision,
+      backupDir: backup.dir,
+      counts,
+    })
     const commit = await repo.commit((draft) => {
       for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
         draft[key] = clone(mapped[key] ?? [])
@@ -818,23 +1260,14 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
           fingerprint,
           memoryDir: actualMemoryDir,
           backupDir: backup.dir,
-          counts: { ...mappedCounts, ...sourceCounts },
+          counts,
+          fileHashes,
+          migratedAt: now,
         },
       },
+      coordinationMeta: { [V2_META_KEY]: metaValue, [V2_FINGERPRINT_KEY]: fingerprint },
     })
     committedRevision = commit.revision
-    const counts = { ...mappedCounts, ...sourceCounts }
-    const metaValue = migrationMetaFor({
-      memoryDir: actualMemoryDir,
-      fingerprint,
-      v2,
-      now,
-      revision: commit.revision,
-      backupDir: backup.dir,
-      counts,
-    })
-    repo.coordination.setMeta(V2_META_KEY, metaValue)
-    repo.coordination.setMeta(V2_FINGERPRINT_KEY, fingerprint)
 
     const verification = validateStore(commit.store, { config: paths.cfg })
     if (!verification.ok) {
@@ -850,6 +1283,20 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
         fingerprint,
       }
     }
+    const postReconcile = reconcileV2Migration(v2, commit.store)
+    if (!postReconcile.ok) {
+      return {
+        ok: false,
+        migrated: true,
+        revision: commit.revision,
+        code: 'migration-reconcile-failed',
+        error: `migrated v3 store failed reconciliation: ${postReconcile.errors.join('; ') || postReconcile.missing.join(', ')}`,
+        reconcile: postReconcile,
+        counts,
+        backupDir: backup.dir,
+        fingerprint,
+      }
+    }
 
     return {
       ok: true,
@@ -860,6 +1307,7 @@ export async function migrateV2Store({ memoryDir, root, config, now = Date.now()
       files: backup.copied,
       fingerprint,
       dirty: false,
+      reconcile: postReconcile,
     }
   } catch (error) {
     return {
@@ -894,23 +1342,59 @@ export async function checkV2Dirty({ memoryDir, root, config, now = Date.now() }
   const present = isV2StorePresent(actualMemoryDir)
 
   let meta = null
+  let legacyFingerprint = null
+  let manifestMigration = null
   let currentRevision = null
   const dbPath = join(actualRoot, 'coordination.db')
   if (existsSync(dbPath)) {
-    const coordination = new Coordination(dbPath, { now: () => now })
+    // Strictly read-only: no schema creation, no journal-mode switch, no
+    // write pragmas. This check runs on UI/doctor paths and must never mutate
+    // or create the v3 root/database.
+    const coordination = new Coordination(dbPath, { now: () => now, readOnly: true })
     try {
       coordination.open()
-      meta = coordination.getMeta(V2_META_KEY, null)
-      if (meta === null || typeof meta !== 'object') {
-        const legacyFingerprint = coordination.getMeta(V2_FINGERPRINT_KEY, null)
-        meta = typeof legacyFingerprint === 'string' ? { fingerprint: legacyFingerprint } : null
+      const rawMeta = coordination.getMeta(V2_META_KEY, null)
+      if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta) && typeof rawMeta.fingerprint === 'string') {
+        meta = rawMeta
       }
-      currentRevision = coordination.getCurrent().revision
+      const rawLegacy = coordination.getMeta(V2_FINGERPRINT_KEY, null)
+      if (typeof rawLegacy === 'string' && rawLegacy.length > 0) legacyFingerprint = rawLegacy
+      const current = coordination.getCurrent()
+      currentRevision = current.revision
+      if (Number(current.revision) > 0 && current.generation !== null && current.generation !== undefined) {
+        try {
+          const loaded = await readGeneration(actualRoot, current.generation)
+          manifestMigration = migrationExtraOfManifest(loaded.manifest)
+        } catch { manifestMigration = null }
+      }
     } catch {
       meta = null
+      manifestMigration = null
+      currentRevision = null
     } finally {
       try { coordination.close() } catch { /* best effort */ }
     }
+  }
+
+  // Repair path (read-only): if the meta copy is missing, fall back to the
+  // manifest copy written in the same transaction as the migration commit.
+  // Never persists here — `migrateV2Store` does the actual repair.
+  if (meta === null) {
+    if (manifestMigration !== null) {
+      meta = {
+        fingerprint: manifestMigration.fingerprint,
+        fileHashes: plainFileHashes(manifestMigration.fileHashes),
+        backupDir: typeof manifestMigration.backupDir === 'string' ? manifestMigration.backupDir : null,
+        migratedAt: manifestMigration.migratedAt ?? null,
+        recoveredFromManifest: true,
+      }
+    } else if (legacyFingerprint !== null) {
+      meta = { fingerprint: legacyFingerprint, fileHashes: null }
+    }
+  } else if (manifestMigration !== null && manifestMigration.fingerprint === meta.fingerprint) {
+    const manifestHashes = plainFileHashes(manifestMigration.fileHashes)
+    const metaHashesUsable = meta.fileHashes !== null && meta.fileHashes !== undefined && typeof meta.fileHashes === 'object' && !Array.isArray(meta.fileHashes)
+    if (!metaHashesUsable && manifestHashes !== null) meta = { ...meta, fileHashes: manifestHashes }
   }
 
   if (!present) {

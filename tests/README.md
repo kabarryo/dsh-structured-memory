@@ -55,5 +55,8 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-e2e.test.mjs` | 真实模块 + 假 LLM + 模拟时钟：capture → idle dream（balanced）零确认 auto L2/L3、L4 复核→accept→recall/注入；conservative 逐阶段 pending→accept；stale accept；缺模型/超预算/坏输出不写不推进游标 |
 | `v3-skill.test.mjs` | v3 skill 覆盖四层/工具/令牌闸门/数据边界/无 dream 工具；注册与降级 |
 | `v3-ui.test.mjs` | 面板重设计（Node vm 加载 client.js + 最小 hooks 渲染 + mock bridge）：概览 KPI/注入配额/迁移向导/时间线、分层浏览/证据链/反馈/归档、复核结构化 ops + accept、设置脏字段保存、主题 token/响应式/focus CSS |
+| `v3-store-consistency.test.mjs` | 同一进程并发 token commit 不丢更新/不重复消费；相同 `baseRevision` 一胜一 stale；`getCurrent` 单查询；heal 保留活 writer staging、清理死 writer staging；heal 与写入并发无损坏；retention 裁剪与 `readCurrent` 竞争有限重试 |
+| `v3-backup.test.mjs` | 备份在子进程并发提交+裁剪下一致且可校验；同秒同 label 不碰撞；临时目录/半成品清理；坏备份在改库前被拒；有效恢复后旧 root 与仓库可用；启动备份失败在 health/doctor 可见且不误报成功 |
+| `v3-migration-remediation.test.mjs` | 迁移 meta 与 generation 同事务 + manifest 修复；v2 原始字节备份与提交前 fingerprint 复核；metadata-only 重新导入生成确定性 variant（原记录保留、幂等）；profile 文本变更时旧 active key 被 supersede；private-only 对账；`checkV2Dirty` 只读 |
 
-合计 322 条（109 条 v2 兼容 + 213 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 346 条（109 条 v2 兼容 + 237 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
