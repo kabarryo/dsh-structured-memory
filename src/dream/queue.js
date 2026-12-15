@@ -33,6 +33,12 @@ import { isSuppressed, isTombstoned } from '../lifecycle.js'
 
 export const DREAM_LOCK_NAME = 'dream.lock'
 export const DEFAULT_DREAM_LOCK_TTL_MS = 10 * 60 * 1000
+/**
+ * How often a running dream stage renews both its dream lock and its job
+ * lease while a model call is in flight. Must stay well below
+ * `DEFAULT_DREAM_LOCK_TTL_MS` so a >10 minute stage is never considered stale.
+ */
+export const DEFAULT_DREAM_HEARTBEAT_MS = 60 * 1000
 export const DREAM_STAGE_ORDER = ['integrate', 'distill', 'generalize']
 export const ALL_DREAM_STAGES = ['integrate', 'distill', 'generalize', 'maintain']
 
@@ -742,7 +748,8 @@ function toClock(now) {
  *   already-running        a tick is already in flight
  *   local-agents-active    local running/inbox agents (noteAgentStatus/localAgents)
  *   active-leases          unexpired coordination agent leases (kind 'agent')
- *   active-jobs            queued/running jobs in coordination.db
+ *   active-jobs            live running jobs in coordination.db (queued /
+ *                          crash-recovered jobs are pending work, not blockers)
  *   not-idle               now - lastActivity < idleMinutes
  *   cooldown               now - lastCycle.finishedAt < cooldownMinutes
  *   daily-cap              countCyclesSince(startOfLocalDay(now)) >= maxCyclesPerDay
@@ -918,7 +925,7 @@ export class DreamScheduler {
     return state !== null && typeof state === 'object' ? state : null
   }
 
-  _recordAutoState(at, lastActivityAt, material, outcome = null) {
+  _recordAutoState(at, lastActivityAt, material, outcome = null, extra = {}) {
     const snapshot = material !== null && typeof material === 'object' ? material : {}
     this.coordination.setMeta(AUTO_STATE_META_KEY, {
       at: Number(at),
@@ -927,6 +934,11 @@ export class DreamScheduler {
       detailIds: Array.isArray(snapshot.detailIds) ? snapshot.detailIds : [],
       keyIds: Array.isArray(snapshot.keyIds) ? snapshot.keyIds : [],
       experienceIds: Array.isArray(snapshot.experienceIds) ? snapshot.experienceIds : [],
+      // Persistent re-arm watermark: every L1 detail present when the cycle was
+      // admitted. A detail captured later is the only "fresh idle" signal
+      // (ordinary activity only delays `idle`; see ADR-003 / A6).
+      seenDetailIds: Array.isArray(extra.seenDetailIds) ? extra.seenDetailIds : [],
+      freshDetailIds: Array.isArray(extra.freshDetailIds) ? extra.freshDetailIds : [],
       outcome: outcome ?? null,
     })
   }
@@ -947,7 +959,15 @@ export class DreamScheduler {
     const maxCyclesPerDay = Number(config.maxCyclesPerDay) || 0
     const localAgentIds = this._localAgentIds()
     const leases = coordination.activeLeases({ now: at }).filter((lease) => (lease.kind ?? 'agent') === 'agent')
-    const activeJobs = coordination.activeJobCount()
+    // Only LIVE running jobs block auto scheduling. Queued jobs (including
+    // crash-recovered ones) are pending work: when the remaining gates pass,
+    // tick() calls runCycle, which claims the queued row instead of creating
+    // a duplicate job.
+    const liveRunningJobs = typeof coordination.liveRunningJobs === 'function'
+      ? coordination.liveRunningJobs({ now: at })
+      : null
+    const activeJobs = liveRunningJobs !== null ? liveRunningJobs.length : coordination.activeJobCount()
+    const queuedJobs = typeof coordination.queuedJobCount === 'function' ? coordination.queuedJobCount() : 0
     const idle = lastActivityAt === 0 || (at - lastActivityAt) >= idleMs
 
     // E5: every unresolved review (pending/partial, including stale ones whose
@@ -979,21 +999,33 @@ export class DreamScheduler {
     }
 
     const lastAuto = this._lastAutoState()
+    const detailRecords = Array.isArray(store?.details) ? store.details : []
+    const seenDetailIds = detailRecords.map((detail) => detail?.id).filter((id) => typeof id === 'string')
+    const knownDetailIds = new Set(Array.isArray(lastAuto?.seenDetailIds) ? lastAuto.seenDetailIds : [])
     let freshIdleSignal = true
+    let freshDetailIds = []
     if (lastAuto !== null) {
-      const activityFresh = lastActivityAt > Number(lastAuto.activityAt ?? 0)
-      // "Fresh capture / new material" means an id that was NOT pending before
-      // the previous auto cycle ran. Merely shrinking the pending set because a
-      // batch was processed (batchSize leftovers) is not fresh material and must
-      // not re-arm the same idle period.
-      const known = new Set([
-        ...(Array.isArray(lastAuto.detailIds) ? lastAuto.detailIds : []),
-        ...(Array.isArray(lastAuto.keyIds) ? lastAuto.keyIds : []),
-        ...(Array.isArray(lastAuto.experienceIds) ? lastAuto.experienceIds : []),
-      ])
-      const pendingIds = [...material.detailIds, ...material.keyIds, ...material.experienceIds]
-      const materialFresh = pendingIds.some((id) => !known.has(id))
-      freshIdleSignal = activityFresh || materialFresh
+      // A6 / ADR-003: only a NEWLY CAPTURED L1 (or an explicit feedback /
+      // operator validation L1, which is also a new detail) re-arms automatic
+      // dreaming after an idle period has been used. Ordinary turn activity
+      // resets the idle timer but grants no fresh idle period, and leftover
+      // old material from a batchSize partial run is not "fresh" either.
+      if (Array.isArray(lastAuto.seenDetailIds)) {
+        for (const id of (Array.isArray(lastAuto.detailIds) ? lastAuto.detailIds : [])) knownDetailIds.add(id)
+        freshDetailIds = seenDetailIds.filter((id) => !knownDetailIds.has(id))
+      } else {
+        // Legacy auto-state row (before seenDetailIds existed): use the capture
+        // timestamp so processed old details do not all look newly captured.
+        const atMs = Number(lastAuto.at ?? 0)
+        freshDetailIds = detailRecords
+          .filter((detail) => {
+            const created = Date.parse(detail?.createdAt)
+            return Number.isFinite(created) && created >= atMs
+          })
+          .map((detail) => detail?.id)
+          .filter((id) => typeof id === 'string')
+      }
+      freshIdleSignal = freshDetailIds.length > 0
     }
     const lockHeld = inspectDreamLock(root, { now: at }).held
 
@@ -1026,6 +1058,7 @@ export class DreamScheduler {
       localAgentIds,
       leases,
       activeJobs,
+      queuedJobs,
       material,
       materialError,
       actionablePending,
@@ -1033,6 +1066,9 @@ export class DreamScheduler {
       pendingReviewIds: pendingReviews.map((item) => item.id),
       heldInputIds: [...heldInputIds],
       lastAuto,
+      freshIdleSignal,
+      freshDetailIds,
+      seenDetailIds,
       lockHeld,
     }
   }
@@ -1058,12 +1094,13 @@ export class DreamScheduler {
 
       const lastActivityAt = state.lastActivityAt
       const materialSnapshot = state.material
+      const autoExtra = { seenDetailIds: state.seenDetailIds, freshDetailIds: state.freshDetailIds }
       let result
       this.running = true
       try {
         result = await this.runCycle({ trigger: 'idle', stages: null })
       } catch (error) {
-        this._recordAutoState(at, lastActivityAt, materialSnapshot, 'error')
+        this._recordAutoState(at, lastActivityAt, materialSnapshot, 'error', autoExtra)
         return { ran: false, reason: 'error', error: error instanceof Error ? error.message : String(error) }
       } finally {
         this.running = false
@@ -1074,7 +1111,7 @@ export class DreamScheduler {
         // Another worker owns the compute lock: don't consume this idle period.
         return { ran: false, reason: 'busy', result }
       }
-      this._recordAutoState(at, lastActivityAt, materialSnapshot, status)
+      this._recordAutoState(at, lastActivityAt, materialSnapshot, status, autoExtra)
       if (status === 'completed') return { ran: true, reason: 'completed', result }
       if (status === 'error') return { ran: true, reason: 'error', result }
       if (status === 'blocked_no_model') return { ran: false, reason: 'blocked-no-model', result }
@@ -1119,6 +1156,9 @@ export class DreamScheduler {
       localAgents: state.localAgentIds,
       activeLeases: state.leases.length,
       activeJobs: state.activeJobs,
+      queuedJobs: state.queuedJobs,
+      freshIdleSignal: state.freshIdleSignal,
+      freshDetailIds: state.freshDetailIds,
       pendingReviewCount: state.pendingReviewCount,
       actionablePending: state.actionablePending,
       unprocessed: state.material.counts,

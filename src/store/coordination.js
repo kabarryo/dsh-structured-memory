@@ -763,36 +763,84 @@ export class Coordination {
   }
 
   /**
-   * Startup recovery: jobs left `running` after a process exit become queued
-   * again (up to maxAttempts) once their lease has expired. A restarted process
-   * also treats still-unexpired leases from dead pids as recoverable (the
-   * lease's holder is gone).
+   * Extend a running job's lease if `workerId` still owns it. Returns false
+   * when the job is no longer running for that worker (stolen / terminal).
+   * The runner calls this together with `renewDreamLock` on every heartbeat so
+   * a long model stage is never mistaken for a stale one.
+   */
+  renewJobLease(id, { workerId = null, leaseMs = null, leaseUntil = null, now = this.now() } = {}) {
+    const at = Number(now)
+    const until = leaseUntil !== null && leaseUntil !== undefined
+      ? Number(leaseUntil)
+      : at + Math.max(1, Number(leaseMs) || 0)
+    let info
+    if (workerId === null || workerId === undefined) {
+      info = this.db.prepare("UPDATE jobs SET leaseUntil = ?, updatedAt = ? WHERE id = ? AND status = 'running'")
+        .run(until, at, String(id))
+    } else {
+      info = this.db.prepare("UPDATE jobs SET leaseUntil = ?, updatedAt = ? WHERE id = ? AND status = 'running' AND workerId = ?")
+        .run(until, at, String(id), String(workerId))
+    }
+    return Number(info.changes) > 0
+  }
+
+  /**
+   * Jobs that are actually running under a live worker right now. A dead
+   * worker pid is never "live" even when its lease has not expired yet.
+   * Jobs with an unknown worker-id format fall back to the lease TTL (we
+   * cannot prove the holder is gone, so we do not steal a live lease).
+   */
+  liveRunningJobs({ now = this.now(), pidAlive = defaultPidAlive } = {}) {
+    const at = Number(now)
+    return this.db.prepare("SELECT * FROM jobs WHERE status = 'running' ORDER BY createdAt ASC, id ASC").all()
+      .map((row) => this.rowToJob(row))
+      .filter((row) => isLiveRunningJob(row, { now: at, pidAlive }))
+  }
+
+  /**
+   * Number of live running jobs. Queued jobs (including crash-recovered ones)
+   * are pending work, not blockers: the scheduler lets a tick claim them.
+   */
+  activeJobCount(options = {}) {
+    return this.liveRunningJobs(options).length
+  }
+
+  /** Number of queued jobs waiting to be claimed. */
+  queuedJobCount() {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued'").get()
+    return Number(row?.n ?? 0)
+  }
+
+  /**
+   * Recovery of jobs left `running` after a process exit / OOM kill.
+   *
+   * A running job is recovered (requeued, or failed once maxAttempts is
+   * exhausted) whenever:
+   *   - its worker pid is provably dead, regardless of the lease TTL, or
+   *   - its lease has expired (covers unknown worker-id formats and pid reuse
+   *     where the dead pid now belongs to an unrelated live process).
+   *
+   * A live pid holding a live lease is never stolen. Queued jobs are left
+   * untouched. Both `worker_<pid>` and `dream-runner:<pid>:<nonce>` are parsed.
    */
   recoverInflightJobs({ now = this.now(), pidAlive = defaultPidAlive } = {}) {
+    const at = Number(now)
     return this.transaction(() => {
       const rows = this.db.prepare("SELECT * FROM jobs WHERE status = 'running'").all()
       let recovered = 0
       for (const row of rows) {
-        const leaseLive = row.leaseUntil !== null && Number(row.leaseUntil) > Number(now)
-        const holderAlive = row.workerId !== null && String(row.workerId).startsWith(`worker_${process.pid}`)
-          ? pidAlive(Number(String(row.workerId).slice('worker_'.length)))
-          : true
-        if (leaseLive && holderAlive) continue
+        const leaseLive = jobLeaseLive(row, at)
+        const workerDead = jobWorkerDead(row, pidAlive)
+        if (leaseLive && !workerDead) continue
         if (Number(row.attempts) >= Number(row.maxAttempts)) {
-          this.updateJob(row.id, { status: 'failed', error: row.error ?? 'recovered after repeated interruption', updatedAt: Number(now), workerId: null, leaseUntil: null })
+          this.updateJob(row.id, { status: 'failed', error: row.error ?? 'recovered after repeated interruption', updatedAt: at, workerId: null, leaseUntil: null })
         } else {
-          this.updateJob(row.id, { status: 'queued', updatedAt: Number(now), workerId: null, leaseUntil: null })
+          this.updateJob(row.id, { status: 'queued', updatedAt: at, workerId: null, leaseUntil: null })
         }
         recovered += 1
       }
       return recovered
     })
-  }
-
-  /** Number of jobs in an active state (`queued` or `running`). */
-  activeJobCount() {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')").get()
-    return Number(row?.n ?? 0)
   }
 
   /** Clear job/cycle/usage/activity state for privacy purge or reset. */
@@ -826,6 +874,53 @@ function defaultPidAlive(pid) {
   } catch (error) {
     return error?.code === 'EPERM'
   }
+}
+
+const WORKER_PID_PATTERNS = [
+  /^worker_(\d+)(?=$|[:_-])/,
+  /^dream-runner:(\d+)(?=$|:)/,
+]
+
+/**
+ * Extract the owning pid from a job worker id. Recognizes the generic
+ * `worker_<pid>` format and the runner's `dream-runner:<pid>:<nonce>` holder.
+ * Unknown formats return null and are governed by the lease TTL alone.
+ */
+export function workerPidOf(workerId) {
+  if (typeof workerId !== 'string' || workerId.length === 0) return null
+  for (const pattern of WORKER_PID_PATTERNS) {
+    const match = pattern.exec(workerId)
+    if (match === null) continue
+    const pid = Number(match[1])
+    if (Number.isInteger(pid) && pid > 0) return pid
+  }
+  return null
+}
+
+function jobLeaseLive(row, now) {
+  const leaseUntil = row?.leaseUntil
+  return leaseUntil !== null && leaseUntil !== undefined && Number(leaseUntil) > Number(now)
+}
+
+/** True only when the worker-id encodes a pid that the caller says is gone. */
+function jobWorkerDead(row, pidAlive) {
+  const pid = workerPidOf(row?.workerId)
+  if (pid === null) return false
+  try {
+    return pidAlive(pid) !== true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A job counts as a live running blocker only when it is `running`, its lease
+ * is unexpired, and its worker pid (when known) is alive.
+ */
+function isLiveRunningJob(row, { now, pidAlive }) {
+  if (row?.status !== 'running') return false
+  if (!jobLeaseLive(row, now)) return false
+  return !jobWorkerDead(row, pidAlive)
 }
 
 let nodeSqliteCache = null

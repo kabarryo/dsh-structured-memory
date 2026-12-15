@@ -33,6 +33,7 @@ import { applyPolicy, summarizePolicy } from './policy.js'
 import { buildDreamPrompt, buildStageInput } from './prompts.js'
 import {
   ALL_DREAM_STAGES,
+  DEFAULT_DREAM_HEARTBEAT_MS,
   DEFAULT_DREAM_LOCK_TTL_MS,
   DREAM_STAGE_ORDER,
   acquireDreamLock,
@@ -631,16 +632,34 @@ export function createModelClient(llm, { now = Date.now } = {}) {
  *
  * @param {{repo: object, config: object, client: {complete: Function}|null,
  *          trigger?: string, stages?: string[]|string|null, now?: Function|number,
- *          baseRevision?: number|null, sessionId?: string|null}} args
+ *          baseRevision?: number|null, sessionId?: string|null,
+ *          leaseTtlMs?: number, heartbeatMs?: number,
+ *          timerApi?: {setInterval: Function, clearInterval: Function}}} args
  */
 export async function runDreamCycle({
   repo, config, client, trigger = 'manual', stages = null, now = Date.now,
   baseRevision = null, sessionId = null,
+  leaseTtlMs = DEFAULT_DREAM_LOCK_TTL_MS,
+  heartbeatMs = DEFAULT_DREAM_HEARTBEAT_MS,
+  timerApi = null,
 } = {}) {
   config = ensureConfig(config ?? repo?.config ?? {})
   const clock = toClock(now)
   const root = repo.root
   const coordination = repo.coordination
+  // The dream lock, the job lease and the heartbeat all share one TTL. Every
+  // renewal extends both; heartbeatMs must stay well below the TTL so a long
+  // model stage (>10 min by default) is never treated as stale/stolen.
+  const leaseTtl = Math.max(1, Number(leaseTtlMs) || DEFAULT_DREAM_LOCK_TTL_MS)
+  const rawHeartbeat = Number(heartbeatMs)
+  const heartbeatInterval = Number.isFinite(rawHeartbeat) && rawHeartbeat > 0 ? Math.max(1, rawHeartbeat) : DEFAULT_DREAM_HEARTBEAT_MS
+  const timerImpl = timerApi !== null && typeof timerApi === 'object' &&
+    typeof timerApi.setInterval === 'function' && typeof timerApi.clearInterval === 'function'
+    ? timerApi
+    : {
+        setInterval: (fn, ms) => setInterval(fn, ms),
+        clearInterval: (handle) => clearInterval(handle),
+      }
   const startedAt = clock()
   const dayStart = startOfLocalDay(startedAt)
   const triggerArg = typeof trigger === 'string' && trigger.length > 0 ? trigger : 'manual'
@@ -652,6 +671,9 @@ export async function runDreamCycle({
   const totalUsage = { inputTokens: 0, outputTokens: 0, cacheTokens: 0 }
 
   let lockHeld = false
+  let heartbeatTimer = null
+  let heartbeatJobId = null
+  let lockLost = false
   let cycleId = null
   let claimedJob = null
   let claimedJobUsed = false
@@ -673,6 +695,49 @@ export async function runDreamCycle({
     usage: { ...totalUsage },
     ...overrides,
   })
+
+  /** Stop the per-stage lease heartbeat (idempotent). */
+  const stopHeartbeat = () => {
+    if (heartbeatTimer === null) {
+      heartbeatJobId = null
+      return
+    }
+    try { timerImpl.clearInterval(heartbeatTimer) } catch { /* ignore */ }
+    heartbeatTimer = null
+    heartbeatJobId = null
+  }
+
+  /**
+   * Renew the dream lock AND the running job's lease in one place. Every
+   * `renewDreamLock` in the runner goes through here (before/after each model
+   * call and from the heartbeat timer). A false result means the lock or the
+   * job lease was lost; the stage aborts without publishing.
+   */
+  const renewComputeLease = () => {
+    const at = clock()
+    let lockOk = false
+    try { lockOk = renewDreamLock({ root, holder, ttlMs: leaseTtl, now: at }) === true } catch { lockOk = false }
+    let jobOk = true
+    if (heartbeatJobId !== null) {
+      try {
+        jobOk = coordination.renewJobLease(heartbeatJobId, { workerId: holder, leaseMs: leaseTtl, now: at }) === true
+      } catch {
+        jobOk = false
+      }
+    }
+    if (!lockOk || !jobOk) lockLost = true
+    return lockOk && jobOk
+  }
+
+  /** Start renewing lock + job lease periodically while a stage is running. */
+  const startHeartbeat = (jobId) => {
+    stopHeartbeat()
+    heartbeatJobId = jobId
+    heartbeatTimer = timerImpl.setInterval(() => {
+      try { renewComputeLease() } catch { /* next check at the awaited boundary aborts */ }
+    }, heartbeatInterval)
+    if (typeof heartbeatTimer?.unref === 'function') heartbeatTimer.unref()
+  }
 
   /** Mark a claimed-but-never-used queued job finished/skipped/failed. */
   const updateClaimedUnused = async (status, error = null) => {
@@ -699,7 +764,7 @@ export async function runDreamCycle({
     try { coordination.recoverInflightJobs({ now: startedAt }) } catch { /* diagnostics elsewhere */ }
 
     // 2) one dream writer at a time (lease only; writes still pass CAS)
-    const lock = acquireDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: startedAt })
+    const lock = acquireDreamLock({ root, holder, ttlMs: leaseTtl, now: startedAt })
     if (!lock.acquired) {
       return baseResult({ status: 'busy', error: 'dream-lock-held', lockOwner: lock.owner ?? null })
     }
@@ -719,7 +784,7 @@ export async function runDreamCycle({
     // 4) claim at most ONE queued dream job; its id becomes the first executed
     //    stage's dreamId. Never drain multiple queued jobs in one cycle.
     try {
-      claimedJob = coordination.claimNextJob({ workerId: holder, leaseMs: DEFAULT_DREAM_LOCK_TTL_MS, now: startedAt, kind: 'dream' })
+      claimedJob = coordination.claimNextJob({ workerId: holder, leaseMs: leaseTtl, now: startedAt, kind: 'dream' })
     } catch {
       claimedJob = null
     }
@@ -822,7 +887,7 @@ export async function runDreamCycle({
         if (useClaimed) {
           jobRow = coordination.updateJob(dreamId, {
             status: 'running', stage, baseRevision: baseRev,
-            workerId: holder, leaseUntil: initialAt + DEFAULT_DREAM_LOCK_TTL_MS,
+            workerId: holder, leaseUntil: initialAt + leaseTtl,
             updatedAt: initialAt, error: null,
             payload: { ...jobPayloadBase, counts: selection.counts },
           })
@@ -833,7 +898,7 @@ export async function runDreamCycle({
             maxAttempts: 3, now: initialAt,
           })
           jobRow = coordination.updateJob(dreamId, {
-            status: 'running', workerId: holder, leaseUntil: initialAt + DEFAULT_DREAM_LOCK_TTL_MS,
+            status: 'running', workerId: holder, leaseUntil: initialAt + leaseTtl,
             attempts: 1, updatedAt: initialAt, error: null,
           })
         }
@@ -841,10 +906,14 @@ export async function runDreamCycle({
         stageResults.push({ stage, status: 'failed', error: 'job-create-failed', message: scrubText(error?.message ?? String(error)) })
         return { outcome: 'failed', error: 'job-create-failed' }
       }
+      // From here on the job is ours and running: keep its lease (and the
+      // dream lock) alive for the whole stage, including a long model call.
+      startHeartbeat(dreamId)
 
       let baseArtifact = { dreamId, stage, baseRevision: baseRev, createdAt: initialAt, counts: selection.counts }
 
       const fail = async ({ error, errors, patch, usage, rawOutputSummary, baseOverride, validationOverride }) => {
+        stopHeartbeat()
         const at = clock()
         try {
           coordination.updateJob(dreamId, { status: 'failed', workerId: null, leaseUntil: null, error, updatedAt: at })
@@ -878,6 +947,24 @@ export async function runDreamCycle({
           ...(errors !== undefined ? { errors: (errors ?? []).map((item) => item?.code ?? String(item)) } : {}),
         })
         return { outcome: 'failed', error }
+      }
+
+      /**
+       * Lost the dream lock or the job lease (stolen / recovered elsewhere):
+       * stop without committing, writing artifacts or clobbering another
+       * worker's job row. Only clear a row that is still running under us.
+       */
+      const abortStage = async (errorCode) => {
+        stopHeartbeat()
+        const at = clock()
+        try {
+          const current = coordination.getJob(dreamId)
+          if (current !== null && current !== undefined && current.status === 'running' && current.workerId === holder) {
+            coordination.updateJob(dreamId, { status: 'failed', workerId: null, leaseUntil: null, error: errorCode, updatedAt: at })
+          }
+        } catch { /* best effort; never clobber another worker's job */ }
+        stageResults.push({ stage, status: 'failed', dreamId, revision: baseRev, error: errorCode })
+        return { outcome: 'failed', error: errorCode }
       }
 
       try {
@@ -954,7 +1041,7 @@ export async function runDreamCycle({
           } catch { /* best effort */ }
 
           /* ----------------------------- model call ----------------------------- */
-          renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
+          if (!renewComputeLease() || lockLost) return await abortStage('dream-lock-lost')
           let completion
           try {
             completion = await client.complete({
@@ -974,7 +1061,7 @@ export async function runDreamCycle({
               usage: stageUsage, baseOverride: baseArtifact,
             })
           }
-          renewDreamLock({ root, holder, ttlMs: DEFAULT_DREAM_LOCK_TTL_MS, now: clock() })
+          if (lockLost || !renewComputeLease()) return await abortStage('dream-lock-lost')
 
           const attemptUsage = normalizeUsage(completion?.usage)
           addUsage(totalUsage, attemptUsage)
@@ -1132,6 +1219,7 @@ export async function runDreamCycle({
 
         let commitRevision = baseRev
         let changed = false
+        if (lockLost) return await abortStage('dream-lock-lost')
         if (appliedIndexes.length > 0) {
           try {
             const commitResult = await repo.commit(() => applied.store, {
@@ -1215,6 +1303,8 @@ export async function runDreamCycle({
         const stageStatus = pendingOpIndexes.length > 0 ? 'awaiting_review' : 'applied'
         const jobStatus = pendingOpIndexes.length > 0 ? 'awaiting_review' : 'applied'
 
+        // The stage is done: stop renewing before the row becomes terminal.
+        stopHeartbeat()
         coordination.updateJob(dreamId, {
           status: jobStatus, workerId: null, leaseUntil: null, error: null, updatedAt: at,
           payload: {
@@ -1303,6 +1393,8 @@ export async function runDreamCycle({
           stageResults.push({ stage, status: 'failed', dreamId, revision: baseRev, error: 'stage-error' })
           return { outcome: 'failed', error: 'stage-error' }
         }
+      } finally {
+        stopHeartbeat()
       }
     }
 
@@ -1394,6 +1486,7 @@ export async function runDreamCycle({
       ...(cycleId !== null ? { cycleId } : {}),
     })
   } finally {
+    stopHeartbeat()
     if (lockHeld) releaseDreamLock({ root, holder })
   }
 }

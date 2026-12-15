@@ -255,7 +255,9 @@ test('enqueueJob: queued coordination row + initial job.json', async () => {
     assertEqual(job.payload.trigger, 'manual')
     assertEqual(job.payload.stages, ['integrate'])
     assertEqual(job.maxAttempts, 2)
-    assertEqual(ctx.repo.coordination.activeJobCount(), 1)
+    // A queued job is pending work, not a live running blocker.
+    assertEqual(ctx.repo.coordination.activeJobCount(), 0)
+    assertEqual(ctx.repo.coordination.queuedJobCount(), 1)
     const stored = ctx.repo.coordination.getJob(job.id)
     assertEqual(stored.id, job.id)
 
@@ -272,7 +274,7 @@ test('enqueueJob: queued coordination row + initial job.json', async () => {
 
 /* ------------------------------- scheduler ----------------------------- */
 
-test('scheduler: idle threshold, one auto cycle per idle period, fresh activity re-arms', async () => {
+test('scheduler: idle threshold, one cycle per idle period; ordinary activity only delays idle; new captured L1 re-arms', async () => {
   const ctx = await tempRepo({ idleMinutes: 10, cooldownMinutes: 60, maxCyclesPerDay: 4, autoDream: true })
   try {
     const base = 1_000_000_000_000
@@ -298,23 +300,38 @@ test('scheduler: idle threshold, one auto cycle per idle period, fresh activity 
     assertEqual(r.reason, 'idle-period-used')
     assertEqual(calls.length, 1)
 
-    // A new activity pushes the clock out; after the new idle window another
-    // auto cycle is allowed.
+    // Ordinary activity pushes the idle clock out again, but it does NOT
+    // re-arm an idle period that already ran a cycle: once idle again the
+    // scheduler still reports idle-period-used (A6 / ADR-003).
     await scheduler.noteActivity({ at: base + 700_000, kind: 'turn', sessionId: 's1' })
     r = await scheduler.tick(base + 1_299_999)
     assertEqual(r.reason, 'not-idle')
     r = await scheduler.tick(base + 1_300_000)
+    assertEqual(r.ran, false)
+    assertEqual(r.reason, 'idle-period-used')
+    assertEqual(calls.length, 1)
+
+    // A NEW captured L1 (a detail created after the previous cycle) is the
+    // automatic re-arm signal. The fake cycle never advanced the cursor, so
+    // old material alone still does not count as fresh.
+    await addDetail(ctx.repo, { content: 'User now prefers SQLite for the search index too.', sessionId: 's1', now: base + 1_400_000 })
+    await scheduler.noteActivity({ at: base + 1_400_000, kind: 'turn', sessionId: 's1' })
+    r = await scheduler.tick(base + 1_999_999)
+    assertEqual(r.reason, 'not-idle')
+    r = await scheduler.tick(base + 2_000_000)
     assertEqual(r.ran, true)
     assertEqual(r.reason, 'completed')
     assertEqual(calls.length, 2)
 
     // status reflects the same gates honestly.
-    const st = await scheduler.status(base + 1_300_001)
+    const st = await scheduler.status(base + 2_000_001)
     assertEqual(st.reason, 'idle-period-used')
     assertEqual(st.idle, true)
     assertEqual(st.cyclesToday, 0)
     assertEqual(st.autoDream, true)
-    assertEqual(st.unprocessedDetails, 1)
+    assertEqual(st.unprocessedDetails, 2)
+    assertEqual(st.freshIdleSignal, false)
+    assertEqual(st.freshDetailIds.length, 0)
   } finally {
     await ctx.dispose()
   }
@@ -343,11 +360,27 @@ test('scheduler: local agent, shared lease, active job, lock and autoDream gates
     assertEqual(r.reason, 'active-leases')
     ctx.repo.coordination.releaseLease(lease.id)
 
-    // queued/running jobs in coordination.db
-    const job = await enqueueJob(ctx.repo, { stage: 'integrate', trigger: 'manual', now: base })
+    // A queued job is pending work, not a blocker: the gate stays ready and
+    // does not report active-jobs (tick() would let runCycle claim it).
+    const queued = await enqueueJob(ctx.repo, { stage: 'integrate', trigger: 'manual', now: base })
+    let st = await scheduler.status(base + 600_000)
+    assertEqual(st.reason, 'ready', 'a queued job must not block auto scheduling')
+    assertEqual(st.activeJobs, 0)
+    assertEqual(st.queuedJobs, 1)
+    ctx.repo.coordination.updateJob(queued.id, { status: 'skipped', updatedAt: base })
+
+    // Only a LIVE running job blocks the auto gate. (The fake runCycle below
+    // does not claim jobs, so this row is marked skipped before continuing.)
+    const running = await enqueueJob(ctx.repo, { stage: 'integrate', trigger: 'manual', now: base })
+    ctx.repo.coordination.updateJob(running.id, {
+      status: 'running', workerId: `dream-runner:${process.pid}:live-worker`,
+      leaseUntil: base + 24 * 3600_000, attempts: 1, updatedAt: base,
+    })
     r = await scheduler.tick(base + 600_000)
+    assertEqual(r.ran, false)
     assertEqual(r.reason, 'active-jobs')
-    ctx.repo.coordination.updateJob(job.id, { status: 'skipped', updatedAt: base })
+    assertEqual(calls.length, 0)
+    ctx.repo.coordination.updateJob(running.id, { status: 'skipped', updatedAt: base })
 
     // dream lock held by another worker
     acquireDreamLock({ root: ctx.root, holder: 'other-worker', ttlMs: 24 * 3600_000, now: base })
