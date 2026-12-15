@@ -151,9 +151,9 @@
 | **B0 冻结与基线**（部分完成） | 原计划状态、本计划、防复发策略、验收矩阵、入口对账红基线（11 条）已落地；**停自动写入前冷备份/是否暂停 live 自动路径待用户确认**；失败复现骨架随各任务补出；README 口径在 U3 统一。 | 不再宣称 v3.0.0 完成；所有 F/A 有对应任务；验收矩阵基线建立；入口对账红基线记录在案；测试基线 322/322 记录在案。 |
 | **B1 M1 存储与迁移**（已完成，待 B6 独立验收） | S1–S4 全部实现并提交 `9954b92`；新增 24 条回归（含复核后补的 profile 旧 active key supersede、retention 读重试）。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿（346/346）；独立 `verify-b1` 未发现 P0/P1 阻断；历史 P2/P3 备注见 §9。 |
 | **B2 M2/M5 隐私与注入**（已完成，待 B6 独立验收） | P1、P2、P3、P4、R1、R2、U1 实现并提交 `2b4312c`、`5cc39a1`；独立 `verify-b2` 的 6 组发现由 `634caa5` 修复；新增隐私/注入/入口/post-verify 回归 36 条（382/382）。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；`/remember` 命令+面板入口；`audit:wiring` 11→3（余 U2）。 |
-| **B3 M3 证据与复核**（已完成，待独立验收） | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。已提交 `318e78b`（E1–E3）、`5ba7aa9`（E4–E6）；`verify-b3a`/`verify-b3b` 正在独立复核。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
+| **B3 M3 证据与复核**（已完成，待 B6 live/最终验收） | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。已提交 `318e78b`（E1–E3）、`5ba7aa9`（E4–E6）；独立 `verify-b3a`/`verify-b3b` 发现的问题由 `3f6ef70`、`ff3b973` 修复并加 9+19 条回归；`verify-final` 正在做最终入口验收。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
 | **B4 M4 捕获与调度**（已完成，待 B6 独立验收） | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。已提交 `d0c71ca`（C1–C3）、`800a0b5`（C4）、`f35764e`（verify-b4 P3）；`verify-b4` 核心 CONFIRMED，C2 operator 入口由 B5 补齐。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
-| **B5 M6 入口/UI/文档**（U1/U2/operator 已完成；U3 收尾） | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。已提交 `0e591a7`（U2）、`771e38d`（operator entries：backfill/validate/pin + diagnostics）；`audit:wiring` 0；U3 文档同步进行中。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
+| **B5 M6 入口/UI/文档**（已完成，待 B6 真机视觉） | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。已提交 `0e591a7`（U2）、`771e38d`（operator entries：backfill/validate/pin + diagnostics）、`1969aed`（U3 文档）；`audit:wiring` 0。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
 | **B6 M0/M7 验收** | V1 回归矩阵收口 → V2 live smoke → V3 eval → V4 发布演练；失败则回到对应批次。 | G0–G5 全部满足；`docs/v3/eval-baseline.md` 与 M0 结果落盘；迁移/恢复/回滚演练通过；再决定是否发布 v3.0.0。 |
 
 关键路径：**S1/S2 → E1/E2/E3 → E5/C1 → C2 → V2/V3**。B1 与 B2 的 P1 可并行；B3 的证据谓词会影响 C2、E5、E6，应先把 E1 spec 冻结再写其余实现。
@@ -281,16 +281,16 @@
 - **E5 pending barrier + cursor**：任一 stage `awaiting_review` 在所有 autoMode 停止后续 stage（统一 barrier），review `baseRevision` 保持 current、accept 可用、下游不会把混合批次弄 stale。review artifact 保存 `inputIds` + `opInputs`（按 stage derivedFrom 映射）；cursor 只推进不被 pending ops 引用的 inputs，pending inputs 留待处理；material/runStage 不再重提 held inputs；accept 在成功后标记 accepted inputs 已处理，非 stale reject 标记 pending inputs，stale reject 保留 inputs 以便下一轮重提；partial accept 仅标记已接受。自动门在存在任何未决 pending review（含 stale）且其有可接受 op 时优先返回 `pending-review`（先于 no-new-input/material），un-acceptable review 不冻结自动运行；`status()` 暴露 `pendingReviewCount/actionablePending`。
 - **E6 feedback 级联**：`useless/expired/corrected` 使目标降级并沿 derivedFrom 反向依赖闭包把 active 下游（key→L3→L4 传递）标 `contested` + `needsReview` + `cascadeRootId/Layer/Depth` 审计，写入 feedback L1 的 `cascadedIds/cascade`；不删记录、不影响无关 sibling、protected 仍为安全降级；`useful` 只写 verifiedAt/lastValidatedAt，不级联不复活。注入/L4 证据自然排除 contested。
 
-新增/更新回归：`tests/v3-evidence-adversarial.test.mjs`（13）、`tests/v3-review-protection.test.mjs`（14），以及 v3-dream-core/runner/e2e/capture/lifecycle/migration/bridge/ui/retrieval/b2-followup 等预期更新；HEAD 全量 **411/411**（105 v2 + 306 v3 统计口径以 tests README 为准）。`audit:wiring` 仍余 3 条 U2（B5 处理）。
+新增/更新回归：`tests/v3-evidence-adversarial.test.mjs`（13）、`tests/v3-review-protection.test.mjs`（14）、`v3-b3a-followup.test.mjs`（9）、`v3-b3b-followup.test.mjs`（19），以及 v3-dream-core/runner/e2e/capture/lifecycle/migration/bridge/ui/retrieval/b2-followup 等预期更新；最终全量 **490/490**（109 v2 + 381 v3）。`audit:wiring` 0。
 
 已记录设计取舍/待复核：
 
 - 旧 live captured primary 无 grounding marker 仍被 validator 接受（仅无法从新 capture 路径产生无 marker primary）；新路径严格逐字。
 - stored context 不一致在 validateStore 仅 warning，不报 error（旧/手写 fixture 可验证），但所有激活/L4 判定使用重算派生 context，不能靠伪造 stored context 激活。
-- operator validation 目前仅有程序化 helper（`recordCapabilityValidation`），命令/UI 入口未加（不暴露为模型工具）。
+- operator validation 已提供 `/memory validate` + bridge `capabilities.validate` + L4 详情二次确认 UI（`771e38d`）；程序化 helper 仍是最底层实现，不暴露为模型工具。
 - B3-B 的 pending barrier 使 balanced 在混合批次不再自动跑后续 stage（预期变化）；conservative 模式下低置信 create 仍可能以 review 形式出现，接受后只落 candidate，不 active。
 - B3-A 的 feedback 级联在 B3-B 扩展为完整传递闭包与审计；`useful` 不自动升级。
-- 真实 DSH live smoke 与真实模型 eval 未跑；`verify-b3a`/`verify-b3b` 结果待修并回填本节。
+- `verify-b3a`/`verify-b3b` 的 P1/P2 findings 已由 `3f6ef70`/`ff3b973` 修复，新增回归；真实 DSH live smoke 与真实模型 eval 仍未跑（B6，需用户批准）。
 
 ### B4 — 捕获与调度恢复（2026-12-15，提交 `d0c71ca`、`800a0b5`、`f35764e`）
 
@@ -303,11 +303,11 @@
 
 回归：`tests/v3-capture-recovery.test.mjs`（19 条含并发/空结果/重试/catch-up/health）、`tests/v3-scheduler-recovery.test.mjs`（9 条）、v3-capture/dream-runner/dsh-events 更新。独立 `verify-b4` 在干净 worktree 复核：C1 跨进程并发 10/10 一次写入、C2 重试/预算/抑制/跨进程、C3 101 会话/分页/重启、C4 真实子进程 SIGKILL 后一 tick 恢复/lease/再武装均 CONFIRMED；发现的 P3（空结果抢占 ledger、瞬时读错误游标、fresh 被空 cycle 消耗）与 doctor 可见性已在 `f35764e` 修复。仍记录：retry job 未加 worker lease（可能重复模型调用但只一个 commit）；restore 等 B1 遗留不变。
 
-### B5 — 入口/UI/文档（2026-12-15，提交 `0e591a7`、`771e38d`；U3 进行中）
+### B5 — 入口/UI/文档（2026-12-15，提交 `0e591a7`、`771e38d`、`1969aed`）
 
 - **U2 复核用量/旧值/pin 注入卡**：复核页与 `/dream review` 改为从 `artifact.job`/`artifact.validation` 读取 usage/model/provider（不再读生产不存在的 `patch.usage`/`patch.model`），显示真实 in/out/total、缺失时诚实 `—`；pending update 展示旧→新字段 diff；injection card 显示实际 pinned snapshot/revision/scope 或明确“未 pin”，不把 latest 当 pinned；`/memory status` 同步；`src/review-view.js` 共享解析/格式化；`audit:wiring` 11→3→0。
 - **B5 operator 入口**：`/memory backfill-captures [--confirm] [--limit N] [--id ...]`（dry-run 列表 + 显式确认，bridge `captures.backfill`，设置页预览→确认 UI）；`/memory validate <capabilityId> <l3Id> <success|failure> [--note]`（调用 operator-only `recordCapabilityValidation`，bridge `capabilities.validate` + L4 详情 arm→confirm UI；不是模型工具）；`/memory pin <id>` / `/memory unpin <id>`（仅 active L2–L4，operator helper，命令入口；无 UI）；证据诊断 `buildEvidenceDiagnostics` 改用真实激活谓词/派生 context/operator validation/真实 `selectStageInputs`，client 证据门槛卡显示“满足证据的 active L3/总 L3、派生情境、operator 验证”等诚实计数。
-- **U3 文档**：README/BUILD-CONTRACT/spec-freeze/ADR/EVALUATION/M0/UI/MIGRATION 正在做最终同步；`tests/README` 与验收矩阵由 lead 更新。
+- **U3 文档**：README/BUILD-CONTRACT/spec-freeze/ADR-001/002/003/EVALUATION/M0/UI/MIGRATION 已按 `f35764e` 代码基线最终同步（490/490、audit 0、B6/live/eval 未做、v3.0.0 未发布）；`tests/README` 与验收矩阵由 lead 更新。
 
 当前全量回归 **490/490**（109 v2 + 381 v3），`audit:wiring` 0，`git diff --check` 干净。
 
