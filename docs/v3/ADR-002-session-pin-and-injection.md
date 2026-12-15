@@ -1,6 +1,6 @@
 # ADR-002 — 会话固定注入修订与 12 KiB 软配额预算
 
-- 状态：已采纳（v3.0.0）
+- 状态：已采纳（v3；v3.0.0 尚未发布）
 - 日期：2026-12-15
 - 相关计划：§4.4、§4.4.1、§8.1
 
@@ -20,15 +20,25 @@
 2. **分层选择**：L4 active 原则/流程 → L2 画像与关键事实（pin、importance、
    profile、userAccepted、recent 优先）→ 当前 scope 的 L3 active 经验。L1 默认注入
    0 B，用 `recall_memory` / `get_memory` 按需取。
-3. **会话固定修订**：某 session 第一次组装注入时 pin 当前修订；运行中的注入块
-   不因后台梦境完成而变化；下一个会话或显式 `/memory refresh` 才换。
-   pin 是进程内状态（宿主重启后按当前修订重建）；pin 只控制“注入哪份快照”，
-   不冻结检索：`recall_memory` / `get_memory` 始终读最新已提交修订并返回 revision
-   与 pin 的关系（`newerThanPin`），防止本会话刚写入后查不到。
-4. **快照缓存**：`systemPrompt.context` 的 `text()` 是同步回调；插件在提交后异步
-   重算当前修订的注入快照并放入内存缓存，`text()` 只返回缓存（并记录该会话的 pin
-   修订）。缓存失效以修订号 + manifest 摘要为准，不信任仅 mtime。
-5. **预算口径**：字节为 UTF-8；token 用 CJK-aware 估算（中日韩约 0.7 token/字，
+3. **会话固定修订**：某 session 第一次组装注入时 pin 当前修订（B2 真实路径）；运行中的
+   注入块不因后台梦境等普通提交而变化；下一个会话或显式 `/memory refresh` 才换。
+   `getSnapshot(sessionId)` 只读该会话自己的快照缓存，**从不回退到 `latest` 或其他会话**；
+   冷启动尚无缓存时本次 `text()` 返回 `''` 并触发异步刷新，下一次组装使用缓存文本。
+   pin 是进程内状态（宿主重启后按当前修订重建）；pin 只控制“注入哪份快照”，不冻结
+   检索：`recall_memory` / `get_memory` 始终读最新已提交修订并返回 revision 与 pin 的
+   关系（`newerThanPin`），防止本会话刚写入后查不到。
+4. **快照缓存与作用域**：`systemPrompt.context` 的 `text()` 是同步回调；插件在提交后异
+   步重算当前修订的注入快照并放入内存缓存，`text()` 只返回缓存（并记录该会话的 pin
+   修订）。缓存失效以修订号 + manifest 摘要为准，不信任仅 mtime；会话缓存另带 scope 签
+   名。首次组装按当前 cwd/workspace/project 计算作用域；cwd 迟到或同一会话切换
+   workspace 时，适配器发现 scope 变化即在同一 pin 修订下重算并触发刷新，旧 scope 文本
+   不再返回，无需手动 refresh。`/memory refresh` 与 bridge `refresh` 都透传当前 scope。
+5. **隐私写入是 pin 的显式例外（B2）**：forget/purge/带隐私保护的 rollback 在提交事务
+   内原子写入新的 `privacy_epoch`。插件/适配器每次注入前读取该 epoch（可发现其他进程的
+   写入）；epoch 变化即丢弃本会话与 latest 快照、清 pin、跳过刷新冷却并以当前（干净）
+   修订 forceRepin，本次返回 `''`，下一次返回干净快照。普通提交不改变 epoch，也不破坏
+   pin。
+6. **预算口径**：字节为 UTF-8；token 用 CJK-aware 估算（中日韩约 0.7 token/字，
    其他 4 字符/token）；同时报告 DSH 的 `text.length/4` 粗估供对照，不拿它做中文
    预算决策。满预算约 ≤3.0k tokens（插件估算）。
 
@@ -38,3 +48,5 @@
 - 跨会话写入的可见性从“立即”变为“下一会话 / 显式 refresh”，换取稳定的前缀缓存
   与可复现回答；这是明确接受的设计取舍。
 - 每会话注入量不随轮数增长；token 增长近似为 0，缓存失效主要发生在修订切换。
+- 冷启动首次注入会先返回空文本（异步刷新后下一次组装生效）；隐私写入会主动打断
+  pin 以换取遗忘/擦除的即时生效，这是比前缀缓存更高的优先级。

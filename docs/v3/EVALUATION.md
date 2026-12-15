@@ -44,9 +44,30 @@
 | `reviews.pending/accepted/rejected/stale/partial` | 复核状态分布 | 复核队列不被普通自动变更刷屏 |
 
 **自动常规路径的验收**：`balanced` 下「成功压缩 → capture-extract → idle dream →
-validator 通过的低风险 L2/L3 → 新修订」全程 0 个用户 accept；只有无迁移验证的 L4、
-受保护冲突、低置信/未解冲突、隐私硬擦除进入人工流程。集成测试
-`tests/v3-e2e.test.mjs` 固定了这条零确认路径（假 LLM + 模拟时钟）。
+validator 通过的低风险 L2/L3 → 新修订」全程 0 个用户 accept；只有证据不足/单情境的
+L4、受保护冲突、低置信/未解冲突、隐私硬擦除进入人工流程。集成测试
+`tests/v3-e2e.test.mjs` 固定了这条零确认路径（假 LLM + 模拟时钟；B3-A 后为无证据不足
+项的正例）。
+
+### 3.1 证据门禁口径（2026-12-15 B3-A，评测必须按此判定）
+
+- **统一激活谓词**：只沿 live active 紧邻下层计数；只算 live、未抑制、primary、非
+  untrusted 且**实质支撑**目标的 L1（规范化包含，或无停用词 meaningful units ≥2 且覆盖
+  陈述 units ≥50%）。checkpoint、失效/未激活下层、弱词面重合、untrusted 均不计；
+  `evidenceFor` 仅用于展示，不作激活依据。
+- **L2 / L3 / L4 门槛**：L2 自动 active 需至少一条 primary 支撑 L1；L3 需
+  ≥`minL2Sources` 条 live active L2 且 ≥2 个 primary 来源族；L4 自动 active 仅当全部
+  derived L3 live active+primary-rooted 且来自 ≥2 个插件派生情境，或带一条 operator
+  签发的成功验证。模型 `validations` 被 patch schema 拒绝；模型 `context` 被忽略。
+- **判分输入**：captured primary 的 `content` 必须是 shadowed 消息的逐字连续原文
+  （≥6 规范化字符）且 `quote` 覆盖；模型改写/摘要按 checkpoint 计（不得算作 primary
+  证据）。legacy captured primary（无 grounding 标记）按祖父条款。
+- **人工通道**：单情境但结构合格的 L4 可由 `userAccept` 激活并写 `userAccepted`；
+  `userAccept` 不得绕过 L3/L4 结构证据门槛。operator 验证入口目前仅为
+  `recordCapabilityValidation` helper（无命令/工具/面板）。
+- **自动常规路径**：balanced 下无证据不足项的 L2/L3 仍应零确认；`useful` feedback 不
+  自动激活；`useless`/`expired`/`corrected` 使目标降级并级联其 active L3/L4 为
+  contested。
 
 ## 4. 模型行为评测（opt-in，须用户选模型）
 
@@ -59,16 +80,23 @@ validator 通过的低风险 L2/L3 → 新修订」全程 0 个用户 accept；�
 - **提炼**：L2 命题被引用证据支持的比例（人工/独立 judge + 确定性 n-gram 支撑打底）；
   重复项合并正确率；关键锚点（路径/命令/版本/数字/URL/哈希）保留率。
 - **泛化**：L3 候选被 judge 认为“有情境、有结果、可复用”的比例；L4 跨情境支持是否
-  真实、无证据虚构率（必须为 0 方能 active）。
+  真实——情境须来自插件派生的证据上下文（模型 `context`/`validations` 不计），无证据
+  虚构率必须为 0。
 - **检索行为**：过期/冲突事实误入率；每次 dream 的 token/时延/失败率/人工接受率。
 - **泛化门禁**：所有 active 对象 100% 通过代码 validator；未支持论断不得 active；
-  评测集上检索命中不差于 v2.22，错误/过期进入上下文更低；具体数值待 Phase 0 基线
-  确认后写入本节（不凭空拍门槛）。
+  模型填写的 `validations` 一律拒绝；captured primary 必须逐字 grounding；评测集上
+  检索命中不差于 v2.22，错误/过期进入上下文更低；具体数值待 Phase 0 基线确认后写入
+  本节（不凭空拍门槛）。
 
-## 5. 首版状态（诚实记录）
+## 5. 首版与整改轮状态（诚实记录）
 
 - 离线检索/负担脚本已就绪；**真实模型 eval 尚未运行**（需用户选择模型并承担费用，
   符合“功能涉及模型选择或费用时必须由用户选择”的约束）。
-- 假 LLM 全流程与 109 条 v2 兼容测试已通过；`docs/v3/M0-runtime-verification.md`
-  记录了未在真实宿主上验证的项（真实 `/compact` 时序、tokenMeter 精确用量、双进程
-  live smoke）。在真实库上运行一次 live smoke 后，把结果补到该文档与本节。
+- 截至 2026-12-15 HEAD `318e78b`：整改轮 B1（`9954b92`）、B2（`2b4312c`、`5cc39a1`、
+  `634caa5`）、B3-A（`318e78b`）已提交；`npm test` **395/395** 通过（109 条 v2 兼容 +
+  286 条 v3，假时钟 + 假 LLM，**不是 live 验收**）；`npm run audit:wiring` 仍有 **3**
+  条 U2（复核 usage/model 读取与 fixture 形状）。B3 其余证据/复核项、B4 捕获/调度与
+  真实宿主 live smoke 尚未完成；**v3.0.0 未发布**。
+- `docs/v3/M0-runtime-verification.md` 记录了未在真实宿主上验证的项（真实 `/compact`
+  时序、tokenMeter 精确用量、双进程 live smoke）。在真实库上运行 live smoke 与真实
+  模型 eval 后，把结果补到该文档与本节；不得以单元/集成测试替代 live 记录。

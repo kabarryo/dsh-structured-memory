@@ -1,6 +1,6 @@
 # ADR-001 — 修订代（generation）+ `node:sqlite` 协调面
 
-- 状态：已采纳（v3.0.0）
+- 状态：已采纳（v3；v3.0.0 尚未发布）
 - 日期：2026-12-15
 - 相关计划：§4.1、§4.2、§8.1
 
@@ -18,7 +18,9 @@ v2 用“一个可变 JSON 文件 + 旁路 SQLite 索引 + 进程内 promise 锁
 2. **真相只在协调面**：`coordination.db`（`node:sqlite`，WAL +
    `synchronous=FULL` + `busy_timeout=10s`）保存 `current_revision` /
    `current_generation`、一次性令牌账本、压缩捕获游标、活动/租约、梦境作业/周期/用量。
-   不维护第二份文件指针镜像，也不扫描目录猜 current。
+   不维护第二份文件指针镜像，也不扫描目录猜 current。令牌账本只存从公开文本派生的
+   hash、seq/turn 与分类，不落消息原文或命中短语（B2）；`privacy_epoch` 也存于协调面
+   meta，随隐私提交在同一事务写入（B2）。
 3. **提交协议**（`src/store/repository.js`）：
    - 事务外：读当前代 → 克隆 → 调用方 mutate → 全量 `validateStore` →
      写 staging（同父目录）并 fsync 所有文件、目录与 manifest 校验和；
@@ -28,6 +30,9 @@ v2 用“一个可变 JSON 文件 + 旁路 SQLite 索引 + 进程内 promise 锁
      以独占 rename 发布（已存在但未被 DB 指向的目录先移入 `quarantine/`）→
      `UPDATE current_revision/current_generation` → `COMMIT`；
    - 模型调用永远不在写事务内。
+   - 同一进程内，`Repository` 写锁把 read→stage→SQLite 事务→prune/backup/heal 串行化，
+     临界区不再 `await`（B1）；跨进程仍由 `BEGIN IMMEDIATE` + CAS 串行化。heal 在仓库锁内
+     重读 current，只清孤儿/死 writer 的 staging，不隔离活代。
 4. **崩溃窗口**：发布后、COMMIT 前崩溃 → DB 仍指旧代，新代是孤儿，令牌未消费，
    重启 `cleanupOrphans` 将其移入 quarantine；COMMIT 后崩溃 → 新代完整落盘且
    令牌已消费。读路径只信任 DB 指针。
@@ -39,9 +44,17 @@ v2 用“一个可变 JSON 文件 + 旁路 SQLite 索引 + 进程内 promise 锁
    `engines.node` 相应上调。
 7. **索引按修订号派生**：`index/<rev>.sqlite` 可随时重建；查询先读 DB 指针，打开
    对应索引，校验 revision/schema/digest，不匹配则同步重建后再查。
-8. **备份/恢复一体**：备份用 SQLite `VACUUM INTO` 取得 WAL 下的一致性 db 快照，
-   连同 `generations/` 一起保存；恢复后重建索引。导出包（format 2）不含指针、
-   活动记录、令牌账本。
+8. **备份/恢复一体（B1 强化）**：备份在 `BEGIN IMMEDIATE` 内用只读第二连接 `VACUUM INTO`
+   取得 WAL 一致 db 快照，连同编号 `generations/` 复制到临时目录，校验后原子 rename 为
+   唯一备份目录；`backup.json` 取自备份 DB 并与代 manifest/checksum 交叉校验。恢复先完整
+   校验备份（DB、meta、所有 generation manifest/checksum），在 sibling staging 组装并校
+   验后 rename 交换；坏备份在改库前被拒，失败保留原 root。启动备份失败进入
+   `runtime.health.backup`/doctor，不静默。导出包（format 2）不含指针、活动记录、令牌
+   账本。
+9. **迁移元数据原子**：v2 迁移的 `v2_migration` / `v2_fingerprint` 与首代在同一事务提交；
+   manifest 记录 v2 文件 `fileHashes`，meta 缺失时可从 manifest 修复；metadata-only 重新
+   导入生成确定性 variant（原记录/原 ID 保留、幂等），profile 文本变化时旧 active key 被
+   supersede/归档；提交前重读 v2 原始字节校验 fingerprint（`checkV2Dirty` 只读）。
 
 ## 后果
 

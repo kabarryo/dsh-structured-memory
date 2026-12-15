@@ -32,14 +32,15 @@
 | `sessionPersistence` 的 `list()/open(id,'read')` 形状 | **源码已核实** | §5.2 |
 | `systemPrompt.context` 同步 `text(context)` 语义、session id 可得、disposer | **源码已核实** | §6 |
 | 适配器行为（不阻塞、失败不捕获、幂等、lease、pin、catch-up） | **契约测试 20/20 通过** | `tests/v3-dsh-events.test.mjs` |
+| B2 注入/入口/隐私真实路径回归（假宿主 + 真实 runtime/repository，非 live） | **通过**：`v3-runtime-injection` 10、`v3-remember-entry` 7、`v3-b2-followup` 10、`v3-privacy-loop` 7 | §7.3、§9.2 |
 | 适配器 → 真实 `captureCompaction` / 真实临时 repo 写入 checkpoint | **集成测试通过** | 同测试文件末尾 2 例 |
 | 真实 DSH 上 `/compact` 与压力压缩实跑观察事件顺序 | **未验证（需 live smoke）** | §9 |
 | 真实 tokenMeter 与 12 KiB 注入块精确 token 数对照 | **未验证（非本模块范围）** | §9 |
 | 真实宿主 loopback HTTP Origin/Host/auth 策略 | **未验证（bridge 范围）** | §9 |
 
 结论：**M0 的“源码层规格”已冻结并有证据；依赖实时宿主的 smoke 尚未执行，因此 M0 尚不能整体
-标为通过。** 适配器已按源码语义实现并测试；下一阶段在真实 0.3.0-rc.2 上执行 §9 的 live 清单
-即可闭环。
+标为通过。** 适配器已按源码语义实现并测试；B2 已补真实路径注入/入口/隐私回归（仍为假宿主 +
+临时 store，不是 live）。下一阶段在真实 0.3.0-rc.2 上执行 §9 的 live 清单即可闭环。
 
 ---
 
@@ -455,10 +456,14 @@ interface UserMessage extends MessageBase {
 - 该 user/message 在 step 中按 `surfaceOp:'append'` 追加（`dsh-agent-loop/src/agent.ts:445-450`），
   因此**它会改变 user/message 流**，但不是真实用户消息（source.kind 为 `runtime-context`）。
 - **对前缀缓存的关键**：同一修订下 `text()` 应返回相同字符串；后台 dream 完成改变了
-  `getSnapshot` 的最新内容时，一个已 pin 的会话不能跟着变。本适配器在 `registerSessionInjectionContext`
-  内按 sessionId 缓存快照并在首次使用时调用 `pins.pin(sessionId, revision)`（仅当
-  `pins.get(sessionId)` 为空且 revision > 0）；`text()` 随后返回该缓存文本。显式
-  `/memory refresh` 把 pin 更新到新 revision 后，下一次 assembly 才切到新文本。
+  `getSnapshot` 的最新内容时，一个已 pin 的会话不能跟着变。B2 后：`getSnapshot(sessionId)`
+  只读该会话自己的缓存、不回退 latest；冷启动无缓存时 `text()` 本次返回 `''` 并触发异步
+  `refreshSnapshot`，刷新完成后下一次 assembly 返回缓存；首次成功快照建立 pin（当前修订）。
+  首次组装按当前 cwd/workspace/project 计算 scope；cwd 迟到或切换 workspace 时在**同一 pin
+  修订**下重算并返回新 scope 快照（旧 scope 文本不再返回）。显式 `/memory refresh` 重新 pin
+  到当前修订并透传当前 scope；bridge `refresh` 同样。隐私写入（forget/purge/带隐私保护的
+  rollback）的 `privacy_epoch` 是唯一例外：epoch 变化会使本地/跨进程的 pin 与缓存全部失效，
+  强制按当前干净修订重建（本次 `''`）。
   该缓存与 `interpolate:false` 一起注册（memory 文本里的 `{{...}}` 不会被当变量展开）。
 - 注册的 `name` 为 `'dsh-structured-memory'`，`order` 为 130（沿用 v2 的
   `MEMORY_CONTEXT_ORDER = 130`，见本仓库 `legacy/v2.js:309,1920`；DSH 没有为 memory 保留的固定
@@ -551,18 +556,22 @@ buildCompactionRecord({sessionId, startEvent, summaryEvent, endEvent}) -> compac
   返回 `{dispose(), health()}`，`dispose()` 调用宿主返回的 disposer；若 `systemPrompt` 不存在
   则不抛错、`health().installed === false`。
 - `text(context)` 同步：取 `sessionIdOf(context) ?? context.session.id`；无 session → `''`。
-  优先读 `getSnapshot(sessionId)`（以及 `runtime.snapshotCache` 存在且 pin 对齐时）；
-  缓存命中且 pin 未变 → 直接返回缓存文本（不触碰存储/不改变前缀）。
-  首次使用且无 pin：用快照的 `revision` 调 `pins.pin(sessionId, revision)`（仅 >0）。
-  无快照/空文本/ pin 不一致 → 触发一次异步 `refreshSnapshot(sessionId, {forceRefresh:false,
-  pinRevision, context, reason})`，本次返回 `''`（若已有旧缓存则返回旧文本保持稳定），
-  刷新完成后下一次 assembly 返回新缓存文本。
-  若提供 `runtime`（plugin 传入），还会：
-  - 当 `runtime.snapshotCache` 缺少该 session 时触发一次 `refreshSnapshot`（首次使用）；
-  - 当 runtime 的 scope（`runtime.sessionContexts` / session cwd）相对缓存发生变化时触发刷新，
-    以采用按 scope 重新组装的同修订快照；
-  - pin 更新且 `getSnapshot` 已对齐新 revision 时立即采用新文本。
-  任何异常（getSnapshot/pins/refresh 抛错）都吞掉并记入 `health().errors`，始终返回字符串。
+- 缓存与 pin（B2）：先从 runtime/协调面读 `privacy_epoch`（`getPrivacyEpoch` /
+  `runtime.getPrivacyEpoch`，每轮重读，所以其他进程的 forget/purge 也可见）；epoch 变化 →
+  清本地快照/pin/冷却，`forceRepin:true` 异步刷新并返回 `''`，不采用任何旧快照。正常路径
+  优先采用与 pin 对齐且 scope 未变的 runtime 会话缓存；`getSnapshot(sessionId)` 只返回该
+  会话自己的缓存（不回退 latest）。无缓存/无 pin → 本次返回 `''` 并异步
+  `refreshSnapshot(sessionId, {forceRefresh:false, pinRevision, context})`；刷新完成且 pin
+  未移动后，下一次 assembly 返回缓存文本。普通提交不改变 epoch/pin，缓存文本保持字节稳定。
+- scope：`runtimeScopeSignature` 合并 `runtime.sessionContexts` 与宿主当前
+  `context.session.header.cwd`（宿主 cwd 优先）；首次组装按当前 cwd/workspace/project 计算；
+  cwd 迟到或会话切换 workspace 使 scope 签名变化时，旧 scope 文本立即不再返回，并在**同一
+  pin 修订**下触发 `scope-change` 刷新（无冷却），下一次 assembly 使用新快照，无需手动
+  `/memory refresh`。
+- `/memory refresh` → `runtime.refreshSession(sessionId, scopeCtx)`：pin 当前修订、保留当前
+  scope、重建快照；下一次 assembly 采用新快照。`type:user/message` 不改变 scope。
+- 任何异常（epoch/getSnapshot/pins/refresh 抛错）都吞掉并记入 `health().errors`，始终返回
+  字符串。
 
 ### 7.4 `startupCatchUp`
 
@@ -596,8 +605,9 @@ buildCompactionRecord({sessionId, startEvent, summaryEvent, endEvent}) -> compac
    配对必须用 `readSession` 的完整事件。`listSessions` 的 id 在 `record.header.id`。
 9. **`ctx.get(name)` 可返回 `undefined`**（服务未激活），调用方不得假定可用；缺失时 catch-up
    必须标 unavailable。
-10. **session pin 只在首次使用且无 pin 时建立**；同一修订内 `text()` 必须字节稳定；
-    显式 refresh 更新 pin 后才切换。`interpolate:false` 防止 memory 文本的 `{{}}` 被展开。
+10. **session pin 在首次成功快照时建立**；同一修订内 `text()` 必须字节稳定；普通提交不换
+    pin，显式 refresh 或隐私 epoch 例外才重建。`getSnapshot(sessionId)` 不得回退 latest；
+    冷启动首轮可为 `''`。`interpolate:false` 防止 memory 文本的 `{{}}` 被展开。
 
 ---
 
@@ -641,6 +651,13 @@ buildCompactionRecord({sessionId, startEvent, summaryEvent, endEvent}) -> compac
 - `startupCatchUp` 参数透传（含 `onCompaction`）、缺服务 `unavailable:true`、catchUp 抛错封装；
 - `dispose` 移除全部 7 个监听器、释放 lease、幂等。
 
+B2 真实路径回归（假宿主 + 真实 `applyV3`/repository，非 live）：`tests/v3-runtime-injection.test.mjs`
+（10）、`tests/v3-remember-entry.test.mjs`（7）、`tests/v3-b2-followup.test.mjs`（10）、
+`tests/v3-privacy-loop.test.mjs`（7）覆盖：冷启动不回退旧 revision、外部提交后新会话 pin
+当前修订、cwd/workspace/project 首轮作用域、refresh 透传 scope、普通提交 pin 稳定、隐私
+epoch 本地/第二 runtime 缓存失效、`/remember` 与面板「记住此条」、共享根不 over-hide /
+隐藏 children 不泄漏、cwd 迟到/切换重算 scope、rollback 保留隐私保护并 bump epoch。
+
 ### 9.3 仍需真实 DSH 0.3.0-rc.2 宿主的 M0 项目（未完成，不得假定通过）
 
 1. **真实 `/compact` 与压力压缩各触发一次**：确认根级 `ctx.on('session/event')` 实际收到
@@ -676,6 +693,20 @@ buildCompactionRecord({sessionId, startEvent, summaryEvent, endEvent}) -> compac
 - **M0 完成度**：**源码核实 + 契约/集成测试完成；live smoke 未完成**。在真实 0.3.0-rc.2 上完成
   §9.3 的第 1、2、5 项（以及后续 bridge 的 7）之前，不应把 M0 标记为整体通过；doctor 的
   `catchup-unavailable` 只覆盖“服务缺失”这一确定情况。
+
+### 9.5 整改轮状态（2026-12-15，HEAD `318e78b`）
+
+- 已提交：B1 存储/备份/迁移（`9954b92`）；B2 隐私/注入/入口（`2b4312c`、`5cc39a1`、
+  `634caa5`）；B3-A 统一激活谓词、primary 逐字 grounding、operator 验证/派生 context 与
+  最小反馈级联（`318e78b`）。
+- 全量 `npm test`：**395/395** 通过（109 条 v2 兼容 + 286 条 v3；假时钟 + 假 LLM + 临时
+  store/假宿主，**不构成 live smoke**）。
+- `npm run audit:wiring` 仍余 **3** 条 U2（复核读取 `patch.model`/`patch.usage` 与 fixture
+  形状），尚未归零。
+- §9.3 的 live 项（真实 `/compact`/压力压缩、tokenMeter、sessionQuery、双进程、loopback）
+  **状态未变，仍未验证**；真实模型 eval 未运行；**v3.0.0 未发布**。逐项进度与验收见
+  [`docs/plans/2026-12-15-v3-audit-remediation.md`](../plans/2026-12-15-v3-audit-remediation.md)
+  与 [`docs/v3/acceptance-matrix.md`](acceptance-matrix.md)。
 
 ---
 

@@ -62,5 +62,7 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-runtime-injection.test.mjs` | 真实 `applyV3` + `systemPrompt.context` 路径：冷启动不落旧 revision、外部提交后新会话取当前修订并 pin、cwd/workspace/project 首轮作用域、refresh 透传 scope、late `setSessionScope`、普通提交 pin 稳定、隐私 epoch 失效本地/第二 runtime 缓存 |
 | `v3-remember-entry.test.mjs` | `/remember` 命令注册与直接写入；bridge remember 共享写入/剥离/scope 填入；工具 workspace/project scope 自动补 path 与无上下文报错；`"I can't remember this"` 等不签 token |
 | `v3-b2-followup.test.mjs` | B2 独立复核修复：token meta 不存 phrase；legacy token 文本短超时清理 + 重试标记；共享根不被 over-hide、隐藏 children 不泄漏；嵌入否定/“I can't remember” 不劫持强记住请求；宿主 cwd 迟到/切换重算 scope；rollback 保留 suppression/tombstone 并 bump privacy epoch |
+| `v3-evidence-adversarial.test.mjs` | B3-A 证据门控对抗：checkpoint/untrusted/单停用词/checkpoint+无关 primary 不能激活 L2；dead/superseded key 不投票 L3；model context 伪造不产生第二情境；model validation 拒绝、候选不可 promotion、generalize 门不可解锁；operator 证据验证；capture quote “好的”+编造 content 不 primary、逐字 grounding 才 primary；legacy primary 祖父条款 |
+| `v3-review-protection.test.mjs` | B3-B 保护与复核：模型 pin 拒绝、保护记录语义更新走 review、userAccept 持久化；低置信 inert candidate/不可接受错误；混合批次 barrier 与 review 保持 current；cursor 保留 pending 输入、accept/reject/partial/stale 处理；auto gate pending-review；feedback 传递级联与 unrelated sibling 不变 |
 
-合计 382 条（109 条 v2 兼容 + 273 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 411 条（109 条 v2 兼容 + 302 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

@@ -151,7 +151,7 @@
 | **B0 冻结与基线**（部分完成） | 原计划状态、本计划、防复发策略、验收矩阵、入口对账红基线（11 条）已落地；**停自动写入前冷备份/是否暂停 live 自动路径待用户确认**；失败复现骨架随各任务补出；README 口径在 U3 统一。 | 不再宣称 v3.0.0 完成；所有 F/A 有对应任务；验收矩阵基线建立；入口对账红基线记录在案；测试基线 322/322 记录在案。 |
 | **B1 M1 存储与迁移**（已完成，待 B6 独立验收） | S1–S4 全部实现并提交 `9954b92`；新增 24 条回归（含复核后补的 profile 旧 active key supersede、retention 读重试）。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿（346/346）；独立 `verify-b1` 未发现 P0/P1 阻断；历史 P2/P3 备注见 §9。 |
 | **B2 M2/M5 隐私与注入**（已完成，待 B6 独立验收） | P1、P2、P3、P4、R1、R2、U1 实现并提交 `2b4312c`、`5cc39a1`；独立 `verify-b2` 的 6 组发现由 `634caa5` 修复；新增隐私/注入/入口/post-verify 回归 36 条（382/382）。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；`/remember` 命令+面板入口；`audit:wiring` 11→3（余 U2）。 |
-| **B3 M3 证据与复核** | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
+| **B3 M3 证据与复核**（已完成，待独立验收） | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。已提交 `318e78b`（E1–E3）、`5ba7aa9`（E4–E6）；`verify-b3a`/`verify-b3b` 正在独立复核。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
 | **B4 M4 捕获与调度** | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
 | **B5 M6 入口/UI/文档** | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
 | **B6 M0/M7 验收** | V1 回归矩阵收口 → V2 live smoke → V3 eval → V4 发布演练；失败则回到对应批次。 | G0–G5 全部满足；`docs/v3/eval-baseline.md` 与 M0 结果落盘；迁移/恢复/回滚演练通过；再决定是否发布 v3.0.0。 |
@@ -269,6 +269,28 @@
 - `audit:wiring` 余 3 条属 U2（复核 usage 形状），B5 处理。
 - 冷启动无 cwd 时按当前修订 pin global-only 快照（计划原措辞“不 pin 占位快照”未采用）；cwd 一旦可知即同 pin 重算、无需手动 refresh。
 - 真实 DSH 桌面/Web 视觉与实时 `/remember`、注入渲染仍待 B6 live smoke。
+
+### B3 — 证据门控与复核（2026-12-15，提交 `318e78b`、`5ba7aa9`）
+
+已完成 E1–E6：
+
+- **E1 统一激活证据谓词**（`src/schema/invariants.js`）：`evidenceFor` 保留为展示/审计用；新增 `activationEvidenceForRecord`/`activationEvidence` 作为 L2/L3/L4 激活与 `validateStore` 的唯一谓词：L3 只沿 live `active` 的 L2 keys，L4 只沿 live active 且 primary-rooted 的 L3；only live、非 suppressed、primary 且非 untrusted 的 details 可投票；`statementSupport` 要求实质支撑（规范化包含，或 ≥2 个去停用词 meaningful units 且 statement 覆盖率 ≥50%），单个停用词/CJK bigram 不再过门；checkpoint-only、untrusted、checkpoint+unrelated primary 不激活；已被 superseded/expired/rejected/contested/tombstoned 的下层不再投票。L3 要求 derived keys 全 live active、`>= minL2Sources` 且来自 supporting primary evidence 的 primary source families ≥2。migration profile 的 `migrationAccepted`/`userAccepted` checkpoint key 仍可 active 但不计入 L3 主证据。
+- **E2 primary 逐字 grounding**：`compaction-capture.js` 的 primary 候选除 quote 命中 shadowed message 外，content 必须是匹配消息规范化文本的连续子串且被 quote 覆盖，规范化长度 ≥6（`MIN_VERBATIM_CHARS`）；否则降级 checkpoint 并记 `downgradedCandidates` 审计。新 capture primary 带 `grounding:{kind:'verbatim',quoteHash}`；`validateStore` 对带 marker 的 captured primary 复验，同时祖父条款接受无 marker 的旧 live primary（现有 10 条为模型摘要，本轮不改 live）。capture prompt 改为要求 content 逐字、quote 覆盖，摘要只能进非证据 checkpoint；模板版本 `v3.1-capture.2`。
+- **E3 L4 验证与情境身份**：模型 patch schema 删除 `validations`（create/update capability 不再可写；旧 artifact 中的 model validation 也不计数）；`context` 不再由模型自由填，`deriveExperienceContext` 由 supporting primary details 的 source families/scope 确定性派生；L4 自动 active 仅当 ≥2 个 live active、primary-rooted 的 derived L3 且 plugin-derived contextKey 有 ≥2 distinct；单情境 L4 进 review，`userAccept` 仅在结构 grounded 时可 active；operator-only `lifecycle.recordCapabilityValidation`（写 primary operator L1 + `{createdBy:'operator',evidenceDetailId,contextKey,outcome}`）可激活或降级，模型不能伪造；`hasCrossContextBasis`/generalize 选择/gate 使用同一谓词；`validateStore` 对 active L2/L3/L4 同样强制。`validateStore` 对 stored context 不一致只警告（决定一律重算派生 context）。
+- **E4 保护记录/接受规则**：`pin` 从模型 `create_key` 可写字段移除（带 pin 的模型 op 成为 per-op reject `pin-not-writable`，不影响同批其他 op）；operator pin 仍保留。`isProtectedRecord`（pin/userAccepted/trusted）在 update_key/update_experience/update_capability 强制：语义内容变更必须 review（`protected-update`），`userAccept` 可作为显式确认；accepted L3/L4/key 持久化 `userAccepted/acceptedBy/acceptedAt`（schema 校验，transfer import 清除）；非语义元数据/证据更新仍可自动。低置信 L3/L4 create 改为自动存为 inert candidate（`candidateReason: insufficient-evidence`，不产生 pending review 死路）；削证据的 update 为 per-op reject (`l3/l4-evidence-regression`)；低置信 transition 明确 `insufficient-evidence`；`acceptProposal` 返回 `insufficient-evidence`/`unacceptable-op-indexes` 而非 `nothing-acceptable`；review 记录 `acceptableOpIndexes`/`notAcceptableOpIndexes`，UI/`/dream review` 标注“可接受/证据不足不可激活/受保护记录”，accept 不可接受时明确报错。
+- **E5 pending barrier + cursor**：任一 stage `awaiting_review` 在所有 autoMode 停止后续 stage（统一 barrier），review `baseRevision` 保持 current、accept 可用、下游不会把混合批次弄 stale。review artifact 保存 `inputIds` + `opInputs`（按 stage derivedFrom 映射）；cursor 只推进不被 pending ops 引用的 inputs，pending inputs 留待处理；material/runStage 不再重提 held inputs；accept 在成功后标记 accepted inputs 已处理，非 stale reject 标记 pending inputs，stale reject 保留 inputs 以便下一轮重提；partial accept 仅标记已接受。自动门在存在任何未决 pending review（含 stale）且其有可接受 op 时优先返回 `pending-review`（先于 no-new-input/material），un-acceptable review 不冻结自动运行；`status()` 暴露 `pendingReviewCount/actionablePending`。
+- **E6 feedback 级联**：`useless/expired/corrected` 使目标降级并沿 derivedFrom 反向依赖闭包把 active 下游（key→L3→L4 传递）标 `contested` + `needsReview` + `cascadeRootId/Layer/Depth` 审计，写入 feedback L1 的 `cascadedIds/cascade`；不删记录、不影响无关 sibling、protected 仍为安全降级；`useful` 只写 verifiedAt/lastValidatedAt，不级联不复活。注入/L4 证据自然排除 contested。
+
+新增/更新回归：`tests/v3-evidence-adversarial.test.mjs`（13）、`tests/v3-review-protection.test.mjs`（14），以及 v3-dream-core/runner/e2e/capture/lifecycle/migration/bridge/ui/retrieval/b2-followup 等预期更新；HEAD 全量 **411/411**（105 v2 + 306 v3 统计口径以 tests README 为准）。`audit:wiring` 仍余 3 条 U2（B5 处理）。
+
+已记录设计取舍/待复核：
+
+- 旧 live captured primary 无 grounding marker 仍被 validator 接受（仅无法从新 capture 路径产生无 marker primary）；新路径严格逐字。
+- stored context 不一致在 validateStore 仅 warning，不报 error（旧/手写 fixture 可验证），但所有激活/L4 判定使用重算派生 context，不能靠伪造 stored context 激活。
+- operator validation 目前仅有程序化 helper（`recordCapabilityValidation`），命令/UI 入口未加（不暴露为模型工具）。
+- B3-B 的 pending barrier 使 balanced 在混合批次不再自动跑后续 stage（预期变化）；conservative 模式下低置信 create 仍可能以 review 形式出现，接受后只落 candidate，不 active。
+- B3-A 的 feedback 级联在 B3-B 扩展为完整传递闭包与审计；`useful` 不自动升级。
+- 真实 DSH live smoke 与真实模型 eval 未跑；`verify-b3a`/`verify-b3b` 结果待修并回填本节。
 
 ---
 

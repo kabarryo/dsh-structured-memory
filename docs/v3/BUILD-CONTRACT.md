@@ -6,6 +6,14 @@
 > primary L1 也可携带 `source.compactionId`（配合 summarySeq/shadowedSeqs/
 > summaryModel/verbatim:false）。suppression 在 capture 与 dream validators/runner
 > 两侧均已接入。
+>
+> **2026-12-15 整改同步（B1 `9954b92` / B2 `2b4312c`、`5cc39a1`、`634caa5` / B3-A `318e78b`）**：
+> 本文件仍是内部历史契约，最终以 `src/` 与 [`spec-freeze.md`](spec-freeze.md) 为准。已同步：
+> `forgetObject` 默认 `suppress`（`archive` 仅显式保留）；令牌账本不存消息/命中的短语，只存从
+> 剥离 `<private>` 后的公开文本派生的 hash 与 seq/turn/分类，旧 `tokens.messageText` 打开时清理；
+> `/remember` 与 UI「记住此条」直接写 primary L1；注入 pin 真实路径（不回退 latest、
+> 冷启动 `''`、cwd 重算 scope、隐私 epoch 失效）；统一激活证据谓词、primary 逐字 grounding、
+> operator-only `validations`/派生 context、最小反馈级联。B3-B（E4–E6）与 B4 尚未提交，本文未反映。
 
 This file pins the module interfaces the whole v3 implementation is built
 against. The implementation plan is
@@ -25,13 +33,15 @@ messaging the lead):
   `DETAIL_KINDS`, `KEY_KINDS`, `PROFILE_SECTIONS`, `SCOPE_LEVELS`,
   `TRUST_LEVELS`, `EVIDENCE_GRADES`, `VALIDATION_OUTCOMES`, `TRANSITIONS`,
   `newId`, `layerOfId`, `isLayerId`, `normalizeScope`, `scopeMatches`,
-  `validateRecord`, `isPrimaryDetail`, `computeContextKey`, `normalizeContext`,
-  `makeDetail`, `makeKey`, `makeExperience`, `makeCapability`, `err`
+  `validateRecord`, `isPrimaryDetail`, `checkVerbatimGrounding`, `MIN_VERBATIM_CHARS`,
+  `computeContextKey`, `normalizeContext`, `makeDetail`, `makeKey`, `makeExperience`,
+  `makeCapability`, `err`
 - `src/schema/invariants.js` — `emptyStore`, `allRecords`, `findRecord`,
   `getRecord`, `detailSourceFamily`, `rootDetailIds`, `evidenceFor`,
-  `computeExperienceSupport`, `computeExperienceConfidence`,
-  `checkCapabilityEvidence`, `computeCapabilityConfidence`, `validateStore`,
-  `assertValidStore`, `isAllowedDetailEdit`
+  `activationEvidenceForRecord`, `activationEvidence`, `deriveExperienceContext`,
+  `deriveContextFromDetails`, `checkOperatorValidation`, `computeExperienceSupport`,
+  `computeExperienceConfidence`, `checkCapabilityEvidence`, `computeCapabilityConfidence`,
+  `validateStore`, `assertValidStore`, `isAllowedDetailEdit`
 - `src/store/coordination.js` — `Coordination` class (open/close,
   `transaction`, `transactionAsync`, `getCurrent`, `setCurrent`,
   `getMeta`/`setMeta`, `issueToken`, `getToken`, `consumeToken`,
@@ -53,7 +63,8 @@ messaging the lead):
   `{revision, generation, manifest, store}`, `readRevision(rev)`,
   `listRevisions()`, `commit(mutate, options)` → `{revision, changed, noop,
   manifest, store}`, `rollback(targetRev, {reason})`,
-  `issueCaptureRequest({sessionId, messageText, messageSeq, turn, kind, ttlMs})`,
+  `issueCaptureRequest({sessionId, messageText?, messageSeq, turn, kind, ttlMs, quoteHashes?, meta?})`
+  （`messageText` 仅用于当场派生公开文本 hash，不落库；账本只存 hash/seq/turn + 分类）,
   `getCaptureRequest(id)`, `backup({label})`, `restoreBackup(dir)`,
   `healOrphans()`, `close()`. `store = {details, keys, experiences,
   capabilities, suppressions}`. Errors: `RepositoryError` (`.code`),
@@ -66,28 +77,45 @@ messaging the lead):
 - L1 `detail`: status `recorded|corrected`; evidenceGrade `primary|checkpoint`;
   `primary` must pass `isPrimaryDetail` (user/operator quote or messageRef;
   tool evidence needs quote/externalRefs/files/toolCallId; agent/import never
-  primary). Compaction capture (`source.compactionId` present) must be
-  `checkpoint`, carry `source.summarySeq`, `shadowedSeqs`, `summaryModel`,
-  `verbatim:false`, and must not have `rawOutput`. `derivedFrom` must be empty.
+  primary). Captured records carrying a `grounding` marker must satisfy
+  `checkVerbatimGrounding` (normalized `content` >=6 chars, `quote` covers it) and
+  `quoteHash === sha256(normalize(quote))`; legacy captured primaries without the
+  marker are grandfathered. Compaction capture (`source.compactionId` present)
+  requires `summarySeq`, `shadowedSeqs`, `summaryModel`, `verbatim:false`, no
+  `rawOutput`; it may be `primary` only when verbatim-grounded to a shadowed
+  user/tool message, otherwise `checkpoint`. `derivedFrom` must be empty.
 - L2 `key`: statement/kind/importance(1..5); profile kind requires
   `profileSection`; derivedFrom -> detail ids only (non-empty).
 - L3 `experience`: situation/insight/outcome/limits non-empty; action optional;
-  `context = {scopeKey, family, contextKey}` where
-  `contextKey === computeContextKey(scopeKey, family)` (plugin computed);
+  `context = {scopeKey, family, contextKey}` is **plugin-derived** from supporting
+  primary L1 details' source families + scopes (model `context` is ignored);
   derivedFrom -> key ids.
 - L4 `capability`: principle/trigger/guardrails/limits required; procedure
-  optional string[]; `validations: [{l3Id, contextKey, outcome:'success'|'failure'}]`;
-  derivedFrom -> experience ids.
-- Active thresholds (`validateStore`):
-  - active L2: >=1 detail root; needs a `primary` root OR `userAccepted` OR
-    `migrationAccepted`; untrusted-only not allowed unless accepted.
-  - active L3: derivedFrom >= `config.validation.minL2Sources` (default 2);
-    **primary** source families >= 2 (checkpoint never counts); not untrusted.
-  - active L4: `checkCapabilityEvidence` — every derived L3 rooted in primary;
-    >=2 distinct L3 contextKeys OR >=1 successful migration validation on a
-    different contextKey.
+  optional string[]; `validations` is operator-signed only:
+  `{l3Id, contextKey, outcome:'success'|'failure', createdBy:'operator',
+  evidenceDetailId, createdAt}` (model `validations` are rejected by the patch
+  schema); derivedFrom -> experience ids.
+- Active thresholds (`validateStore`, using the same `activationEvidence*`
+  predicate as validators — live active lower layers only; only live primary,
+  non-untrusted, substantively supporting details count):
+  - active L2: >=1 live detail root; needs >=1 primary non-untrusted detail that
+    **substantively supports** the statement OR `userAccepted`/`migrationAccepted`;
+    untrusted-only not allowed unless accepted.
+  - active L3: derivedFrom >= `config.validation.minL2Sources` (default 2) and
+    **all cited keys live active**; primary source families >=2 from supporting
+    primary details (checkpoint never counts); not untrusted; context derived
+    from primary evidence.
+  - active L4: `checkCapabilityEvidence` — every derived L3 live active and
+    primary-rooted (>=2 primary families, no inactive cited key, not untrusted);
+    >=2 distinct plugin-derived L3 contextKeys OR >=1 valid operator-signed
+    successful validation; model validations never count. Single-context L4
+    needs `userAccepted` and structural soundness.
   - no two active keys with same `subjectKey` and different statements; no two
     active keys that `contradicts` each other.
+- Hide semantics: default retrieval/search/expand/injection hide tombstoned or
+  suppressed records, their root L1s and propagated descendants; `status:'all'`
+  does not bypass model tools; shared roots do not hide healthy pre-suppression
+  siblings. `includeHidden` is operator/audit-only.
 - L1 immutability is enforced by `Repository.commit` (only status
   `recorded->corrected` is allowed without `allowDetailMutation`).
 
@@ -121,6 +149,8 @@ string root); `unscoped` excluded; `all` = everything. Explicit scope object
 narrows. Default status: detail → `recorded|corrected`; upper → `active`.
 `all` → no status clause. Session filter: detail by its source.sessionId; upper
 layers by any root detail's sessionId (docs.sessionIds stores root session ids).
+默认同时排除 `hiddenRecordIds`（tombstone/suppression 目标、其根证据与受控传播的子孙）；
+`status:'all'`/`scope:'all'` 不解除隐藏，`includeHidden` 仅 operator/审计内部使用。
 
 **search.js**
 
@@ -208,11 +238,16 @@ export async function composeSessionInjection({repo, config, sessionId, scopeCtx
   line "显示 X/Y，用 recall_memory 获取更多" when truncated (fits reserve).
 - L1 never injected. Selection: active + scope match; key ordering pin >
   importance > profile > userAccepted > recency; experience confidence >
-  support > recency; capability confidence/validations > recency.
-- Session pin: first `composeSessionInjection` pins `current.revision`; later
-  calls use the pinned revision (fallback repin if generation gone);
-  `forceRefresh` repins current. `recall/get` always read the latest revision
-  (caller annotates newerThanPin from `pins.get(sessionId)`).
+  support > recency; capability confidence/operator-validations > recency.
+- Session pin (B2): first successful `composeSessionInjection`/runtime snapshot pins
+  `current.revision`; later calls use the pinned revision (repin only if generation
+  gone, explicit `/memory refresh`, or privacy epoch). `getSnapshot(sessionId)` only
+  returns that session's own cache — never the latest fallback; a cold cache returns
+  `''` and triggers async refresh. First assembly uses current cwd/workspace/project;
+  late cwd or workspace switch recomputes scope at the same pinned revision. `recall/get`
+  always read the latest revision (caller annotates newerThanPin from `pins.get`).
+  forget/purge/privacy-protected rollback bump `privacy_epoch`, invalidating pins and
+  snapshots locally and in other processes.
 
 ### B. `dream-core` — `src/dream/patch.js`, `validators.js`, `policy.js`, `prompts.js`
 
@@ -236,23 +271,25 @@ ops:[...]}`. Unknown op / unknown field / wrong stage / bad baseRevision is a
 fatal error (whole patch rejected). Ops:
 
 - `create_key`: required `tmpId, statement, kind, derivedFrom`; optional
-  `title, scope, tags, subjectKey, profileSection, importance, pin,
+  `title, scope, tags, subjectKey, profileSection, importance,
   supersedes: [keyId], contradicts: [keyId], reason`. derivedFrom = existing
-  detail ids only.
+  detail ids only. (`pin` is no longer a model-supplied field, B3-A.)
 - `update_key`: `id` + any of `statement,title,tags,derivedFrom,subjectKey,
   importance,kind,profileSection`, optional `reason`.
 - `merge_key`: `target, from:[keyId], reason?`, optional `derivedFrom`.
 - `transition_key`: `id, to, reason, by?` (to upper statuses; transition
   validity via `canTransition`).
 - `create_experience`: required `tmpId, situation, insight, outcome, limits,
-  context:{scopeKey?, family}, derivedFrom` (key ids); optional
-  `action,title,scope,tags,supersedes`.
+  derivedFrom` (key ids); optional `action,title,scope,tags,supersedes,context`.
+  `context` is accepted for backwards compatibility but **ignored** — the plugin
+  derives it from primary evidence.
 - `update_experience`: `id` + optional fields / `derivedFrom` / `reason`.
 - `transition_experience`: `id,to,reason,by?`.
 - `create_capability`: required `tmpId, principle, trigger, guardrails, limits,
-  derivedFrom` (experience ids); optional `procedure, validations, title,
-  scope, tags, supersedes`.
-- `update_capability` / `transition_capability`: analogous.
+  derivedFrom` (experience ids); optional `procedure, title, scope, tags, supersedes`.
+  `validations` is not a model field (L4 validation evidence is operator-signed only).
+- `update_capability` / `transition_capability`: analogous; `update_capability` never
+  adds/changes validations.
 - `flag_review`: `id, layer, reason` (maintain only; no store mutation).
 
 **validators.js**
@@ -277,10 +314,12 @@ Rules (deterministic; see plan §3.5, §5.5):
 - fatal errors → `ok:false` (patch fully rejected): schema/shape, dangling or
   wrong-layer references, invalid status transition, `<private>` marker,
   active budget overflow (`maxActiveActiveTotal`, `maxActivePerLayer`),
-  L4 with no cross-context success/candidate basis at all, active conflict that
-  cannot be resolved as contested, bad submit of `contextKey`.
-- L2 create: has primary root detail → active; otherwise candidate. Same
-  subjectKey/statement conflict:
+  active conflict that cannot be resolved as contested, bad submit of model
+  `contextKey` (model `validations` are rejected by shape).
+- L2 create: >=1 live primary non-untrusted detail that **substantively supports**
+  the statement → active; otherwise candidate + review (`checkpoint-only-evidence`,
+  `primary-evidence-not-supporting`, or `untrusted-evidence`). A lone unrelated
+  primary cannot "wash" checkpoint text into active. Same subjectKey/statement conflict:
   - exact duplicate normalized statement of an existing key → dedupe into it
     by appending derivedFrom (auto accept, no new id);
   - explicit `supersedes` of active old key: auto supersede only when new side
@@ -290,23 +329,27 @@ Rules (deterministic; see plan §3.5, §5.5):
   - `contradicts`/same subjectKey with differing statement and no supersede →
     new status `contested`, decision `review` (old active untouched).
   - untrusted-only roots: candidate, never active.
-- Evidence thresholds: L3 active requires >= `minL2Sources` L2s and >=2
-  distinct **primary** source families; else candidate + decision review
-  (derivedFrom < 2 or wrong layer handling = fatal). L4 active only when
-  `checkCapabilityEvidence` ok; with no successful migration validation,
-  decision = `review` (balanced) unless `userAccept` — store a candidate in
-  the draft, but the op is held for review (see runner contract).
-- `userAccept:true`: user confirmation is trusted evidence — allow active L2
-  even with checkpoint-only evidence (set `userAccepted:true`), allow
-  superseding protected old keys, allow active L4 without migration validation
-  (set `userAccepted:true` on the new capability), no new 'review' decision
-  unless structurally fatal. Protected conflict resolution is allowed.
+- Evidence thresholds (B3-A): L3 active requires >= `minL2Sources` **live active**
+  L2s (all cited keys active), >=2 distinct **primary** source families from
+  supporting primary evidence, and not untrusted; else candidate + review. L4
+  active only when `checkCapabilityEvidence` ok: all derived L3 live active +
+  primary-rooted and >=2 distinct plugin-derived contexts, or an operator-signed
+  success validation; else candidate + review (`l4-no-cross-context` /
+  `l4-insufficient-evidence` / `untrusted-evidence`). `generalize`/`distill`
+  gates and `validateStore` reuse the same predicate; model validations/context
+  never count.
+- `userAccept:true`: user confirmation allows active L2 even with checkpoint-only
+  evidence (set `userAccepted:true`), allows superseding protected old keys, and
+  allows active L4 with a structurally sound single context (set `userAccepted:true`);
+  it does **not** bypass structural evidence gates (L3 still needs live active keys
+  and >=2 primary families; L4 still needs all derived L3 primary-rooted).
 - `update_*`: append/union derivedFrom; re-run evidence rules for the new
   statement/fields; conflicts as above; `merge_key` preserves target id, adds
   `mergedFrom`, unions derivedFrom/tags, marks from keys `superseded` +
-  `supersededBy: target`, decision accept. Anchors: if a supersede/update drops
-  URL/path/version/number/hash anchors from the old text and has no reason →
-  decision review.
+  `supersededBy: target`, decision accept. `update_*` never adds/changes
+  validations and model `context` is ignored. Anchors: if a supersede/update
+  drops URL/path/version/number/hash anchors from the old text and has no reason
+  → decision review.
 - `transition_*`: only allowed upper transitions; `to` must be
   superseded/contested/expired/archived/rejected/candidate/active as valid.
   Demoting pin/userAccepted/trusted or superseding them → review (unless
@@ -339,9 +382,9 @@ export function summarizePolicy(mode, validation) -> {
 - `conservative`: every accept → review (reason `conservative-step-confirmation`).
 - `balanced`: unchanged.
 - `autonomous`: review ops whose reasons are all in
-  `AUTONOMOUS_ELIGIBLE_REASONS` (e.g. `l4-no-migration-validation`,
-  `low-confidence`, `anchor-review`) become accept; protected-supersede,
-  untrusted, unresolved-conflict stay review.
+  `AUTONOMOUS_ELIGIBLE_REASONS` (e.g. `low-confidence`, `anchor-review`) become
+  accept; protected-supersede, untrusted, unresolved-conflict and post-B3-A L4
+  evidence/cross-context reasons stay review.
 
 **prompts.js**
 
@@ -368,7 +411,10 @@ export function buildCapturePrompt({sessionId, compaction, shadowedMessages,
 - `buildCapturePrompt` asks for JSON:
   `{schema:'dsm.capture.extract/1', candidates:[{tmpId,kind,content,title,
   quote,messageSeq,files,scope,externalRefs}]}` and says assistant/note/
-  summary text is never primary evidence.
+  summary text is never primary evidence. A primary candidate's `content` must
+  be a verbatim contiguous excerpt of the matched shadowed message (>=6 normalized
+  chars) with `quote` covering it; rewrites/summaries become non-evidence
+  checkpoint (`CAPTURE_PROMPT_VERSION = 'v3.1-capture.2'`).
 
 ### C. `dream-runner` — `src/dream/queue.js`, `src/dream/runner.js`
 
@@ -521,8 +567,9 @@ export async function importBundle(repo, bundle, {trust = 'untrusted', now = Dat
 // repair derivedFrom/validations/mergedFrom/contradicts/supersedes/mergedFrom;
 // imported trust = lower(original, given); all imported L1 evidenceGrade
 // 'checkpoint' + source.actor 'import'; upper objects -> status 'candidate',
-// userAccepted/pin/migrationAccepted cleared; validations kept only when refs
-// remapped. Commit with baseRevision=current. Never writes active L4.
+// userAccepted/pin/migrationAccepted cleared; operator validations kept only
+// when the L3 and evidenceDetail refs are remapped (export includes the
+// operator evidence L1). Commit with baseRevision=current. Never writes active L4.
 export function parseV2ExportBundle(text) -> {ok, bundle?, errors}
 export async function importV2Bundle(repo, bundle, {now} = {}) // convert v2 export payload via mapV2ToV3 + import
 export async function exportToFile(repo, path, options) // confined by caller; writes JSON
@@ -536,23 +583,36 @@ export async function feedback(repo, {objectId, result, note = '', sessionId = n
 // append L1 outcome detail (kind 'outcome' for useful/useless, 'correction' for
 // expired/corrected; evidenceGrade 'primary' with source.actor 'operator' and
 // quote from user feedback note or default statement), then adjust target:
-// useful → verifiedAt/lastValidatedAt=now, strengthen?; useless/expired →
-// degraded: experience/capability → contested; key → contested/expired with
-// reason; never deletes. update target via refs.
-export async function forgetObject(repo, {objectId, mode = 'archive', reason = '', now = Date.now()}) -> {ok, revision, suppressed?}
-// mode 'archive': status archived (+ superseded/tombstone), no physical delete;
-// mode 'suppress': append suppression {id, normalizedTextHash, subjectKey?,
-// sourceRefs?, scope, createdAt, createdBy:'user'} from object's statement /
-// content / roots, plus archive the object and its descendants?; user action.
-export async function purgeObject(repo, {objectId | query | text, confirm = false, now = Date.now()}) -> {
-  ok, revision, removed:{...}, backupsRemoved, generationsRewritten?
+// useful → verifiedAt/lastValidatedAt=now; useless/expired/corrected →
+// degraded: experience/capability → contested, key → contested/expired with
+// reason. B3-A minimal cascade: if target is no longer active, dependent active
+// L3/L4 records are demoted to contested with needsReview/degradedBy. Never
+// deletes. update target via refs.
+export async function forgetObject(repo, {objectId, mode = 'suppress', reason = '', now = Date.now()}) -> {ok, revision, mode, targetLayer, status, archived?, suppressed?, suppressionIds?}
+// default 'suppress': append suppression {id, normalizedTextHash, subjectKey?,
+// sourceRefs?, scope, createdAt, createdRevision, createdBy:'user'} from target
+// + descendant texts + root L1 sourceRefs, then tombstone/archive target and
+// descendants; hidden from default read paths. Explicit 'archive' = preserve
+// (tombstone + archive, no suppressions; default retrieval still hides).
+// No physical delete; privacy_epoch written in the same commit (B2).
+export async function purgeObject(repo, {objectId | query | text, confirm = false, now = Date.now(), config = null}) -> {
+  ok, revision, removed, removedIds, hashes, backupsRemoved, generationsRemoved,
+  indexFilesRemoved, dreamsRemoved, capturesRemoved, quarantineRemoved,
+  coordination, residue, auditPath, currentValid
 }
 // privacy hard delete: only with confirm===true. Remove target detail(s) and
-// all objects that reference them (cascade), suppressions (add for text hash), dream
-// artifacts, derived index, cached text, backups (or rewrite), older
-// generations containing the text. Keep an audit record WITHOUT the content
-// (hash only). Implement thoroughly in its own module; tests must prove no
-// residue in generation files, index, dreams, backups.
+// all objects that reference them (cascade), suppressions (add hash-only for
+// purged text), dream artifacts (including truncated 2000/120-char prefixes and
+// hash-only residue), captures, derived index, older generations containing the
+// text, backups, quarantine, coordination rows, and matching v2 legacy copies;
+// audit keeps hash/count only. `residue` lists anything left; ok is false when
+// residue remains. `privacy_epoch` is bumped atomically in the commit.
+export async function recordCapabilityValidation(repo, {capabilityId, l3Id, outcome = 'success', note = '', sessionId = null, now = Date.now()}) -> {ok, revision?, validation?, evidenceDetailId?, status?, code?, message?}
+// operator-only helper (not a model tool / command / UI at HEAD): writes a
+// grounded primary operator L1 in a distinct plugin-derived context and appends
+// a signed validation {createdBy:'operator', evidenceDetailId, contextKey,
+// outcome, l3Id, createdAt}. Success may activate candidate/expired/contested
+// L4 when checkCapabilityEvidence passes; failure demotes active L4 to contested.
 export async function purgeText(repo, {text, confirm, now}) // call purgeObject with text hash
 export async function maintenanceScan(repo, {now, config}) -> {expiredCandidateIds, orphanIds, ...} // reviewAfter due → review flags, never auto delete
 ```
@@ -588,10 +648,13 @@ export async function captureCompaction({repo, config, client = null, compaction
 // failed compaction; scrubPrivateSpans on summary; if capture model available
 // and enabled → prompt (buildCapturePrompt) → JSON candidates → verify each
 // quote is a substring of a shadowed message (normalized whitespace) and
-// messageSeq matches → primary only for user-authored messages or tool results
-// with locators; assistant/note/summary/system/memory-injection always
-// checkpoint or dropped; write L1s in one commit; recordCompaction; job row
-// kind 'capture' status captured. On no model / budget / client failure or
+// messageSeq matches; primary only for user-authored messages or tool results
+// with locators AND content verbatim-contiguous in the matched message (>=6
+// normalized chars, quote covers content — else downgrade to checkpoint and
+// record `downgraded`); assistant/note/summary/system/memory-injection always
+// checkpoint or dropped; grounded primaries get a `grounding` marker; write L1s
+// in one commit; recordCompaction; job row
+// kind 'capture' status captured/captured-with-downgrades. On no model / budget / client failure or
 // over budget → single checkpoint detail from the summary (with
 // source.compactionId/summarySeq/shadowedSeqs/summaryModel/verbatim:false),
 // status 'checkpoint', job 'capture_pending'. Never throws to caller.
@@ -625,9 +688,13 @@ export function installSessionEventAdapter({ctx, getRepo, getConfig, scheduler,
 //   while running; releases on stop.
 export function collectRunningAgents(ctx) -> [{id, sessionId?}]
 export function registerSessionInjectionContext({ctx, getRepo, getConfig, pins,
-  getSnapshot, refreshSnapshot, sessionIdOf}) -> {dispose()}
+  getSnapshot, refreshSnapshot, sessionIdOf, runtime?, now?, name?, order?}) -> {dispose(), health()}
 // systemPrompt.context({name:'dsh-structured-memory', order:130,
 // text(context) { ... return cached injection text ... }}); sync callback.
+// B2: per-session cache only (getSnapshot(sessionId) must never fall back to
+// latest); cold miss returns '' then async refresh; first assembly uses host
+// cwd/workspace/project; late cwd or scope switch recomputes at the same pinned
+// revision; privacy_epoch change clears caches/pins and force-repins.
 export async function startupCatchUp({ctx, getRepo, getConfig, client, now}) -> result
 // uses ctx.get('sessionQuery') / ctx.get('sessionPersistence') via catchUpCompactions.
 ```
@@ -663,25 +730,28 @@ export function installBridge({ctx, getRepo, getConfig, getRuntime, ...}) -> {di
   `review` (id diff), `settings` (config + providers/models catalog via host
   `llm.listProviders/listModels`), `doctor`.
 - POST actions: `remember` (direct server write, no model; user action),
-  `note` (only via agent tool, not UI), `dream.run` {stages?},
-  `review.accept` {id, opIndexes?}, `review.reject` {id, reason?},
-  `feedback` {objectId, result, note?}, `forget` {objectId, mode},
-  `purge` {objectId|text, confirm:true}, `refresh` {sessionId},
+  `dream.run` {stages?}, `review.accept` {id, opIndexes?}, `review.reject` {id, reason?},
+  `feedback` {objectId, result, note?}, `forget` {objectId, mode} (default suppress),
+  `purge` {objectId|text, confirm:true}, `refresh` {sessionId, scopeCtx?},
   `settings.save` {field, value} via `webCtx.get('settings').mutate` (allowed
   field list from config; mirror v2 lines ~3260-3290), `rollback` {dreamId |
   revision}, `migration.run` (only when no v3 current? requires confirm),
-  `maintenance.scan`.
+  `maintenance.scan`, `export`, `import.preview`, `import` (15 actions at HEAD;
+  `note` is not a bridge action).
 - Every response JSON `{ok:true, ...}` or `{ok:false, code, message, errors?}`;
   never leak un-reviewed L1 through read-only calls without auth; scrub error
   messages for `<private>`.
 
 **tools.js** — agent tool surface (v3 canonical, via `defineTool`):
 `remember` (requires captureRequestId + quote/messageSeq), `note`, `recall_memory`,
-`get_memory`, `forget_memory` (archive/suppress only; privacy purge is
-operator-only), compat `save_memory`/`load_session_memory`.
+`get_memory`, `forget_memory` (default suppress; explicit archive; privacy purge
+is operator-only), compat `save_memory`/`load_session_memory`.
 No model-callable dream trigger. Subagent read-only check like v2
 (`isSubagentAgent` logic: session origin/parent; mirror v2).
 Tool execute returns text content blocks (JSON/readable text) per v2 shape.
+Commands (user): `/remember <文本> [--global|--workspace|--project]` writes a
+primary L1 directly (no token, strips `<private>`, max 20,000 chars; default
+current workspace or global); `/memory ...` as in README/spec-freeze.
 
 ### H. `lead` — `src/plugin.js`, `index.js`, `package.json`, `tests/v3-*.test.mjs`
 integration tests, `README.md`, `skill.js`, `cordis.patch.yml`, `client.js`
@@ -693,6 +763,9 @@ wiring.
   write `tests/v3-<area>.test.mjs`; the runner auto-imports every `*.test.mjs`.
 - Each test has a 10s timeout. Use `mkdtemp` temp dirs; never touch `~/.dsh`.
 - Existing 109 v2 tests must remain green (`npm test`).
+- At HEAD `318e78b` (2026-12-15): `npm test` 395/395 (109 v2 + 286 v3);
+  `npm run audit:wiring` still has 3 U2 violations; live smoke / real-model eval
+  not run; v3.0.0 not released.
 - Small child-process tests for cross-process locks/CAS: spawn `node --input-type=module -e ...`
   (remember test runner maps @deepseek-ai stubs only in the test process; use
   plain `node:sqlite` / `src/` modules in children, no stub imports needed).

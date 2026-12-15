@@ -50,12 +50,12 @@
 
 | ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
 |---|---|---|---|---|---|
-| C1 | 手动运行梦境 | `/dream now`、面板“立即运行梦境”、保存后运行 | 有可处理输入时创建作业/修订；阶段状态、跳过原因、错误可见；无新内容不调用模型；有 pending 时提示确认。 | 命令 handler + bridge + runner 集成；smoke | ⚠️ 流程存在；证据门控与复核状态有阻断缺陷（F4–F8、E1–E6）；真实模型边界未验 |
+| C1 | 手动运行梦境 | `/dream now`、面板“立即运行梦境”、保存后运行 | 有可处理输入时创建作业/修订；阶段状态、跳过原因、错误可见；无新内容不调用模型；有 pending 时提示确认。 | 命令 handler + bridge + runner 集成；smoke | ⚠️→B3：证据门控/复核修复完成（E1–E6）；balanced 遇 pending 统一停止后续 stage，auto gate 先报 pending-review；有 runner/e2e 回归；真实模型边界与真机 smoke 待 B6（F4–F8） |
 | C2 | 查看复核与用量 | 面板复核页、`/dream review <id>` | 显示 ops、validator verdict/原因码、模型/usage/baseRevision；usage 显示真实 `in/out`，不是 `—`；stale 明确标注。 | 真实 runner artifact → bridge → client 渲染；命令 handler 输出 | ❌ 客户端与命令读 `patch.usage`，生产永远没有 → 恒 `—`（A5 / U2）；fixture 用了不可能字段 |
-| C3 | 复核接受/拒绝/部分处理 | 面板按钮、`/dream apply`、`/dream reject` | 只提交待确认 ops；全部接受/部分接受/拒绝/关闭 stale 都能走通；低置信候选给出明确不可接受原因；混合批次不被同 cycle 下游提交弄 stale；输入不丢失。 | 真实 runner 混合批次 + 真实 bridge 路由 + UI 点击；负例 | ❌ 混合批次 pending 立即 stale；低置信 L3 进复核却 `nothing-acceptable`；接受 L3 不写 `userAccepted`（F8/A8 / E4、E5） |
+| C3 | 复核接受/拒绝/部分处理 | 面板按钮、`/dream apply`、`/dream reject` | 只提交待确认 ops；全部接受/部分接受/拒绝/关闭 stale 都能走通；低置信候选给出明确不可接受原因；混合批次不被同 cycle 下游提交弄 stale；输入不丢失。 | 真实 runner 混合批次 + 真实 bridge 路由 + UI 点击；负例 | ⚠️→B3：统一 barrier（pending 后不跑下游、review 保持 current）；低置信为 inert candidate/明确不可接受错误；userAccepted 持久化并保护；accept/reject/partial/stale 的 cursor 输入处理与重试回归；UI/命令标注可接受性；待 B6 真机验收（F8/A8 / E4、E5） |
 | C4 | 回滚 | `/dream rollback <id>`、面板回滚 | 回滚生成新修订（不复用旧号）；后续写入不撞号；旧 baseRevision 提案全部 stale/不可接受。 | 命令/bridge + store 断言 | ❓ 有 runner/store 测试；需真实入口独立验证 |
-| C5 | 用户反馈与传播 | 面板反馈按钮、`/memory feedback`、`feedback` bridge | `useful` 标 verified；`useless/expired/corrected` 使目标降级并把下游 active L3/L4 标 contested/不可注入；有审计；不物理删。 | 真实 bridge/命令 + store/注入断言 | ⚠️ feedback 不向下游传播，L3 仍 active；现有测试把该行为写成预期（F7 / E6） |
-| C6 | L4 泛化与验证 | `/dream now generalize`、复核页 | 自动 active 仅当 ≥2 个真实不同情境的 active/primary-rooted L3，或插件/operator 签发的成功验证；模型自填 validation 不计；context 身份不可由模型伪造。 | runner + validators 反例；真实 artifact 审查 | ❌ 模型自填 validation + 自填 contextKey 可自动 active；候选 L4 update→transition 可 promotion；generalize 门可被候选 validation 解锁（F4/A2 / E3） |
+| C5 | 用户反馈与传播 | 面板反馈按钮、`/memory feedback`、`feedback` bridge | `useful` 标 verified；`useless/expired/corrected` 使目标降级并把下游 active L3/L4 标 contested/不可注入；有审计；不物理删。 | 真实 bridge/命令 + store/注入断言 | ⚠️→B3：feedback 沿 derivedFrom 传递闭包降级 active 下游为 contested+needsReview 并写 cascade 审计；unrelated sibling 不动；useful 不级联/不复活；有 lifecycle/注入回归；待 B6 独立验收（F7 / E6） |
+| C6 | L4 泛化与验证 | `/dream now generalize`、复核页 | 自动 active 仅当 ≥2 个真实不同情境的 active/primary-rooted L3，或插件/operator 签发的成功验证；模型自填 validation 不计；context 身份不可由模型伪造。 | runner + validators 反例；真实 artifact 审查 | ⚠️→B3：model validations schema 拒绝/不计数；context 由 primary evidence 派生；auto active 仅 ≥2 个 live active/primary-rooted derived L3 且 derived context distinct；单情境 review/userAccept；operator helper 写 primary 证据签名；candidate 不可 promotion/generalize 不可解锁；有对抗回归；待 B6 独立验收（F4/A2 / E3） |
 | C7 | 证据门槛诊断 | 面板“为什么 L3/L4 还是 0”卡、概览告警、运行 toast | 显示 primary/checkpoint、primary-rooted L2、来源族、L3/L4 门槛与跳过原因；与实际 store 一致。 | 真实 bridge → client 渲染；与 `evidence` 诊断断言 | ❓ 88e4ada 新增，需真机/真实数据验证；live 已从 0 primary 变 10 primary（2 族），需确认文案/数字更新 |
 
 ## D. 自动调度与补录
@@ -105,6 +105,7 @@
 | 2026-12-15 | 初始基线建立（HEAD `4437886`）；状态来自 2026-12-15 复核与 live 只读检查；未开始整改实现。 | B0 基线 |
 | 2026-12-15 | B1 / S1–S4 实现并提交 `9954b92`；三项新增回归文件共 24 条，`npm test` 346/346；独立 `verify-b1` 无 P0/P1。F2/F3/F6 标为“修复实现、待 B6 独立入口验收”，其余行状态未变。 | 整改实施 |
 | 2026-12-15 | B2 / P1–P4、R1–R2、U1 实现并提交 `2b4312c`、`5cc39a1`；`npm test` 372/372；`audit:wiring` 11→3。独立 `verify-b2` 发现 6 组问题（token meta 泄漏、legacy scrub 卡顿、共享根 over-hide/children 泄漏、嵌入否定、cwd 变化、rollback 复活遗忘内容），已由 `634caa5` 修复并加 10 条回归；`npm test` 382/382（随后修复后 382/382）。相关行标为“修复实现、待 B6 独立入口验收”。 | 整改实施 |
+| 2026-12-15 | B3 / E1–E6 实现并提交 `318e78b`（E1–E3 证据核心）、`5ba7aa9`（E4–E6 保护记录/接受规则/pending barrier/feedback 级联）；HEAD `npm test` 411/411（另 B4 捕获恢复已并行开发、未提交）；`audit:wiring` 余 3 条 U2。相关行标为“修复实现、待独立验收/真机验收”；`verify-b3a`、`verify-b3b` 正在工作树外独立复核。 | 整改实施 |
 
 ---
 
