@@ -17,7 +17,7 @@
  *     free: they return a cached, session-pinned snapshot and never throw.
  */
 
-import { scopeSignature } from '../retrieval/inject.js'
+import { mergeScopeContexts, scopeSignature } from '../retrieval/inject.js'
 
 const DEFAULT_LEASE_TTL_MS = 90_000
 const DEFAULT_HEARTBEAT_MS = 30_000
@@ -1476,11 +1476,13 @@ export function registerSessionInjectionContext(options = {}) {
       const contexts = runtime.sessionContexts
       if (contexts !== null && contexts !== undefined && typeof contexts.get === 'function') stored = contexts.get(sessionId)
       const sessionCwd = context?.session?.header?.cwd ?? context?.session?.cwd ?? context?.cwd ?? null
-      const local = stored !== undefined && stored !== null
-        ? stored
-        : (typeof sessionCwd === 'string' && sessionCwd.length > 0
-          ? { workspace: sessionCwd, project: { root: sessionCwd } }
-          : {})
+      const base = stored !== undefined && stored !== null ? stored : {}
+      // The host's current cwd overrides the workspace/project root recorded
+      // earlier: a session that cold-started without a cwd (or moved to another
+      // workspace) must not keep serving the old scope forever.
+      const local = typeof sessionCwd === 'string' && sessionCwd.length > 0
+        ? mergeScopeContexts(base, { workspace: sessionCwd, project: { root: sessionCwd } })
+        : base
       return scopeSignature(local)
     } catch { return null }
   }

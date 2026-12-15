@@ -246,10 +246,46 @@ function noMatch() {
 }
 
 /**
+ * Earliest strong positive memory-request pattern in a probe. Returning the
+ * index lets callers decide whether a negation later in the same sentence is
+ * merely content of the remembered request ("请记住：不要把密码保存下来") or
+ * the request itself ("不要记这个，记住别的" / "Don't remember this").
+ */
+function earliestStrongIntent(probe) {
+  let best = null
+  for (const entry of INTENT_PATTERNS) {
+    if (!entry.strong) continue
+    const match = entry.re.exec(probe)
+    if (match === null) continue
+    const index = match.index ?? 0
+    if (best === null || index < best.index) {
+      best = { entry, index, phrase: String(match[0] ?? '').trim() }
+    }
+  }
+  return best
+}
+
+/**
+ * Earliest clause that negates remembering ("不要记…", "don't remember…",
+ * "I can't remember…"), with its index so a leading positive request can own
+ * the message.
+ */
+function earliestNegation(probe) {
+  let best = null
+  for (const re of [NEGATION_ZH_RE, NEGATION_EN_RE, EN_UNABLE_REMEMBER_RE]) {
+    const match = re.exec(probe)
+    if (match === null) continue
+    const index = match.index ?? 0
+    if (best === null || index < best.index) best = { index, match }
+  }
+  return best
+}
+
+/**
  * Detect a conservative, explicit user request to remember/correct something.
  *
  * @param {string} text raw user message text
- * @returns {{matched: boolean, strong: boolean, phrase?: string}}
+ * @returns {{matched: boolean, strong: boolean, phrase?: string, pattern?: string, lang?: string}}
  */
 export function detectExplicitMemoryRequest(text) {
   const raw = typeof text === 'string' ? text : String(text ?? '')
@@ -263,9 +299,28 @@ export function detectExplicitMemoryRequest(text) {
   if (probe.length === 0) return noMatch()
 
   const hasDontForget = DONT_FORGET_EN_RE.test(probe)
-  if (!hasDontForget && (NEGATION_ZH_RE.test(probe) || NEGATION_EN_RE.test(probe) || EN_UNABLE_REMEMBER_RE.test(probe))) return noMatch()
   if (RECALL_QUESTION_RE.test(probe) || RECALL_META_QUESTION_RE.test(probe)) return noMatch()
   if (SELF_STATEMENT_RE.test(probe) || SELF_STATEMENT_EN_RE.test(probe)) return noMatch()
+
+  const neg = earliestNegation(probe)
+  const strong = earliestStrongIntent(probe)
+  // A leading strong request ("请记住：不要把密码保存下来",
+  // "Please remember that I can't remember names easily") owns the message:
+  // a negation or an "I can't remember" clause after it is content to
+  // remember, not an instruction to forget. A negation that comes first
+  // ("Don't remember this", "不要记这个，记住别的") still wins.
+  if (strong !== null && (neg === null || strong.index < neg.index)) {
+    if (/[?？]\s*$/.test(probe) && !POLITE_REQUEST_RE.test(probe)) return noMatch()
+    return {
+      matched: true,
+      strong: true,
+      phrase: strong.phrase,
+      pattern: strong.entry.id,
+      lang: strong.entry.lang,
+    }
+  }
+
+  if (!hasDontForget && neg !== null) return noMatch()
 
   // A question mark with no polite request marker is treated as a question,
   // never as an instruction ("Remember this?" / "记住这个？").
@@ -310,6 +365,12 @@ export function detectForgetRequest(text) {
   if (DONT_FORGET_EN_RE.test(probe) || ZH_DONT_FORGET_RE.test(probe)) return { matched: false }
   const match = NEGATION_ZH_RE.exec(probe) ?? NEGATION_EN_RE.exec(probe) ?? FORGET_ZH_RE.exec(probe)
   if (match === null) return { matched: false }
+  // A forget instruction only triggers when it is the request itself. When a
+  // leading strong remember request comes first ("请记住：不要把密码保存下来",
+  // "Please remember that I never remember birthdays"), the negation is an
+  // embedded clause of the remembered content, not a forget instruction.
+  const strong = earliestStrongIntent(probe)
+  if (strong !== null && strong.index < (match.index ?? 0)) return { matched: false }
   return { matched: true, phrase: String(match[0] ?? '').trim() }
 }
 
@@ -383,7 +444,16 @@ export async function issueCaptureIntentToken(repo, input = {}) {
       kind: typeof kind === 'string' && kind.length > 0 ? kind : 'remember',
       ttlMs: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : DEFAULT_INTENT_TTL_MS,
       quoteHashes: quoteHashesForText(publicText),
-      meta: { source: 'explicit-intent', phrase: intent.phrase ?? null, strong: intent.strong === true },
+      // Never persist the matched phrase: it is a raw substring of the user
+      // message and can contain secrets ("帮我把银行卡密码是 … 记住"). The
+      // token's public classification (source/strong/pattern id) is enough for
+      // audit; `phrase` stays in-memory only in the return value below.
+      meta: {
+        source: 'explicit-intent',
+        strong: intent.strong === true,
+        ...(typeof intent.pattern === 'string' && intent.pattern.length > 0 ? { pattern: intent.pattern } : {}),
+        ...(typeof intent.lang === 'string' && intent.lang.length > 0 ? { lang: intent.lang } : {}),
+      },
     })
   } catch {
     return null

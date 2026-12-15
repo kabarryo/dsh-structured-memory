@@ -455,13 +455,11 @@ export function createRuntime(ctx, rawConfig = {}) {
       const stored = runtime.sessionContexts.get(sessionId)
       let effective = normalizeScopeContext(stored)
       if (typeof cwd === 'string' && cwd.length > 0) {
-        const cwdScope = normalizeScopeContext({ workspace: cwd, project: { root: cwd } })
-        const seed = {}
-        if (effective.workspace === undefined && cwdScope.workspace !== undefined) seed.workspace = cwdScope.workspace
-        if (effective.project === undefined || (effective.project.root === undefined && effective.project.remote === undefined)) {
-          if (cwdScope.project?.root !== undefined) seed.project = { root: cwdScope.project.root }
-        }
-        effective = mergeScopeContexts(effective, seed)
+        // The host's current cwd wins over the stored workspace/project root:
+        // cold sessions that gain a cwd later, and sessions whose workspace
+        // changes mid-flight, must recompute at the same pin revision instead
+        // of serving the stale scope forever.
+        effective = mergeScopeContexts(effective, { workspace: cwd, project: { root: cwd } })
       }
       if (opts.scopeCtx !== null && opts.scopeCtx !== undefined && typeof opts.scopeCtx === 'object') {
         effective = mergeScopeContexts(effective, opts.scopeCtx)

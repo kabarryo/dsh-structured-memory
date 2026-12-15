@@ -8,8 +8,9 @@
  */
 
 import {
-  findRecord, getRecord, evidenceFor, rootDetailIds,
+  findRecord, getRecord, evidenceFor, rootDetailIds, detailSourceFamily,
 } from '../schema/invariants.js'
+import { isPrimaryDetail } from '../schema/layers.js'
 import { truncateChars } from '../util.js'
 import { search } from './search.js'
 import { hiddenRecordIds } from '../lifecycle.js'
@@ -94,20 +95,35 @@ function childrenOf(store, layer, id) {
  *
  * @param {object} store
  * @param {string} id
- * @param {{revision?:number|null}} [options]
+ * @param {{revision?:number|null, includeHidden?:boolean}} [options]
  */
-export function expandMemory(store, id, { revision = null } = {}) {
+export function expandMemory(store, id, { revision = null, includeHidden = false } = {}) {
   const found = findRecord(store, id)
   if (found === null) return { found: false }
   const { layer, record } = found
-  const rootIds = [...rootDetailIds(store, layer, id)]
+  const hidden = includeHidden ? new Set() : hiddenRecordIds(store)
+  if (hidden.has(id)) return { found: false }
+  const visible = (recordId) => !hidden.has(recordId)
+  const rootIds = [...rootDetailIds(store, layer, id)].filter(visible)
   const baseEvidence = evidenceFor(store, layer, id)
+  // Filter every evidence/detail listing through the hidden set: a healthy
+  // record that shares a hidden root must not leak the hidden detail's text or
+  // source family.
+  const details = baseEvidence.details.filter((detail) => visible(detail.id))
+  const primaryDetails = details.filter((detail) => isPrimaryDetail(detail))
+  const families = [...new Set(details.map(detailSourceFamily))].sort()
+  const primaryFamilies = [...new Set(primaryDetails.map(detailSourceFamily))].sort()
+  const sampleCounts = {}
+  for (const detail of details) {
+    const family = detailSourceFamily(detail)
+    sampleCounts[family] = (sampleCounts[family] ?? 0) + 1
+  }
   const evidence = {
-    directDetailIds: directDetailIdsOf(store, layer, record),
-    details: baseEvidence.details,
+    directDetailIds: directDetailIdsOf(store, layer, record).filter(visible),
+    details,
     rootDetailIds: rootIds,
-    families: baseEvidence.families,
-    primaryFamilies: baseEvidence.primaryFamilies,
+    families,
+    primaryFamilies,
   }
   return {
     found: true,
@@ -115,7 +131,9 @@ export function expandMemory(store, id, { revision = null } = {}) {
     layer,
     object: record,
     evidence,
-    children: childrenOf(store, layer, id),
+    // Hidden children (e.g. a tombstoned shared experience) must not leak
+    // titles/ids from a healthy parent's expansion.
+    children: childrenOf(store, layer, id).filter((child) => visible(child.id)),
   }
 }
 
@@ -127,7 +145,7 @@ export function expandMemory(store, id, { revision = null } = {}) {
 export async function getMemory(repo, id, { includeHidden = false } = {}) {
   const current = await repo.readCurrent()
   if (!includeHidden && hiddenRecordIds(current.store).has(id)) return { found: false }
-  return expandMemory(current.store, id, { revision: current.revision })
+  return expandMemory(current.store, id, { revision: current.revision, includeHidden })
 }
 
 function compactSummary(record) {

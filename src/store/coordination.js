@@ -16,6 +16,13 @@ import { randomUUID } from 'node:crypto'
 import { nowIso } from '../util.js'
 import { hashNormalizedText, stripPrivateSpans } from '../schema/privacy.js'
 
+/** Meta key recording that legacy token text was cleared but compaction is pending. */
+const SCRUB_PENDING_META_KEY = 'tokens_text_scrub_pending'
+/** Short lock wait used only for best-effort legacy scrub work during open(). */
+const SCRUB_BUSY_TIMEOUT_MS = 75
+/** Normal connection lock wait restored after the scrub attempt. */
+const OPEN_BUSY_TIMEOUT_MS = 10000
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -200,14 +207,64 @@ export class Coordination {
 
   _scrubLegacyTokenText() {
     try {
+      const pending = this.getMeta(SCRUB_PENDING_META_KEY, false) === true
       const row = this.db.prepare('SELECT COUNT(*) AS n FROM tokens WHERE messageText IS NOT NULL').get()
-      if (Number(row?.n ?? 0) === 0) return
-      try { this.db.exec('PRAGMA secure_delete = ON') } catch { /* best effort */ }
-      this.db.prepare('UPDATE tokens SET messageText = NULL WHERE messageText IS NOT NULL').run()
-      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* another reader may hold the WAL */ }
-      try { this.db.exec('VACUUM') } catch { /* best effort */ }
-      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* best effort */ }
+      const legacyCount = Number(row?.n ?? 0)
+      // Fast path: an already-clean ledger does no checkpoint/VACUUM work.
+      if (!pending && legacyCount === 0) return
+
+      try { this.db.exec(`PRAGMA busy_timeout = ${SCRUB_BUSY_TIMEOUT_MS};`) } catch { /* best effort */ }
+      try {
+        let scrubbed = false
+        if (legacyCount > 0) {
+          try { this.db.exec('PRAGMA secure_delete = ON') } catch { /* best effort */ }
+          // Clear legacy text and persist the retry marker atomically: if the
+          // write lock is busy, nothing changes and the next open retries the
+          // whole scrub. If it succeeds, a later busy checkpoint cannot lose
+          // the marker and strand raw bytes forever.
+          this.db.exec('BEGIN IMMEDIATE')
+          try {
+            this.db.prepare('UPDATE tokens SET messageText = NULL WHERE messageText IS NOT NULL').run()
+            this.setMeta(SCRUB_PENDING_META_KEY, true)
+            this.db.exec('COMMIT')
+            scrubbed = true
+          } catch {
+            try { this.db.exec('ROLLBACK') } catch { /* already rolled back */ }
+            return
+          }
+        }
+        // Check the checkpoint result instead of blindly exec'ing: another
+        // connection holding a read snapshot makes this return {busy:1} within
+        // the short busy timeout, leaving the marker for a later open.
+        const first = this._checkpointTruncate()
+        if (!first.clean) return
+        // No reader blocks us: compact so old pages/freeblocks cannot retain
+        // legacy bytes, then truncate the WAL again and re-check.
+        try { this.db.exec('VACUUM') } catch { return }
+        const second = this._checkpointTruncate()
+        if (!second.clean) return
+        // Compaction finished: clear the retry marker.
+        if (pending || scrubbed) this.setMeta(SCRUB_PENDING_META_KEY, false)
+      } finally {
+        try { this.db.exec(`PRAGMA busy_timeout = ${OPEN_BUSY_TIMEOUT_MS};`) } catch { /* best effort */ }
+      }
     } catch { /* legacy cleanup must not prevent opening the store */ }
+  }
+
+  /**
+   * Run `PRAGMA wal_checkpoint(TRUNCATE)` and report its result row. A clean
+   * result is `busy === 0` and `log === 0` (the WAL was fully truncated).
+   */
+  _checkpointTruncate() {
+    try {
+      const row = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() ?? {}
+      const busy = Number(row.busy ?? 0)
+      const log = Number(row.log ?? 0)
+      const checkpointed = Number(row.checkpointed ?? 0)
+      return { busy, log, checkpointed, clean: busy === 0 && log === 0 }
+    } catch {
+      return { busy: 1, log: 0, checkpointed: 0, clean: false }
+    }
   }
 
   close() {

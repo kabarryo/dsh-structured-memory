@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { clone, deepEqual, nowIso } from '../util.js'
 import { ensureConfig } from '../config.js'
 import { emptyStore, validateStore, isAllowedDetailEdit } from '../schema/invariants.js'
-import { normalizeMemoryText, sha256Hex, quoteHashesForText, stripPrivateSpans } from '../schema/privacy.js'
+import { hashNormalizedText, normalizeMemoryText, sha256Hex, quoteHashesForText, stripPrivateSpans } from '../schema/privacy.js'
 import { Coordination, CoordinationError, TokenError } from './coordination.js'
 import {
   readGeneration, writeStagingGeneration, publishGeneration, publishGenerationSync, quarantineDirectory,
@@ -40,6 +40,10 @@ export class RepositoryError extends Error {
     this.code = code
     this.details = details
   }
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 export class StaleRevisionError extends RepositoryError {
@@ -212,7 +216,7 @@ export class Repository {
       }
     }
 
-    if (deepEqual(current.store, draft)) {
+    if (deepEqual(current.store, draft) && options.forceRevision !== true) {
       if (options.coordinationMeta !== undefined && options.coordinationMeta !== null) {
         // Metadata-only update (e.g. reimport where only timestamps/fields not
         // represented in the store changed): CAS-checked meta write, no new
@@ -370,6 +374,13 @@ export class Repository {
   /**
    * Roll back to a past revision by creating a NEW revision with that content.
    * The old revision numbers are never reused and old proposals become stale.
+   *
+   * Privacy-preserving: privacy writes are monotonic across rollback. Current
+   * suppressions are unioned into the draft, current tombstoned/archived state
+   * is re-applied to records that exist in the target revision, and records
+   * currently hidden by suppression/graph propagation stay hidden. When any
+   * privacy protection is involved the rollback bumps `privacy_epoch`
+   * atomically so pinned snapshots/caches are invalidated.
    */
   async rollback(targetRevision, { reason = null, now = this.now(), createdBy = 'operator' } = {}) {
     return this._withWriteLock(async () => {
@@ -378,18 +389,119 @@ export class Repository {
       if (current.revision === target.revision) {
         return { revision: current.revision, noop: true, changed: false, manifest: current.manifest, store: current.store }
       }
-      return this._commit((draft) => {
-        for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
-          draft[key] = clone(target.store[key] ?? [])
-        }
-      }, {
+      // Dynamic import avoids a static repository <-> lifecycle <-> migration
+      // module cycle; lifecycle is already loaded by the time rollback runs.
+      const {
+        hiddenRecordIds, privacyEpochMeta, PRIVACY_EPOCH_META_KEY,
+      } = await import('../lifecycle.js')
+      const commitOptions = {
         baseRevision: current.revision,
         reason: reason ?? `rollback to revision ${targetRevision}`,
         revertedTo: target.revision,
         allowDetailMutation: true,
         createdBy,
         now,
-      })
+        // A rollback always records a new revision (even when privacy overlay
+        // makes the protected content identical to the current store).
+        forceRevision: true,
+        coordinationMeta: {},
+      }
+      const layers = ['details', 'keys', 'experiences', 'capabilities']
+      return this._commit((draft) => {
+        // `draft` currently mirrors the live/current store at baseRevision; keep
+        // it to carry monotonic privacy state over the target snapshot.
+        const live = clone(draft)
+        for (const key of [...layers, 'suppressions']) {
+          draft[key] = clone(target.store[key] ?? [])
+        }
+        if (!Array.isArray(draft.suppressions)) draft.suppressions = []
+
+        // 1) Union current suppressions into the rolled-back store. Keep
+        //    target-only legacy suppressions too (union is privacy-monotonic).
+        const seenSuppression = new Set()
+        const mergedSuppressions = []
+        for (const entry of [...(draft.suppressions ?? []), ...(live.suppressions ?? [])]) {
+          if (entry === null || typeof entry !== 'object') continue
+          const dedupeKey = typeof entry.id === 'string' && entry.id.length > 0
+            ? `id:${entry.id}`
+            : `entry:${JSON.stringify(entry)}`
+          if (seenSuppression.has(dedupeKey)) continue
+          seenSuppression.add(dedupeKey)
+          mergedSuppressions.push(clone(entry))
+        }
+        let protectionChanged = mergedSuppressions.length !== (draft.suppressions?.length ?? 0)
+        draft.suppressions = mergedSuppressions
+
+        // 2) Re-apply current tombstoned flags and archived statuses for
+        //    records that exist in the target revision.
+        for (const coll of layers) {
+          const liveById = new Map((live[coll] ?? []).map((record) => [record.id, record]))
+          for (const record of draft[coll] ?? []) {
+            const liveRecord = liveById.get(record.id)
+            if (liveRecord === undefined || liveRecord === null) continue
+            if (liveRecord.tombstoned === true && record.tombstoned !== true) {
+              record.tombstoned = true
+              if (typeof liveRecord.tombstonedAt === 'string') record.tombstonedAt = liveRecord.tombstonedAt
+              if (typeof liveRecord.tombstoneMode === 'string') record.tombstoneMode = liveRecord.tombstoneMode
+              if (typeof liveRecord.tombstoneReason === 'string') record.tombstoneReason = liveRecord.tombstoneReason
+              protectionChanged = true
+            }
+            if (liveRecord.status === 'archived' && record.status !== 'archived') {
+              record.status = 'archived'
+              protectionChanged = true
+            }
+          }
+        }
+
+        // 3) Preserve hidden propagation: a record hidden in the live store
+        //    must stay hidden after rollback even when the target's older
+        //    evidence graph would no longer derive the hidden set. Such records
+        //    get a hash-only suppression with a very high createdRevision so
+        //    they are hidden themselves without re-propagating to healthy
+        //    siblings (hidden children are handled by the loop as well).
+        const liveHidden = hiddenRecordIds(live)
+        if (liveHidden.size > 0) {
+          for (let pass = 0; pass < 16; pass += 1) {
+            const draftHidden = hiddenRecordIds(draft)
+            const missing = []
+            for (const coll of layers) {
+              for (const record of draft[coll] ?? []) {
+                if (liveHidden.has(record.id) && !draftHidden.has(record.id)) missing.push(record)
+              }
+            }
+            if (missing.length === 0) break
+            for (const record of missing) {
+              const text = [record.content, record.statement, record.principle, record.insight, record.title]
+                .find((value) => typeof value === 'string' && value.trim().length > 0)
+              if (typeof text !== 'string') continue
+              const hash = hashNormalizedText(text)
+              if (draft.suppressions.some((entry) => entry?.normalizedTextHash === hash)) continue
+              draft.suppressions.push({
+                id: `sup_${sha256Hex(`${record.id}:${hash}`).slice(0, 16)}`,
+                normalizedTextHash: hash,
+                scope: isPlainObject(record.scope) ? { ...record.scope } : { level: 'global' },
+                createdAt: nowIso(now),
+                createdRevision: Number.MAX_SAFE_INTEGER,
+                createdBy: 'user',
+                reason: 'privacy-rollback',
+              })
+              protectionChanged = true
+            }
+          }
+        }
+
+        // 4) Privacy-protected rollbacks bump the epoch in the same transaction
+        //    as the new generation so every runtime drops pinned snapshots.
+        const liveEpoch = this.coordination.getMeta(PRIVACY_EPOCH_META_KEY, null)
+        const targetHasPrivacy = (target.store.suppressions?.length ?? 0) > 0
+          || layers.some((coll) => (target.store[coll] ?? []).some((record) => record?.tombstoned === true || record?.status === 'archived'))
+        const liveHasPrivacy = liveEpoch !== null
+          || (live.suppressions?.length ?? 0) > 0
+          || layers.some((coll) => (live[coll] ?? []).some((record) => record?.tombstoned === true || record?.status === 'archived'))
+        if (protectionChanged || liveHasPrivacy || targetHasPrivacy) {
+          Object.assign(commitOptions.coordinationMeta, privacyEpochMeta(now))
+        }
+      }, commitOptions)
     })
   }
 

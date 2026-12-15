@@ -257,11 +257,14 @@ export function isTombstoned(record) {
 
 /**
  * IDs that default retrieval/injection must hide: explicitly tombstoned or
- * suppressed records plus everything connected to them through the evidence
- * graph (their root L1 details, their derived descendants, and siblings on the
- * same chain). A plain dream-archived record without a tombstone/suppression
- * is NOT hidden here — default status filters already exclude it and an
- * explicit audit query may still inspect it.
+ * suppressed records, the forgotten target's root L1 evidence, and its derived
+ * descendants. Healthy upper records that merely share a root detail with a
+ * forgotten object stay visible: propagation from a suppressed (non-tombstoned)
+ * detail only hides descendants created *after* that suppression (revival
+ * attempts), not pre-existing siblings. Tombstoned records and hidden non-detail
+ * records propagate to all their descendants. A plain dream-archived record
+ * without a tombstone/suppression is NOT hidden here — default status filters
+ * already exclude it and an explicit audit query may still inspect it.
  *
  * @param {object} store
  * @returns {Set<string>}
@@ -269,44 +272,79 @@ export function isTombstoned(record) {
 export function hiddenRecordIds(store) {
   const source = store ?? {}
   const hidden = new Set()
+  // id -> { layer, record, tombstoned, suppressedRevision }
+  // suppressedRevision is the commit revision of the earliest suppression that
+  // hides this detail (undefined when the detail is hidden only as root
+  // evidence or by a legacy suppression without a recorded revision).
+  const meta = new Map()
+  const remember = (layer, record, { suppressedRevision = undefined, tombstoned = record?.tombstoned === true } = {}) => {
+    if (hidden.has(record.id)) return false
+    hidden.add(record.id)
+    meta.set(record.id, { layer, record, tombstoned, suppressedRevision })
+    return true
+  }
+  const suppressionRevisionFor = (record) => {
+    let min = Infinity
+    for (const entry of source.suppressions ?? []) {
+      if (!isPlainObject(entry)) continue
+      if (!isSuppressed({ suppressions: [entry] }, record)) continue
+      const revision = Number(entry.createdRevision)
+      // Legacy suppressions predate createdRevision: they still hide their own
+      // record but have no temporal information, so they do not propagate to
+      // family members that may be healthy shared-root siblings.
+      if (!Number.isFinite(revision)) continue
+      if (revision < min) min = revision
+    }
+    return Number.isFinite(min) ? min : undefined
+  }
+
   const seeds = []
   for (const layer of LAYERS) {
     for (const record of source[COLLECTIONS[layer]] ?? []) {
       if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue
       if (record.tombstoned === true || isSuppressed(source, record)) {
-        hidden.add(record.id)
+        const suppressedRevision = record.tombstoned === true ? undefined : suppressionRevisionFor(record)
+        remember(layer, record, { suppressedRevision })
         seeds.push({ layer, record })
       }
     }
   }
-  // Descendants (higher layers) of a hidden record are hidden too. The
-  // relation is one-way: a hidden shared experience must not hide an unrelated
-  // active key/root that merely contributed to it.
+
+  // Should a child be hidden because its evidence includes hidden parentId?
+  const propagatesTo = (parentId, child) => {
+    const info = meta.get(parentId)
+    if (info === undefined) return false
+    // Hidden non-detail records (tombstoned or suppressed keys/experiences/
+    // capabilities) and tombstoned details hide all descendants.
+    if (info.layer !== 'detail' || info.tombstoned === true) return true
+    // A detail hidden only as root evidence (not suppressed) does not
+    // propagate to healthy siblings that share it. Legacy suppressions without
+    // a recorded revision follow the same rule.
+    if (info.suppressedRevision === undefined) return false
+    // Suppressed root detail: only records created after the suppression are
+    // treated as revival attempts; pre-existing healthy siblings stay visible.
+    const childRevision = Number(child?.createdRevision)
+    return Number.isFinite(childRevision) && childRevision > info.suppressedRevision
+  }
+
   const hideDescendants = () => {
     let changed = true
     while (changed) {
       changed = false
       for (const key of source.keys ?? []) {
-        if (hidden.has(key.id)) continue
-        if ((key.derivedFrom ?? []).some((id) => hidden.has(id))) {
-          hidden.add(key.id)
-          changed = true
-        }
+        if (hidden.has(key.id) || !Array.isArray(key.derivedFrom)) continue
+        if (key.derivedFrom.some((id) => propagatesTo(id, key))) changed = remember('key', key) || changed
       }
       for (const experience of source.experiences ?? []) {
-        if (hidden.has(experience.id)) continue
-        if ((experience.derivedFrom ?? []).some((id) => hidden.has(id))) {
-          hidden.add(experience.id)
-          changed = true
-        }
+        if (hidden.has(experience.id) || !Array.isArray(experience.derivedFrom)) continue
+        if (experience.derivedFrom.some((id) => propagatesTo(id, experience))) changed = remember('experience', experience) || changed
       }
       for (const capability of source.capabilities ?? []) {
         if (hidden.has(capability.id)) continue
-        const viaDerived = (capability.derivedFrom ?? []).some((id) => hidden.has(id))
-        const viaValidation = (capability.validations ?? []).some((validation) => hidden.has(validation?.l3Id))
+        const viaDerived = (capability.derivedFrom ?? []).some((id) => propagatesTo(id, capability))
+        const viaValidation = (capability.validations ?? []).some((validation) => propagatesTo(validation?.l3Id, capability))
         if (viaDerived || viaValidation) {
-          hidden.add(capability.id)
-          changed = true
+          changed = remember('capability', capability) || changed
         }
       }
     }
@@ -320,10 +358,12 @@ export function hiddenRecordIds(store) {
     if (seed.layer === 'detail') continue
     if (typeof seed.record.tombstoneReason === 'string' && seed.record.tombstoneReason.startsWith('forgotten-dependency:')) continue
     for (const detailId of rootDetailIds(source, seed.layer, seed.record.id)) {
-      if (!hidden.has(detailId)) {
-        hidden.add(detailId)
-        rootsAdded = true
-      }
+      const detail = getRecord(source, 'detail', detailId)
+      if (detail === null || hidden.has(detailId)) continue
+      // Root evidence is hidden even when shared, but it only propagates to
+      // post-suppression revivals (or if it carries its own suppression).
+      const suppressedRevision = isSuppressed(source, detail) ? suppressionRevisionFor(detail) : undefined
+      if (remember('detail', detail, { suppressedRevision })) rootsAdded = true
     }
   }
   if (rootsAdded) hideDescendants()
@@ -638,16 +678,15 @@ export async function forgetObject(repo, { objectId, mode = 'suppress', reason =
 
       const addedSuppressions = []
       if (normalizedMode === 'suppress') {
-        // Suppress the object's own text AND the text/source of every root L1
-        // detail, so a later capture-extract reading the same source material
-        // cannot re-create the forgotten fact.
+        // Suppress the object's own text, the texts of descendants that are
+        // tombstoned with it, and the target's root L1 evidence. Do NOT hash
+        // the roots of dependency-tombstoned descendants: those may be shared
+        // with healthy records outside the forgotten branch.
         const rootDetails = []
-        for (const record of affectedRecords) {
-          if (record.layer === 'detail') {
-            if (!rootDetails.includes(record)) rootDetails.push(record)
-            continue
-          }
-          for (const detailId of rootDetailIds(draft, record.layer, record.id)) {
+        if (found.layer === 'detail') {
+          if (!rootDetails.includes(target)) rootDetails.push(target)
+        } else {
+          for (const detailId of rootDetailIds(draft, found.layer, target.id)) {
             const detail = getRecord(draft, 'detail', detailId)
             if (detail !== null && !rootDetails.includes(detail)) rootDetails.push(detail)
           }
@@ -668,6 +707,7 @@ export async function forgetObject(repo, { objectId, mode = 'suppress', reason =
           ? target.subjectKey
           : (affectedRecords.find((record) => record.layer === 'key' && typeof record.subjectKey === 'string' && record.subjectKey.length > 0)?.subjectKey ?? null)
         const scope = isPlainObject(target.scope) ? { ...target.scope } : { level: 'global' }
+        const createdRevision = current.revision + 1
         for (const hash of hashes) {
           if (draft.suppressions.some((entry) => entry?.normalizedTextHash === hash)) continue
           const entry = {
@@ -675,6 +715,7 @@ export async function forgetObject(repo, { objectId, mode = 'suppress', reason =
             normalizedTextHash: hash,
             scope,
             createdAt: iso,
+            createdRevision,
             createdBy: 'user',
             reason: 'forget',
           }
@@ -843,6 +884,7 @@ export async function forgetFromMessage(repo, { sessionId, text, seq = null, now
           normalizedTextHash: hash,
           scope: { level: 'global' },
           createdAt: nowIso(now),
+          createdRevision: current.revision + 1,
           createdBy: 'user',
           reason: 'forget-request',
         }
@@ -1878,6 +1920,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
         kept.push(entry)
       }
       const added = []
+      const createdRevision = current.revision + 1
       for (const hash of purgedHashes) {
         if (kept.some((entry) => entry?.normalizedTextHash === hash)) continue
         const entry = {
@@ -1885,6 +1928,7 @@ export async function purgeObject(repo, { objectId, query, text, confirm = false
           normalizedTextHash: hash,
           scope: { ...scope },
           createdAt: nowIso(now),
+          createdRevision,
           createdBy: 'user',
           reason: 'privacy-purge',
         }

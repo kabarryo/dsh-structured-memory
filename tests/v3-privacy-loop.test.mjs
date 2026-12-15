@@ -62,7 +62,7 @@ function primaryDetail(content, { sessionId = 's1', seq = 1, title, at = NOW } =
   }, { revision: 1, now: at })
 }
 
-function activeKey(statement, detailIds, { title, importance = 4, kind = 'fact', subjectKey } = {}) {
+function activeKey(statement, detailIds, { title, importance = 4, kind = 'fact', subjectKey, revision = 1 } = {}) {
   return makeKey({
     title: title ?? statement.slice(0, 60),
     statement,
@@ -73,7 +73,7 @@ function activeKey(statement, detailIds, { title, importance = 4, kind = 'fact',
     scope: { level: 'global' },
     tags: [],
     ...(subjectKey === undefined ? {} : { subjectKey }),
-  }, { revision: 1, now: NOW })
+  }, { revision, now: NOW })
 }
 
 function fakePluginCtx() {
@@ -516,7 +516,9 @@ test('v3 privacy: default forget suppresses target + L1 root, hides them from re
 
     // A record derived from the tombstoned/suppressed root after the forget is
     // also hidden (descendant closure), even if it is active.
-    const orphan = activeKey(`Orphan revival plan ${TOKEN}`, [dForget.id], { title: 'Orphan revival key' })
+    // Production writes createdRevision = the revision the record is committed
+    // into (the next revision after the forget commit).
+    const orphan = activeKey(`Orphan revival plan ${TOKEN}`, [dForget.id], { title: 'Orphan revival key', revision: 3 })
     await env.repo.commit((draft) => { draft.keys.push(orphan) }, { reason: 'seed:orphan-after-forget', now: NOW + 500 })
     store = (await env.repo.readCurrent()).store
     assertEqual(getRecord(store, 'key', orphan.id).status, 'active', 'orphan fixture is active in the store')
