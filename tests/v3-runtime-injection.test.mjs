@@ -213,8 +213,10 @@ async function seedPrivacyStore(dir, token = INJECT_TOKEN) {
     dTarget: primaryDetail(`Private plan: ${token} must never be injected after forget.`, { title: `Private detail ${token}`, sessionId: 'seed-target', seq: 1 }),
     dKeep: primaryDetail(`Public note: ${KEEP_TOKEN} should remain injected.`, { title: `Keep detail ${KEEP_TOKEN}`, sessionId: 'seed-keep', seq: 1 }),
   }
-  seed.kTarget = activeKey(`${token} private target rule`, [seed.dTarget.id], { title: `Target key ${token}` })
-  seed.kKeep = activeKey(`${KEEP_TOKEN} public keep rule`, [seed.dKeep.id], { title: `Keep key ${KEEP_TOKEN}` })
+  // Statements are the captured L1 wording verbatim (grounded support); the
+  // titles still carry the token for injection assertions.
+  seed.kTarget = activeKey(seed.dTarget.content, [seed.dTarget.id], { title: `Target key ${token}` })
+  seed.kKeep = activeKey(seed.dKeep.content, [seed.dKeep.id], { title: `Keep key ${KEEP_TOKEN}` })
   await withRepo(dir, async (repo) => {
     await repo.commit((draft) => {
       draft.details.push(seed.dTarget, seed.dKeep)

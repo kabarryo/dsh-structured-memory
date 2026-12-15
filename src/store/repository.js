@@ -21,7 +21,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { clone, deepEqual, nowIso } from '../util.js'
 import { ensureConfig } from '../config.js'
-import { emptyStore, validateStore, isAllowedDetailEdit } from '../schema/invariants.js'
+import { emptyStore, validateStore, repairLegacyStore, isAllowedDetailEdit } from '../schema/invariants.js'
 import { hashNormalizedText, normalizeMemoryText, sha256Hex, quoteHashesForText, stripPrivateSpans } from '../schema/privacy.js'
 import { Coordination, CoordinationError, DuplicateCompactionError, TokenError } from './coordination.js'
 import {
@@ -211,7 +211,25 @@ export class Repository {
     const baseRevision = options.baseRevision === undefined ? current.revision : Number(options.baseRevision)
     if (baseRevision !== current.revision) throw new StaleRevisionError(baseRevision, current.revision)
 
-    const draft = clone(current.store)
+    // Legacy-store repair: if the store on disk was written by pre-B3-A code
+    // and no longer satisfies today's evidence rules, repair the BASE before
+    // applying the caller's mutation. Only evidence-related fixups are
+    // performed (repairLegacyStore re-validates the whole store afterwards),
+    // so genuinely corrupt stores and invalid new mutations still throw.
+    let baseStore = current.store
+    let legacyRepair = null
+    if (options.skipValidation !== true) {
+      const baseValidation = validateStore(baseStore, { config: this.config })
+      if (!baseValidation.ok) {
+        const repair = repairLegacyStore(baseStore, { config: this.config, now })
+        if (repair.ok && repair.changed) {
+          baseStore = repair.store
+          legacyRepair = repair.report
+        }
+      }
+    }
+
+    let draft = clone(baseStore)
     for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
       if (!Array.isArray(draft[key])) draft[key] = []
     }
@@ -272,7 +290,18 @@ export class Repository {
     }
 
     if (options.skipValidation !== true) {
-      const validation = validateStore(draft, { config: this.config })
+      let validation = validateStore(draft, { config: this.config })
+      if (!validation.ok && options.revertedTo !== undefined && options.revertedTo !== null) {
+        // Rolling back to a revision written by pre-B3-A code: repair the
+        // target snapshot exactly like a legacy base, never preserving an
+        // invalid active record. The repair report goes into the manifest.
+        const repair = repairLegacyStore(draft, { config: this.config, now })
+        if (repair.ok && repair.changed) {
+          draft = repair.store
+          legacyRepair = repair.report
+          validation = validateStore(draft, { config: this.config })
+        }
+      }
       if (!validation.ok) {
         throw new ValidationError(validation.errors)
       }
@@ -295,7 +324,10 @@ export class Repository {
       revertedTo: options.revertedTo ?? null,
       createdBy: options.createdBy ?? 'operator',
       now,
-      extra: options.extra ?? {},
+      extra: {
+        ...(options.extra ?? {}),
+        ...(legacyRepair !== null ? { legacyRepair } : {}),
+      },
     })
 
     let published = false

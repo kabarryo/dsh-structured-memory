@@ -9,7 +9,7 @@
 import {
   LAYERS, LAYER_META, UPPER_LAYERS, VALIDATION_OUTCOMES,
   validateRecord, isLayerId, isPrimaryDetail, err,
-  scopeKeyOf, computeContextKey, checkVerbatimGrounding,
+  computeContextKey, checkVerbatimGrounding,
 } from './layers.js'
 import {
   findPrivateMarkers, normalizeMemoryText, hashNormalizedText,
@@ -251,6 +251,49 @@ const CJK_STOPWORDS = new Set([
   '关于', '并且', '而且', '还有', '然后', '其实', '已经', '自己', '大家',
 ])
 
+/**
+ * Polarity guards for substantive support. A statement that negates (or
+ * un-negates) evidence is NOT supported by it even when every other token
+ * overlaps: "The backup password is not 123456" cannot support "The backup
+ * password is 123456". `not`/`no` are English stopwords, and Chinese 不/没 are
+ * bigram fragments, so without this check the unit-overlap fallback would see
+ * ~100% coverage for the opposite claim.
+ *
+ * The lists are intentionally conservative: they err toward treating a token
+ * as negation (blocking support) rather than letting an opposite claim pass.
+ * Common non-negating compounds (非常/特别/区别/未来/无线/不错/不仅/...)
+ * are masked first so they do not cause spurious mismatches.
+ */
+const NON_NEGATING_CJK = [
+  '非常', '特别', '区别', '别人', '别的', '类别', '级别', '性别', '识别', '分别',
+  '告别', '个别', '辨别', '鉴别', '派别', '送别', '道别', '辞别', '惜别',
+  '未来', '无线', '无论', '无比', '无数', '无疑', '非但', '除非', '是非', '是否',
+  '不错', '不仅', '不过', '不少', '不断', '不停', '不禁', '不由得',
+]
+const CJK_NEGATION_CHARS = /[不没非勿别未无]/
+const EN_NEGATION_WORDS = new Set([
+  'not', 'no', 'never', 'none', 'nobody', 'nothing', 'nowhere', 'neither', 'nor',
+  'cannot', 'without', 'impossible', 'unable', 'disallow', 'disallows', 'forbid',
+  'forbids', 'forbidden', 'avoid', 'avoids', 'refuse', 'refuses', 'deny', 'denies',
+])
+
+function hasNegation(normalizedText) {
+  const text = String(normalizedText ?? '')
+  const words = text.match(/[a-z]+(?:['’][a-z]+)?/g) ?? []
+  for (const word of words) {
+    if (word.endsWith("n't") || word.endsWith('n’t') || EN_NEGATION_WORDS.has(word)) return true
+  }
+  let masked = text
+  for (const compound of NON_NEGATING_CJK) {
+    if (masked.includes(compound)) masked = masked.split(compound).join(' ')
+  }
+  return CJK_NEGATION_CHARS.test(masked)
+}
+
+function negationMismatch(statement, evidence) {
+  return hasNegation(statement) !== hasNegation(evidence)
+}
+
 /** Meaningful (stopword-filtered) ASCII tokens + CJK bigrams of a text. */
 export function meaningfulUnits(text) {
   const units = new Set()
@@ -271,22 +314,40 @@ export function meaningfulUnits(text) {
 }
 
 /**
- * Substantive support threshold: normalized containment, or >=2 meaningful
- * units with >=50% statement coverage. A single shared stopword or one CJK
- * bigram ("用户", "the") never qualifies.
+ * Substantive support threshold.
+ *   - Full containment only counts when the EVIDENCE contains the whole
+ *     statement (evidence ⊇ statement). The reverse (statement ⊇ evidence) is
+ *     deliberately NOT full support: a short verbatim captured fragment
+ *     ("the backup policy") must not turn a padded statement ("the backup
+ *     policy deletes all user data every night") into active memory.
+ *   - Otherwise require >=2 shared meaningful units, strictly more than half
+ *     of the statement's units covered, and enough evidence coverage: when the
+ *     statement is only barely covered (<75%) the evidence must itself be at
+ *     least half covered by the statement, so long unrelated filler cannot
+ *     wash a short claim through.
+ *   - A polarity mismatch (negation present on one side only) is never
+ *     support, even for exact containment.
+ * A single shared stopword or one CJK bigram ("用户", "the") never qualifies.
  */
 export function textSubstantivelySupports(statementText, evidenceText) {
   const statement = normalizeMemoryText(statementText)
   const evidence = normalizeMemoryText(evidenceText)
   if (statement.length === 0 || evidence.length === 0) return false
+  if (negationMismatch(statement, evidence)) return false
   const statementUnits = meaningfulUnits(statement)
   const evidenceUnits = meaningfulUnits(evidence)
   if (statementUnits.size < 2 || evidenceUnits.size < 2) return false
   if (statement.length >= 2 && evidence.includes(statement)) return true
-  if (evidence.length >= 2 && statement.includes(evidence)) return true
   let overlap = 0
   for (const unit of statementUnits) if (evidenceUnits.has(unit)) overlap += 1
-  return overlap >= 2 && overlap / statementUnits.size >= 0.5
+  if (overlap < 2) return false
+  const statementCoverage = overlap / statementUnits.size
+  if (statementCoverage <= 0.5) return false
+  let evidenceOverlap = 0
+  for (const unit of evidenceUnits) if (statementUnits.has(unit)) evidenceOverlap += 1
+  const evidenceCoverage = evidenceOverlap / evidenceUnits.size
+  if (evidenceCoverage <= 0.5 && statementCoverage < 0.75) return false
+  return true
 }
 
 function detailEvidenceTexts(detail) {
@@ -337,9 +398,15 @@ function uniqSorted(list) {
 
 function contextFromDetails(details) {
   const families = uniqSorted(details.map(detailSourceFamily))
-  const scopeKeys = uniqSorted(details.map((detail) => scopeKeyOf(detail?.scope ?? { level: 'global' })))
   const family = families.length > 0 ? families.join('|') : 'unrooted'
-  const scopeKey = scopeKeys.length > 0 ? scopeKeys.join('|') : 'global'
+  // E3: context identity derives ONLY from source-verifiable fields. A
+  // detail's `scope` is model-chosen at capture time (and an L4 capability's
+  // scope is model/user-chosen), so including it let two groups with the same
+  // session families manufacture distinct contextKeys simply by claiming
+  // `global` vs `workspace:/totally/claimed`. L1 has no host-verified
+  // workspace in its source, so scope is fixed here; distinct contexts can
+  // only come from distinct evidence source families.
+  const scopeKey = 'global'
   return { scopeKey, family, contextKey: computeContextKey(scopeKey, family) }
 }
 
@@ -408,10 +475,23 @@ function rawRootDetailList(store, layer, record) {
  * counts only live, non-suppressed primary non-untrusted details that really
  * support the lower statement. `evidenceFor` remains the display/audit view.
  */
-export function activationEvidenceForRecord(store, layer, record) {
+function effectiveRevision(ownRevision, floorRevision) {
+  const own = Number(ownRevision)
+  const floor = Number(floorRevision)
+  if (Number.isFinite(own) && Number.isFinite(floor)) return Math.max(own, floor)
+  if (Number.isFinite(floor)) return floor
+  return own
+}
+
+export function activationEvidenceForRecord(store, layer, record, floorRevisionArg) {
   if (record === null || record === undefined || typeof record !== 'object') return emptyActivationEvidence()
   if (layer === 'key') {
-    const support = statementSupport(store, record.statement ?? '', record.derivedFrom ?? [], { recordRevision: record.createdRevision })
+    // E1 + suppression: a record created after a suppression may not count a
+    // suppressed detail as evidence, even when an intermediate pre-existing
+    // sibling record is still allowed to (B2 shared-root semantics). The
+    // effective revision is inherited from the upper record being evaluated.
+    const recordRevision = effectiveRevision(record.createdRevision, floorRevisionArg)
+    const support = statementSupport(store, record.statement ?? '', record.derivedFrom ?? [], { recordRevision })
     const details = support.liveDetails
     const primaryDetails = support.primarySupporting
     return {
@@ -432,6 +512,7 @@ export function activationEvidenceForRecord(store, layer, record) {
     }
   }
   if (layer === 'experience') {
+    const floorRevision = effectiveRevision(record.createdRevision, floorRevisionArg)
     const derivedIds = uniqIds(record.derivedFrom)
     const keyRecords = derivedIds.map((id) => getRecord(store, 'key', id)).filter(Boolean)
     const liveKeys = keyRecords.filter((key) => isLiveUpperRecord(store, 'key', key))
@@ -440,7 +521,7 @@ export function activationEvidenceForRecord(store, layer, record) {
     const primaryMap = new Map()
     const unrootedDerivedIds = []
     for (const key of liveKeys) {
-      const ev = activationEvidenceForRecord(store, 'key', key)
+      const ev = activationEvidenceForRecord(store, 'key', key, floorRevision)
       for (const detail of ev.details) if (!detailMap.has(detail.id)) detailMap.set(detail.id, detail)
       for (const detail of ev.primaryDetails) if (!primaryMap.has(detail.id)) primaryMap.set(detail.id, detail)
       if (ev.primaryDetails.length === 0) unrootedDerivedIds.push(key.id)
@@ -468,6 +549,7 @@ export function activationEvidenceForRecord(store, layer, record) {
     }
   }
   if (layer === 'capability') {
+    const floorRevision = effectiveRevision(record.createdRevision, floorRevisionArg)
     const derivedIds = uniqIds(record.derivedFrom)
     const expRecords = derivedIds.map((id) => getRecord(store, 'experience', id)).filter(Boolean)
     const liveExps = expRecords.filter((experience) => isLiveUpperRecord(store, 'experience', experience))
@@ -476,7 +558,7 @@ export function activationEvidenceForRecord(store, layer, record) {
     const primaryMap = new Map()
     const rootedExps = []
     for (const experience of liveExps) {
-      const ev = activationEvidenceForRecord(store, 'experience', experience)
+      const ev = activationEvidenceForRecord(store, 'experience', experience, floorRevision)
       evMap.set(experience.id, ev)
       for (const detail of ev.details) if (!detailMap.has(detail.id)) detailMap.set(detail.id, detail)
       for (const detail of ev.primaryDetails) if (!primaryMap.has(detail.id)) primaryMap.set(detail.id, detail)
@@ -644,7 +726,7 @@ export function checkOperatorValidation(store, capability, validation) {
   const l3 = getRecord(store, 'experience', validation.l3Id)
   if (l3 === null) return { valid: false, reason: 'l3-missing' }
   if (!isLiveUpperRecord(store, 'experience', l3)) return { valid: false, reason: 'l3-not-active' }
-  const l3Evidence = activationEvidenceForRecord(store, 'experience', l3)
+  const l3Evidence = activationEvidenceForRecord(store, 'experience', l3, capability.createdRevision)
   if (l3Evidence.primaryFamilies.length < 2 || l3Evidence.inactiveDerivedIds.length > 0 || l3Evidence.untrustedOnly) {
     return { valid: false, reason: 'l3-not-primary-rooted' }
   }
@@ -686,7 +768,7 @@ export function checkCapabilityEvidence(store, capability) {
   for (let i = 0; i < derivedIds.length; i++) {
     const l3 = derived[i]
     if (l3 === null) continue
-    const evidence = activationEvidenceForRecord(store, 'experience', l3)
+    const evidence = activationEvidenceForRecord(store, 'experience', l3, capability.createdRevision)
     const active = isLiveUpperRecord(store, 'experience', l3)
     if (active) liveDerived += 1
     const untrustedL3 = l3.trust === 'untrusted' || evidence.untrustedOnly
@@ -873,11 +955,17 @@ export function validateStore(store, options = {}) {
   for (const experience of store.experiences) {
     if (experience.status !== 'active') continue
     activeCounts.experience++
-    const derived = experience.derivedFrom ?? []
+    // Count DISTINCT derived key ids, matching the dream validators (which
+    // dedupe derivedFrom before applying minL2Sources). Duplicated ids must
+    // not let an active L3 pretend to have two L2 sources.
+    const derived = uniqIds(experience.derivedFrom)
     if (derived.length < minL2) {
-      pushError(errors, 'l3-insufficient-l2', `active experience ${experience.id} cites ${derived.length} L2 (< ${minL2})`, { id: experience.id })
+      pushError(errors, 'l3-insufficient-l2', `active experience ${experience.id} cites ${derived.length} distinct L2 (< ${minL2})`, { id: experience.id })
     }
     const evidence = activationEvidenceForRecord(store, 'experience', experience)
+    if (evidence.liveDerivedCount < minL2) {
+      pushError(errors, 'l3-insufficient-live-l2', `active experience ${experience.id} has ${evidence.liveDerivedCount} live derived L2 (< ${minL2})`, { id: experience.id })
+    }
     if (evidence.inactiveDerivedIds.length > 0) {
       pushError(errors, 'l3-inactive-source', `active experience ${experience.id} cites non-active or missing L2 keys: ${evidence.inactiveDerivedIds.join(', ')}`, { id: experience.id })
     }
@@ -897,9 +985,20 @@ export function validateStore(store, options = {}) {
     // Keep the derived support projection honest (it is recomputable and read-only).
     if (experience.support !== undefined) {
       const expected = computeExperienceSupport(store, experience)
-      const storedFamilies = [...(experience.support.families ?? [])].sort().join(',')
+      const storedSupport = experience.support
+      const storedFamilies = [...(storedSupport.families ?? [])].sort().join(',')
       const expectedFamilies = [...expected.families].sort().join(',')
-      if (storedFamilies !== expectedFamilies || Number(experience.support.primaryDetailCount) !== expected.primaryDetailCount) {
+      const storedPrimaryFamilies = storedSupport.primaryFamilies === undefined
+        ? null
+        : [...storedSupport.primaryFamilies].sort().join(',')
+      const expectedPrimaryFamilies = [...expected.primaryFamilies].sort().join(',')
+      const projectionMismatch = storedFamilies !== expectedFamilies
+        || Number(storedSupport.primaryDetailCount) !== expected.primaryDetailCount
+        || (storedPrimaryFamilies !== null && storedPrimaryFamilies !== expectedPrimaryFamilies)
+        || (storedSupport.detailCount !== undefined && Number(storedSupport.detailCount) !== expected.detailCount)
+        || (storedSupport.sourceCount !== undefined && Number(storedSupport.sourceCount) !== expected.sourceCount)
+        || (storedSupport.checkpointOnly !== undefined && storedSupport.checkpointOnly !== expected.checkpointOnly)
+      if (projectionMismatch) {
         pushError(errors, 'support-projection-mismatch', `experience ${experience.id}.support is out of date`, { id: experience.id })
       }
     }
@@ -1001,6 +1100,165 @@ export function assertValidStore(store, options) {
     throw error
   }
   return result
+}
+
+/**
+ * Safe repair for stores written by pre-B3-A code (or hand-edited legacy
+ * stores) whose active upper-layer records no longer satisfy the current
+ * evidence rules.
+ *
+ * Policy (never silently keep invalid active records, never auto-promote):
+ *   - strip capability validations that do not satisfy the operator-signed
+ *     evidence predicate (model-proposed / ungrounded legacy validations);
+ *   - demote active L3/L4/L2 records that fail the activation evidence
+ *     predicate to `candidate` with candidateReason `legacy-evidence-repair`
+ *     (clearing userAccepted flags, which were accepted under the old rules);
+ *   - recompute read-only support/confidence projections;
+ *   - return changed=false unless the WHOLE store then validates cleanly.
+ * Non-evidence problems (schema, dangling refs, conflicts, privacy) are left
+ * untouched so a genuinely corrupt store still fails loudly. The caller
+ * (Repository commit/rollback) only uses the result when `ok && changed`.
+ */
+export function repairLegacyStore(store, options = {}) {
+  const config = options.config ?? {}
+  const validationConfig = config.validation ?? {}
+  const minL2 = Number.isFinite(validationConfig.minL2Sources) ? validationConfig.minL2Sources : 2
+  const before = validateStore(store, { config })
+  if (before.ok) return { ok: true, changed: false, store, errors: [], beforeErrors: [], report: null }
+  if (store === null || typeof store !== 'object' || Array.isArray(store)) {
+    return { ok: false, changed: false, store, errors: before.errors, beforeErrors: before.errors, report: null }
+  }
+  let repaired
+  try {
+    repaired = JSON.parse(JSON.stringify(store))
+  } catch {
+    return { ok: false, changed: false, store, errors: before.errors, beforeErrors: before.errors, report: null }
+  }
+  for (const key of ['details', 'keys', 'experiences', 'capabilities', 'suppressions']) {
+    if (!Array.isArray(repaired[key])) repaired[key] = []
+  }
+  const report = {
+    demotedKeys: [],
+    demotedExperiences: [],
+    demotedCapabilities: [],
+    strippedValidations: [],
+    repairedAt: new Date(Number.isFinite(options.now) ? options.now : Date.now()).toISOString(),
+    beforeErrorCodes: [...new Set(before.errors.map((item) => item.code))].sort(),
+  }
+  const demote = (layer, record, reason) => {
+    const previousStatus = record.status
+    record.status = 'candidate'
+    record.candidateReason = 'legacy-evidence-repair'
+    record.legacyEvidenceRepair = {
+      at: report.repairedAt,
+      layer,
+      previousStatus,
+      reason,
+    }
+    delete record.userAccepted
+    delete record.acceptedBy
+    delete record.acceptedAt
+  }
+  const stripInvalidValidations = () => {
+    let stripped = 0
+    for (const capability of repaired.capabilities) {
+      if (!Array.isArray(capability.validations)) continue
+      const kept = []
+      for (const validation of capability.validations) {
+        if (checkOperatorValidation(repaired, capability, validation).valid) {
+          kept.push(validation)
+        } else {
+          stripped += 1
+          report.strippedValidations.push({
+            capabilityId: capability.id,
+            l3Id: validation?.l3Id ?? null,
+            outcome: validation?.outcome ?? null,
+            createdBy: validation?.createdBy ?? null,
+          })
+        }
+      }
+      if (kept.length !== capability.validations.length) capability.validations = kept
+    }
+    return stripped
+  }
+
+  // 1) Legacy/model validations are never evidence: remove them before
+  //    evaluating whether an active capability can stay active.
+  stripInvalidValidations()
+
+  // 2) Active L3 that fails the current evidence predicate is demoted.
+  for (const experience of repaired.experiences) {
+    if (experience?.status !== 'active') continue
+    const derived = uniqIds(experience.derivedFrom)
+    const evidence = activationEvidenceForRecord(repaired, 'experience', experience)
+    const reason = derived.length < minL2
+      ? 'insufficient-l2'
+      : evidence.inactiveDerivedIds.length > 0
+        ? 'inactive-source'
+        : evidence.primaryFamilies.length < 2
+          ? 'insufficient-primary-families'
+          : evidence.untrustedOnly
+            ? 'untrusted-only'
+            : (evidence.liveDerivedCount < minL2 ? 'insufficient-live-l2' : null)
+    if (reason !== null) {
+      demote('experience', experience, reason)
+      report.demotedExperiences.push(experience.id)
+    }
+  }
+
+  // 3) Experience demotions can invalidate operator validations that pointed
+  //    at them; strip again before judging L4.
+  stripInvalidValidations()
+
+  // 4) Active L4 that fails checkCapabilityEvidence (and is not manually
+  //    acceptable under the structural rules) is demoted.
+  for (const capability of repaired.capabilities) {
+    if (capability?.status !== 'active') continue
+    const check = checkCapabilityEvidence(repaired, capability)
+    if (check.ok || check.manualOk) continue
+    demote('capability', capability, 'l4-evidence-failed')
+    report.demotedCapabilities.push(capability.id)
+  }
+
+  // 5) Active L2 that fails the current support predicate is demoted.
+  for (const key of repaired.keys) {
+    if (key?.status !== 'active') continue
+    const evidence = activationEvidenceForRecord(repaired, 'key', key)
+    const accepted = key.userAccepted === true || key.migrationAccepted === true
+    const bad = evidence.details.length === 0
+      || (evidence.untrustedOnly && !accepted)
+      || (evidence.primaryDetails.length === 0 && !accepted)
+    if (!bad) continue
+    demote('key', key, evidence.details.length === 0
+      ? 'no-resolvable-evidence'
+      : evidence.untrustedOnly ? 'untrusted-only' : 'primary-evidence-not-supporting')
+    report.demotedKeys.push(key.id)
+  }
+
+  // 6) Recompute read-only projections so they match the repaired evidence.
+  for (const experience of repaired.experiences) {
+    if (experience === null || typeof experience !== 'object') continue
+    try {
+      if (experience.support !== undefined) experience.support = computeExperienceSupport(repaired, experience)
+      if (experience.confidence !== undefined) experience.confidence = computeExperienceConfidence(repaired, experience)
+    } catch { /* leave the record; validation below reports any real mismatch */ }
+  }
+  for (const capability of repaired.capabilities) {
+    if (capability === null || typeof capability !== 'object') continue
+    try {
+      if (capability.confidence !== undefined) capability.confidence = computeCapabilityConfidence(repaired, capability)
+    } catch { /* ignore */ }
+  }
+
+  const after = validateStore(repaired, { config })
+  const changed = before.errors.length > 0 && after.ok
+  const demotedCount = report.demotedKeys.length + report.demotedExperiences.length
+    + report.demotedCapabilities.length + report.strippedValidations.length
+  if (!after.ok || demotedCount === 0) {
+    return { ok: false, changed: false, store, errors: after.errors, beforeErrors: before.errors, report }
+  }
+  report.changed = changed
+  return { ok: after.ok, changed, store: after.ok ? repaired : store, errors: after.errors, beforeErrors: before.errors, report }
 }
 
 /** Is a detail's status change (recorded -> corrected) the only allowed L1 edit? */

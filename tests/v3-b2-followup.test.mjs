@@ -314,7 +314,9 @@ test('v3 B2: forgetting a key keeps a healthy sibling sharing its root visible a
   try {
     const d1 = detail('SECRET-D1 alpha', 's1', 1)
     const d2 = detail('The healthy sibling note beta.', 's1', 2)
-    const k1 = key('Combined key SECRET-D1 alpha', [d1.id, d2.id], 'SECRET-TITLE-K1')
+    // Statements must be substantively grounded in their cited details: a
+    // short quote plus padding no longer supports an active key (B3-A followup).
+    const k1 = key('SECRET-D1 alpha', [d1.id, d2.id], 'SECRET-TITLE-K1')
     const kUnrelated = key('Sibling note beta matters', [d2.id], 'Unrelated K')
     await env.repo.commit((draft) => {
       draft.details.push(d1, d2)

@@ -457,6 +457,11 @@ export async function importBundle(repo, bundleOrText, { trust = 'untrusted', no
       createdRevision: nextRevision,
       legacyId: legacyIdOf(record),
     }
+    // P1-4: imported L1 is always downgraded to checkpoint, and a grounding
+    // marker is only legal on primary details. Drop primary-only markers so a
+    // store containing grounded captured primaries round-trips through
+    // export -> import and still passes validateStore.
+    delete detail.grounding
     // corrects -> remap; drop references to details that are not in the bundle
     if (Array.isArray(record.corrects)) {
       const mapped = remapRefs(record.corrects, 'detail', idMap)

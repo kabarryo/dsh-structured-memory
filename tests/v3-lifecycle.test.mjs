@@ -614,7 +614,7 @@ async function seedPurgeWorld(env, now = NOW) {
     source: { sessionId: 'sess-public', seq: 1, actor: 'user', at },
   }, { revision: 1, now })
   const k1 = makeKey({
-    title: 'Coffee focus', statement: 'Coffee helps the workspace focus', kind: 'fact',
+    title: 'Coffee focus', statement: 'Public ordinary note about coffee and focus.', kind: 'fact',
     importance: 3, status: 'active', derivedFrom: [d1.id],
     scope: { level: 'global' }, tags: ['public'], trust: 'standard',
   }, { revision: 1, now })
@@ -647,7 +647,7 @@ async function seedPurgeWorld(env, now = NOW) {
     scope: { level: 'global' }, tags: ['vault'], trust: 'standard',
   }, { revision: 2, now })
   const k4 = makeKey({
-    title: 'Vault rotation schedule', statement: 'The vault rotates on Friday afternoons', kind: 'fact',
+    title: 'Vault rotation schedule', statement: 'Vault rotation happens every Friday', kind: 'fact',
     importance: 3, status: 'active', derivedFrom: [d3.id],
     scope: { level: 'global' }, tags: ['vault'], trust: 'standard',
   }, { revision: 2, now })
@@ -1007,7 +1007,7 @@ test('purgeText: erases every occurrence of the text across layers, older genera
       source: { sessionId: 'sess-p', seq: 2, actor: 'user', at },
     }, { revision: 3, now: NOW })
     const k3 = makeKey({
-      title: 'Another public key', statement: 'Public notes should survive the purge', kind: 'fact',
+      title: 'Another public key', statement: 'Another public note that should survive.', kind: 'fact',
       importance: 3, status: 'active', derivedFrom: [d3.id], scope: { level: 'global' }, tags: ['public'], trust: 'standard',
     }, { revision: 3, now: NOW })
     await env.repo.commit((draft) => { draft.details.push(d3); draft.keys.push(k3) }, { baseRevision: 2, reason: 'seed:r3', now: NOW })

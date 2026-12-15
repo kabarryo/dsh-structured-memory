@@ -1249,7 +1249,7 @@ test('v3-dream-core: L4 with two real contexts auto-activates (balanced/autonomo
     keys: [
       key('k_pin', { statement: '备份策略采用每日快照', derivedFrom: ['d_pin'], pin: true }),
       key('k_s', { statement: '部署端口固定使用 8080', derivedFrom: ['d_a'], subjectKey: 'deploy.port', kind: 'constraint' }),
-      key('k_conf', { statement: '工作区端口固定为 8080', derivedFrom: ['d_a'], subjectKey: 'workspace.port', kind: 'constraint' }),
+      key('k_conf', { statement: '部署端口固定使用 8080', derivedFrom: ['d_a'], subjectKey: 'workspace.port', kind: 'constraint' }),
     ],
     experiences: [], capabilities: [], suppressions: [],
   })

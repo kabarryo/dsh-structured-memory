@@ -1194,19 +1194,23 @@ function opCreateCapability(ctx, i, opDef) {
   const derivedFrom = uniqStrings(opDef.derivedFrom)
   const rawSupersedes = uniqStrings(opDef.supersedes ?? [])
   let ok = checkRefs(ctx, i, 'derivedFrom', derivedFrom, 'experience')
-  ok = checkRefs(ctx, i, 'supersedes', rawSupersedes, 'experience') && ok
+  // supersedes on a capability targets OLD CAPABILITIES (the patch schema
+  // validates it against OP_TARGET_LAYER 'capability'). Using the experience
+  // layer here previously made the gate compare L4 evidence against L3
+  // evidence and transitioned the wrong collection.
+  ok = checkRefs(ctx, i, 'supersedes', rawSupersedes, 'capability') && ok
   if (!ok) return { decision: 'reject', tmpId }
   if (derivedFrom.some((id) => isDeadRecord(getRecord(ctx.store, 'experience', id)))) return softReject(ctx, i, 'suppressed', { tmpId })
   if (checkSuppressionGate(ctx, i, 'create_capability', opDef)) return { decision: 'reject', reasons: ['suppressed'], tmpId }
-  const supersedes = rawSupersedes.filter((id) => !isDeadRecord(getRecord(ctx.store, 'experience', id)))
+  const supersedes = rawSupersedes.filter((id) => !isDeadRecord(getRecord(ctx.store, 'capability', id)))
   // E3: model-supplied validations never exist on a new capability. Only the
   // plugin/operator validation helper may append operator-signed validations.
   const validations = []
-  const oldRecords = supersedes.map((id) => getRecord(ctx.store, 'experience', id))
+  const oldRecords = supersedes.map((id) => getRecord(ctx.store, 'capability', id))
   let bad = false
   for (const old of oldRecords) {
-    if (!canTransition('experience', old.status, 'superseded')) {
-      opError(errors, i, 'invalid-transition', `ops[${i}].supersedes: experience ${old.id} cannot transition ${old.status} -> superseded`, { ref: old.id })
+    if (!canTransition('capability', old.status, 'superseded')) {
+      opError(errors, i, 'invalid-transition', `ops[${i}].supersedes: capability ${old.id} cannot transition ${old.status} -> superseded`, { ref: old.id })
       bad = true
     }
   }
@@ -1237,13 +1241,13 @@ function opCreateCapability(ctx, i, opDef) {
   const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
   const autoOk = check.ok && !ev.untrustedOnly
   const gate = supersedeGate(ctx, {
-    layer: 'experience',
+    layer: 'capability',
     oldRecords,
     newEvidence: ev,
     reason: undefined,
     userAccept,
-    oldTextOf: (old) => joinTextFields(old, L3_TEXT_FIELDS),
-    newText: joinTextFields(baseInput, L3_TEXT_FIELDS),
+    oldTextOf: (old) => joinTextFields(old, L4_TEXT_FIELDS),
+    newText: joinTextFields(baseInput, L4_TEXT_FIELDS),
   })
   const reasons = []
   let decision = 'accept'
@@ -1282,12 +1286,12 @@ function opCreateCapability(ctx, i, opDef) {
     ? gate.allowed
     : (finalStatus === 'active' ? oldRecords : [])
   for (const old of supersedeInAccept) {
-    acceptEffects.push({ kind: 'set', collection: 'experiences', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
+    acceptEffects.push({ kind: 'set', collection: 'capabilities', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
   }
   const reviewEffects = [{ kind: 'append', collection: 'capabilities', record: draftRecord, tmpId }]
   if (decision !== 'accept') {
     for (const old of gate.allowed) {
-      reviewEffects.push({ kind: 'set', collection: 'experiences', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
+      reviewEffects.push({ kind: 'set', collection: 'capabilities', id: old.id, fields: { status: 'superseded', supersededBy: recordId } })
     }
   }
   return {

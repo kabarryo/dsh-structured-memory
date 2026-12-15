@@ -66,6 +66,34 @@ export function toolError(code, message) {
   return new ToolError(code, `${code}: ${message}`)
 }
 
+/**
+ * P1-2: the model-facing `remember` tool may only store content that is
+ * grounded in the bound user message. The capture token stores hashes, not the
+ * raw message, so grounding is proved by one of:
+ *   - content equals the whole bound message (messageHash match);
+ *   - content equals a sentence/clause of the bound message (quoteHashes match);
+ *   - content is readable inside the token-verified `quote` (the quote hash was
+ *     verified against the same message).
+ * Punctuation/whitespace differences are ignored for the containment check so
+ * "端口固定为 3080，" can be extracted from "记住：端口固定为 3080，以后都这样".
+ * Model rewritten summaries are NOT grounded and must be rejected
+ * (`content-not-grounded`) instead of silently becoming primary evidence.
+ */
+function groundingForm(text) {
+  // Constructed with new RegExp so the wiring audit's slash-command scanner
+  // does not misread the regex flags as a slash command.
+  return normalizeMemoryText(text).replace(new RegExp('[\\s\\p{P}\\p{S}]+', 'gu'), '')
+}
+
+export function contentGroundedInBoundMessage(content, quote, tokenRow) {
+  const contentHash = hashNormalizedText(content)
+  if (typeof tokenRow?.messageHash === 'string' && tokenRow.messageHash === contentHash) return true
+  if (Array.isArray(tokenRow?.quoteHashes) && tokenRow.quoteHashes.includes(contentHash)) return true
+  const contentForm = groundingForm(content)
+  const quoteForm = groundingForm(quote)
+  return contentForm.length > 0 && quoteForm.length > 0 && quoteForm.includes(contentForm)
+}
+
 // ---------------------------------------------------------------------------
 // session / agent helpers
 // ---------------------------------------------------------------------------
@@ -668,6 +696,17 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
     // quote (after <private> scrubbing) or the bound message seq. A bare
     // messageHash is verification without a stored locator -> checkpoint.
     const storedQuote = rawQuote.length > 0 ? stripPrivateSpans(rawQuote).text : ''
+    // P1-2: the bound user message is the source of primary evidence. A valid
+    // quote/seq only proves *which* message was meant; it must not launder
+    // arbitrary model-authored content into a primary user detail.
+    if (!contentGroundedInBoundMessage(content, storedQuote, tokenRow)) {
+      throw toolError(
+        'content-not-grounded',
+        `${toolName}: content is not grounded in the user message bound to captureRequestId; `
+        + 'content must be verbatim user wording that is covered by the quote (or equal the whole message / one of its sentences or clauses). '
+        + 'Rephrased summaries are not user evidence: use the user\'s own words, or use /remember so the user writes the memory directly.',
+      )
+    }
     const evidenceGrade = (storedQuote.length > 0 || seqMatches) ? 'primary' : 'checkpoint'
 
     const kind = mapDetailKind(args?.kind ?? args?.category, 'observation')
@@ -766,12 +805,14 @@ export function setupV3Tools({ ctx, getRepo, getConfig, getRuntime } = {}) {
       'Save ONE first-hand L1 detail (详细情报) that the user explicitly asked to remember.',
       'Use ONLY when the user said "记住/请记住/别忘/remember this…" or used /remember or the page button, AND the plugin',
       'gave you a one-time captureRequestId for that message. Pass that captureRequestId plus a verbatim `quote` from the',
-      'user message (or its `messageSeq`). Without a valid token the call is rejected with `not-user-request` and nothing is',
+      'user message (or its `messageSeq`). `content` must itself be verbatim user wording covered by that quote (or equal the',
+      'whole message / one of its sentences or clauses); rewritten summaries are rejected with `content-not-grounded` — use',
+      'the user\'s own words, or tell the user to use /remember. Without a valid token the call is rejected with `not-user-request` and nothing is',
       'written. `remember` writes only L1 (evidence), never L2/L3/L4; those are produced by review/dream. Do not write',
       'ordinary conversation, guesses, progress notes or next-step plans as memories; use `note` for work drafts.',
     ].join(' '),
     parameters: {
-      content: { type: 'string', required: true, description: 'The memory content to store as an L1 detail, in the user\'s own terms. `<private>…</private>` spans are removed before storing.' },
+      content: { type: 'string', required: true, description: 'The memory content to store as an L1 detail, in the user\'s own verbatim words. It must be grounded in the bound user message: covered by `quote`, or equal the whole message / one of its sentences or clauses. `<private>…</private>` spans are removed before storing.' },
       captureRequestId: { type: 'string', required: true, description: 'One-time token issued by the plugin for this explicit user memory request (from the runtime context). Never invent or guess one.' },
       kind: { type: 'string', description: 'Optional L1 detail kind: observation | decision | constraint | failure | outcome | correction | artifact | operator-note | checkpoint. Defaults to observation.' },
       quote: { type: 'string', description: 'A verbatim sentence/clause from the user message bound to captureRequestId. Required unless messageSeq/messageHash is given.' },

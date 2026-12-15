@@ -704,6 +704,20 @@ function primaryEligibility(message) {
 }
 
 /**
+ * Truncate to a verbatim prefix without adding an ellipsis. The configured
+ * maxRecordChars bound is applied BEFORE grounding verification: a prefix of a
+ * verbatim message is still a verbatim contiguous substring (and still covered
+ * by the quote), whereas truncateChars' trailing "…" is not in the message and
+ * would make the captured primary fail validation and get dropped.
+ */
+function verbatimPrefix(text, maxChars) {
+  const source = String(text ?? '')
+  const chars = Array.from(source)
+  if (chars.length <= maxChars) return source
+  return chars.slice(0, maxChars).join('')
+}
+
+/**
  * E2: a candidate may only be primary when its content is a VERBATIM contiguous
  * normalized substring of the matched shadowed message and the verified quote
  * covers it (content is a normalized substring of quote), with a minimum
@@ -1827,7 +1841,14 @@ export async function captureCompaction(input = {}) {
             suppressedAudit.push({ tmpId: candidate.tmpId, reason: 'suppressed', audit: auditFingerprint(candidate.content) })
             continue
           }
-          const contentHash = hashNormalizedText(candidate.content)
+          // P3: apply the per-record content bound before the verbatim
+          // grounding check, so an over-long verbatim candidate is truncated
+          // to a grounded prefix instead of being dropped as invalid.
+          const maxContent = Math.min(MAX_DETAIL_CONTENT_CHARS, Math.max(100, Number(cfg?.validation?.maxRecordChars) || 8000))
+          const boundedCandidate = candidate.content.length > maxContent
+            ? { ...candidate, content: verbatimPrefix(candidate.content, maxContent) }
+            : candidate
+          const contentHash = hashNormalizedText(boundedCandidate.content)
           if (seenContent.has(contentHash)) {
             dropped.push({ tmpId: candidate.tmpId, reason: 'duplicate-content' })
             continue
@@ -1838,7 +1859,7 @@ export async function captureCompaction(input = {}) {
           let primary = eligibility.primary
           let actor = eligibility.actor
           if (primary) {
-            const grounding = assessCandidateGrounding(candidate, matched)
+            const grounding = assessCandidateGrounding(boundedCandidate, matched)
             if (!grounding.ok) {
               // Not verbatim-grounded: store as non-evidence checkpoint and
               // record why, never primary.
@@ -1850,7 +1871,7 @@ export async function captureCompaction(input = {}) {
           let detail
           try {
             detail = buildCandidateDetail({
-              candidate,
+              candidate: boundedCandidate,
               matched,
               primary,
               actor,
