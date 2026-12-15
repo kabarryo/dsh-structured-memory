@@ -1929,6 +1929,15 @@ function destHint(value) {
       '.dsv-op-kv dd{margin:0;color:var(--dsv-text);overflow-wrap:anywhere;white-space:pre-wrap}',
       '.dsv-op-more{margin-top:5px;font-size:10.5px;color:var(--dsv-muted)}',
       '.dsv-op-more summary{cursor:pointer;outline:none}',
+      '.dsv-op-diff{margin-top:6px;padding:6px 8px;border:1px solid var(--dsv-border);border-radius:8px;background:var(--dsv-panel-2);font-size:11px;line-height:1.55}',
+      '.dsv-op-diff-title{font-weight:650;color:var(--dsv-muted);font-size:10.5px;margin-bottom:3px}',
+      '.dsv-op-change{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;padding:2px 0}',
+      '.dsv-op-change+.dsv-op-change{border-top:1px dashed var(--dsv-border)}',
+      '.dsv-op-change-field{font-weight:650;color:var(--dsv-muted);min-width:58px}',
+      '.dsv-op-change-before{color:var(--dsv-faint);overflow-wrap:anywhere}',
+      '.dsv-op-change-after{color:var(--dsv-text);overflow-wrap:anywhere}',
+      '.dsv-op-change-note{flex:1 1 100%;color:var(--dsv-faint);font-size:10.5px;overflow-wrap:anywhere}',
+      '.dsv-op-diff-note{margin-top:5px;font-size:10.5px;color:var(--dsv-muted)}',
       '.dsv-table{display:flex;flex-direction:column;gap:0}',
       '.dsv-table-row{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px dashed var(--dsv-border);font-size:11.5px;flex-wrap:wrap}',
       '.dsv-table-row:first-child{border-top:0}',
@@ -2193,6 +2202,70 @@ function destHint(value) {
         flag_review: '提交复核',
       }
       return map[op && op.op] || (op && op.op) || 'op'
+    }
+
+    const V3_DIFF_FIELD_LABEL = {
+      statement: '命题', title: '标题', kind: '类型', importance: '重要度', scope: '范围', tags: '标签',
+      subjectKey: '主题键', profileSection: '画像分区', derivedFrom: '派生自',
+      situation: '情境', insight: '洞见', action: '做法', outcome: '结果', limits: '边界',
+      principle: '原则', trigger: '触发', guardrails: '护栏', procedure: '步骤',
+      validations: '验证记录', context: '情境上下文', status: '状态', mergedFrom: '合并来源', from: '并入条目',
+    }
+
+    // U2: production dream patches never carry usage/model. Real values live
+    // on artifact.job / artifact.validation (bridge also lifts them to the
+    // review view top level; both are accepted here, artifact fields first).
+    function v3ReviewMeta(artifact, top) {
+      const job = (artifact && artifact.job) || {}
+      const validation = (artifact && artifact.validation) || {}
+      const payload = job && job.payload && typeof job.payload === 'object' ? job.payload : {}
+      const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n) : 0 }
+      const pickUsage = (raw) => {
+        if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return null
+        const inputTokens = num(raw.inputTokens !== undefined ? raw.inputTokens : raw.input)
+        const outputTokens = num(raw.outputTokens !== undefined ? raw.outputTokens : raw.output)
+        const cacheTokens = raw.cacheTokens !== undefined
+          ? num(raw.cacheTokens)
+          : num(raw.cacheReadTokens) + num(raw.cacheWriteTokens)
+        const totalTokens = raw.totalTokens !== undefined && Number(raw.totalTokens) > 0
+          ? num(raw.totalTokens)
+          : inputTokens + outputTokens + cacheTokens
+        return { inputTokens, outputTokens, cacheTokens, totalTokens }
+      }
+      const rawUsage = [job.usage, validation.usage, top && top.usage]
+        .find((u) => u !== null && typeof u === 'object' && !Array.isArray(u) &&
+          ['inputTokens', 'input', 'outputTokens', 'output', 'cacheTokens', 'cacheReadTokens', 'cacheWriteTokens', 'totalTokens']
+            .some((field) => u[field] !== undefined && u[field] !== null)) || null
+      const usage = pickUsage(rawUsage)
+      const str = (v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : '')
+      const model = str(job.model) || str(validation.model) || str(payload.model) || str(top && top.model) || null
+      const provider = str(job.provider) || str(validation.provider) || str(payload.provider) || str(top && top.provider) || null
+      const reasoningEffort = str(job.reasoningEffort) || str(validation.reasoningEffort) || str(top && top.reasoningEffort) || null
+      return { usage, model, provider, reasoningEffort }
+    }
+
+    function v3ReviewUsageText(usage) {
+      if (usage === null || usage === undefined) return '—（artifact 未记录用量）'
+      const bits = ['in ' + (usage.inputTokens || 0), 'out ' + (usage.outputTokens || 0)]
+      if ((usage.cacheTokens || 0) > 0) bits.push('cache ' + usage.cacheTokens)
+      bits.push('合计 ' + (usage.totalTokens || 0) + ' tokens')
+      return bits.join(' · ')
+    }
+
+    function v3ReviewModelText(meta) {
+      if (!meta || (!meta.model && !meta.provider)) return '—（artifact 未记录模型）'
+      const base = meta.provider ? (meta.provider + '/' + (meta.model || '?')) : meta.model
+      return base + (meta.reasoningEffort ? ' · 档位 ' + meta.reasoningEffort : '')
+    }
+
+    function v3DiffValue(value) {
+      if (value === null || value === undefined) return '∅'
+      let text
+      if (typeof value === 'string') text = value.length === 0 ? '（空）' : '「' + value + '」'
+      else if (typeof value === 'number' || typeof value === 'boolean') text = String(value)
+      else text = JSON.stringify(value)
+      text = String(text).replace(/\s+/g, ' ')
+      return text.length > 180 ? text.slice(0, 179) + '…' : text
     }
 
     let v3Csrf = null
@@ -2827,10 +2900,14 @@ function destHint(value) {
       function renderInjectionCard() {
         const injection = overview && overview.injection ? overview.injection : null
         const metrics = injection && injection.metrics ? injection.metrics : null
+        const cardCurrentRev = injection && injection.currentRevision !== undefined && injection.currentRevision !== null
+          ? injection.currentRevision
+          : (overview && overview.revision !== undefined && overview.revision !== null ? overview.revision : null)
         if (metrics === null) {
           return h('div', { className: 'dsv-card' }, [
             h('div', { key: 'h', className: 'dsv-card-head' }, [h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('spark', 14), '注入配额'])]),
             h('div', { key: 'e', className: 'dsv-empty' }, [h('div', { key: 't', className: 'dsv-empty-title' }, '尚未组装注入快照'), h('div', { key: 'h', className: 'dsv-empty-hint' }, '下一次会话组装或点击「刷新注入快照」后会显示分层配额。')]),
+            h('div', { key: 'pin', className: 'dsv-pin' }, '未 pin · 以当前修订 rev ' + (cardCurrentRev === null ? '—' : cardCurrentRev) + ' 为准（尚无已组装的会话快照）'),
           ])
         }
         const total = metrics.totalBytes || 1
@@ -2844,8 +2921,35 @@ function destHint(value) {
         for (const layer of usedLayers) segs.push(h('span', { key: layer.layer, style: { flex: String(layer.bytes), background: colorOf[layer.layer] || 'var(--dsv-accent)' }, title: layer.chinese + ' ' + layer.bytes + ' B' }))
         if (usedLayers.length > 0 && reserve - Math.max(0, 0) > 0) segs.push(h('span', { key: 'reserve', style: { flex: String(Math.max(0, reserve * 0.35)), background: 'var(--dsv-panel-2)' }, title: '标签/提示预留' }))
         if (rest > 0) segs.push(h('span', { key: 'free', style: { flex: String(Math.max(0, rest - reserve * 0.0)), background: 'var(--dsv-panel-2)', opacity: 0.55 }, title: '未使用' }))
+        // U2 honesty: only a real cached session snapshot (runtime.getSnapshot)
+        // may be labelled pinned. Latest/live previews must say 未 pin.
         const pinRev = injection.pinnedRevision
-        const curRev = injection.revision
+        const curRev = cardCurrentRev
+        const shownRev = injection.revision
+        const isPinned = injection.pinned === true && pinRev !== null && pinRev !== undefined
+        const scopeText = injection.scope && injection.scope.summary
+          ? injection.scope.summary
+          : (injection.scope && Array.isArray(injection.scope.levels) ? injection.scope.levels.join(' + ') : null)
+        const sessionText = injection.sessionId || (injection.sessionSnapshot && injection.sessionSnapshot.sessionId) || null
+        let pinLine
+        if (isPinned) {
+          pinLine = '已 pin 会话快照：rev ' + pinRev
+            + (sessionText ? ' · 会话 ' + sessionText : '')
+            + (scopeText ? ' · scope ' + scopeText : '')
+            + (curRev !== null && curRev !== undefined && curRev > pinRev
+              ? '（当前 rev ' + curRev + '，有新修订——/memory refresh 或下一会话生效）'
+              : '（与当前修订一致）')
+        } else {
+          const mode = injection.mode
+          pinLine = '未 pin · 以当前修订 rev ' + (curRev === null || curRev === undefined ? '—' : curRev) + ' 为准'
+          if (mode === 'live-preview') pinLine += '（当前为未 pin 的实时预览，尚未组装会话快照）'
+          else if (mode === 'latest-snapshot') pinLine += '（当前显示为最近一次组装快照' + (shownRev !== null && shownRev !== undefined ? ' rev ' + shownRev : '') + '，非会话 pin）'
+          else if (mode === 'live-composed') pinLine += '（当前为当前修订的实时预览，非会话 pin）'
+          else pinLine += '（无会话级 pin 快照）'
+          if (injection.pinRevision !== null && injection.pinRevision !== undefined && injection.pinRevision !== pinRev) {
+            pinLine += ' · 已有 pin 登记 rev ' + injection.pinRevision + '，但会话快照尚未组装'
+          }
+        }
         return h('div', { className: 'dsv-card' }, [
           h('div', { key: 'h', className: 'dsv-card-head' }, [
             h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('spark', 14), '注入配额']),
@@ -2865,9 +2969,8 @@ function destHint(value) {
           h('div', { key: 'meta', className: 'dsv-pin' }, [
             'L1 详细情报默认不注入（0 B），用 recall_memory / get_memory 按需取。',
             h('br', { key: 'br' }),
-            pinRev !== null && pinRev !== undefined
-              ? ('会话 pin：rev ' + pinRev + (curRev !== null && curRev > pinRev ? '（当前 rev ' + curRev + '，有新修订——/memory refresh 或下一会话生效）' : '（已是最新）'))
-              : ('当前修订 rev ' + (curRev === null ? '—' : curRev) + '（首次组装时 pin 定）'),
+            pinLine,
+            isPinned ? null : h('span', { key: 'preview', className: 'dsv-chip solid', style: { marginLeft: '5px' } }, '非会话 pin · 预览'),
             ' · 估算口径：CJK-aware（中日韩约 0.7 tok/字），DSH len/4 粗估 ' + v3Tokens(metrics.tokens && metrics.tokens.dsh),
           ]),
           snapshotOpen ? h('pre', { key: 'pre', className: 'dsv-pre', style: { marginTop: '8px' } }, injection.text && injection.text.length > 0 ? injection.text : '（当前没有可注入的记忆；空层不占预算）') : null,
@@ -3193,6 +3296,7 @@ function destHint(value) {
         const patch = artifact.patch || {}
         const validation = artifact.validation || {}
         const rev = artifact.review || {}
+        const meta = v3ReviewMeta(artifact, review)
         const ops = reviewArtifactOps()
         const verdicts = reviewVerdicts()
         const status = rev.status || 'pending'
@@ -3246,8 +3350,8 @@ function destHint(value) {
           h('div', { key: 'title', className: 'dsv-detail-title' }, patch.summary || '梦境提案'),
           h('div', { key: 'meta', className: 'dsv-kv', style: { marginBottom: '8px' } }, [
             h('div', { key: 'base', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, 'baseRevision'), h('span', { key: 'v', className: 'dsv-kv-val' }, String(baseShown === null ? '—' : baseShown) + (currentForStale !== null && currentForStale !== undefined ? ' / 当前 ' + currentForStale : ''))]),
-            h('div', { key: 'model', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '模型'), h('span', { key: 'v', className: 'dsv-kv-val' }, String(patch.model || artifact.job?.model || '—'))]),
-            h('div', { key: 'usage', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, 'usage'), h('span', { key: 'v', className: 'dsv-kv-val' }, patch.usage ? ('in ' + (patch.usage.inputTokens || 0) + ' / out ' + (patch.usage.outputTokens || 0)) : '—')]),
+            h('div', { key: 'model', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '模型'), h('span', { key: 'v', className: 'dsv-kv-val' }, v3ReviewModelText(meta))]),
+            h('div', { key: 'usage', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '用量'), h('span', { key: 'v', className: 'dsv-kv-val' }, v3ReviewUsageText(meta.usage))]),
             h('div', { key: 'time', className: 'dsv-kv-item' }, [h('span', { key: 'l', className: 'dsv-kv-label' }, '创建'), h('span', { key: 'v', className: 'dsv-kv-val' }, v3Time(rev.createdAt || patch.createdAt || artifact.job?.createdAt))]),
           ]),
           isStale ? h('div', { key: 'stale', className: 'dsv-alert warn', style: { marginBottom: '8px' } }, [
@@ -3277,6 +3381,26 @@ function destHint(value) {
             const reasons = (revOp && Array.isArray(revOp.reasons) && revOp.reasons.length > 0)
               ? revOp.reasons
               : (verdict && Array.isArray(verdict.reasons) ? verdict.reasons : [])
+            // U2: old→new diff. `before` values are derived by the bridge/command
+            // from the generation at review.baseRevision (create ops: old=∅).
+            const diffOp = (review.diff && Array.isArray(review.diff.ops))
+              ? (review.diff.ops.find((entry) => entry && entry.index === index) || null)
+              : null
+            const changes = diffOp && Array.isArray(diffOp.changes) ? diffOp.changes : []
+            const diffTitle = '旧值 → 新值'
+              + (diffOp && diffOp.isCreate ? '（新建，旧值 ∅）' : (diffOp && diffOp.beforeSource === 'current' ? '（旧值取自当前库；base 修订不可读）' : (diffOp && diffOp.beforeSource === 'unavailable' ? '（旧值不可读）' : '')))
+            const diffNode = changes.length > 0
+              ? h('div', { key: 'diff', className: 'dsv-op-diff' }, [
+                  h('div', { key: 'dh', className: 'dsv-op-diff-title' }, diffTitle),
+                  ...changes.map((change, ci) => h('div', { key: 'c' + ci, className: 'dsv-op-change' }, [
+                    h('span', { key: 'f', className: 'dsv-op-change-field' }, V3_DIFF_FIELD_LABEL[change.field] || change.field),
+                    h('span', { key: 'b', className: 'dsv-op-change-before' }, '旧：' + (change.beforeAvailable === false ? '旧值不可读' : v3DiffValue(change.before))),
+                    h('span', { key: 'a', className: 'dsv-op-change-after' }, '新：' + v3DiffValue(change.after)),
+                    change.proposed !== undefined ? h('span', { key: 'p', className: 'dsv-op-change-note' }, '拟议：' + v3DiffValue(change.proposed)) : null,
+                    change.note ? h('span', { key: 'n', className: 'dsv-op-change-note' }, change.note) : null,
+                  ]))
+                ])
+              : (diffOp && diffOp.note ? h('div', { key: 'diffnote', className: 'dsv-op-diff-note' }, diffOp.note) : null)
             return h('div', { key: 'op' + index, className: 'dsv-op', 'data-picked': picked ? '1' : '0' }, [
               pending && !isStale && isPendingOp && isAcceptableOp ? h('input', { key: 'c', type: 'checkbox', checked: picked, 'aria-label': '选择 op ' + index + '（待人工确认）', style: { marginTop: '4px' }, onChange: (e) => setReviewPick(Object.assign({}, reviewPick, { [index]: e.target.checked })) }) : null,
               h('div', { key: 'b', className: 'dsv-op-body' }, [
@@ -3291,6 +3415,7 @@ function destHint(value) {
                   reasons.filter((r) => r !== 'conservative-step-confirmation').map((r) => h('span', { key: r, className: 'dsv-chip warn' }, v3ReasonText(r))),
                 ]),
                 fields.length === 0 ? h('div', { key: 'j', className: 'dsv-mono dsv-faint', style: { fontSize: '11px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, JSON.stringify(op)) : h('dl', { key: 'kv', className: 'dsv-op-kv', style: { margin: 0 } }, fields.flatMap((row, i) => [h('dt', { key: 'dt' + i }, row[0]), h('dd', { key: 'dd' + i }, row[1])])),
+                diffNode,
                 h('details', { key: 'more', className: 'dsv-op-more', open: rawOpen['o' + index] === true, onToggle: (e) => setRawOpen(Object.assign({}, rawOpen, { ['o' + index]: e.currentTarget.open })) }, [h('summary', { key: 's' }, '原始 op JSON'), h('pre', { key: 'p', className: 'dsv-pre', style: { marginTop: '5px', maxHeight: '180px' } }, JSON.stringify(op, null, 2))]),
               ]),
             ])

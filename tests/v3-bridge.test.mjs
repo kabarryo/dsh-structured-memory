@@ -448,6 +448,9 @@ test('v3 bridge: overview reports counts, active counts, injection metrics, mode
     assertEqual(j.injection.sessionId, 's1')
     assertEqual(j.injection.revision, 1)
     assertEqual(j.injection.pinnedRevision, null)
+    assertEqual(j.injection.pinned, false, 'no cached session snapshot yet → not pinned')
+    assertEqual(j.injection.mode, 'live-preview')
+    assertEqual(j.injection.currentRevision, 1)
     assertEqual(j.injection.newerThanPin, false)
     assert(j.injection.metrics !== null && typeof j.injection.metrics === 'object', 'injection metrics present')
     assertEqual(typeof j.injection.text, 'string')
@@ -464,13 +467,18 @@ test('v3 bridge: overview reports counts, active counts, injection metrics, mode
     assertEqual(j.pendingReviewCount, 0)
     assertEqual(j.pendingReviews, [])
 
-    // pin at rev 1, then commit rev 2 -> newerThanPin
+    // pin at rev 1, then commit rev 2 -> newerThanPin. This fake runtime has
+    // no cached session snapshot (`getSnapshot`), so the bridge must expose the
+    // registered pin revision but keep the live preview labelled unpinned.
     env.pins.pin('s1', 1)
     await env.repo.commit((draft) => { draft.details.push(makeDetailRecord('新增内容：端口是 8081', { sessionId: 's1', seq: 3 })) }, { reason: 'pin-test' })
     const pinned = await env.call({ view: 'overview', params: { sessionId: 's1' } })
     assertEqual(pinned.json.revision, 2)
     assertEqual(pinned.json.counts.details, 3)
-    assertEqual(pinned.json.injection.pinnedRevision, 1)
+    assertEqual(pinned.json.injection.pinnedRevision, null, 'no cached snapshot, so nothing is pinned content')
+    assertEqual(pinned.json.injection.pinned, false)
+    assertEqual(pinned.json.injection.mode, 'live-preview')
+    assertEqual(pinned.json.injection.pinRevision, 1, 'the pin registry revision is still surfaced honestly')
     assertEqual(pinned.json.injection.newerThanPin, true)
     assertEqual(pinned.json.injection.revision, 2)
 
@@ -976,7 +984,10 @@ test('v3 bridge: views derive the session from runtime.currentSessionId() when n
     let r = await env.call({ view: 'overview' })
     assertEqual(r.status, 200)
     assertEqual(r.json.injection.sessionId, 's1')
-    assertEqual(r.json.injection.pinnedRevision, 1)
+    assertEqual(r.json.injection.pinned, false)
+    assertEqual(r.json.injection.mode, 'live-preview')
+    assertEqual(r.json.injection.pinnedRevision, null)
+    assertEqual(r.json.injection.pinRevision, 1)
     const current = await env.repo.readCurrent()
     const d1 = current.store.details.find((detail) => detail.source.sessionId === 's1')
     r = await env.call({ view: 'get', params: { id: d1.id } })
@@ -992,6 +1003,7 @@ test('v3 bridge: views derive the session from runtime.currentSessionId() when n
     r = await env.call({ view: 'overview', params: { sessionId: 's2' } })
     assertEqual(r.json.injection.sessionId, 's2')
     assertEqual(r.json.injection.pinnedRevision, null)
+    assertEqual(r.json.injection.pinRevision, null)
     // refresh without body.sessionId falls back to currentSessionId
     r = await env.call({ method: 'POST', action: 'refresh', body: {} })
     assertEqual(r.status, 200, r.raw)

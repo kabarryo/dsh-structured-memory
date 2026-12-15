@@ -12,6 +12,7 @@ import { test, assert, assertEqual } from './lib/harness.mjs'
 import vm from 'node:vm'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { validatePatchShape } from '../src/dream/patch.js'
 
 const CLIENT_PATH = fileURLToPath(new URL('../client.js', import.meta.url))
 const SOURCE = fs.readFileSync(CLIENT_PATH, 'utf8')
@@ -77,7 +78,10 @@ function buildFixtures() {
     statusCounts: { detail: { recorded: 76, corrected: 1 }, key: { active: 32, candidate: 1 }, experience: { active: 2 }, capability: { active: 1 } },
     activeCounts: { keys: 32, experiences: 2, capabilities: 1 },
     injection: {
-      sessionId: 's1', revision: 4, pinnedRevision: 4, newerThanPin: false,
+      sessionId: 's1', mode: 'session-snapshot', pinned: true, revision: 4, pinnedRevision: 4,
+      pinRevision: 4, currentRevision: 4, newerThanPin: false,
+      scope: { levels: ['global', 'workspace', 'project'], summary: 'global + workspace + project' },
+      sessionSnapshot: { available: true, sessionId: 's1', revision: 4, scope: { levels: ['global', 'workspace', 'project'], summary: 'global + workspace + project' } },
       metrics: {
         revision: 4, totalBytes: 12288, reserveBytes: 1024, usedBytes: 1800, contentBytes: 1300,
         layers: [
@@ -125,18 +129,34 @@ function buildFixtures() {
   })
   const reviewArtifact = {
     ok: true, id: 'dream_gen_1', currentRevision: 4, stale: false, pendingOpIndexes: [0], artifact: {
-      job: { id: 'dream_gen_1', stage: 'generalize', status: 'awaiting_review', createdAt: NOW - 60000 },
+      job: {
+        id: 'dream_gen_1', stage: 'generalize', status: 'awaiting_review', createdAt: NOW - 60000,
+        model: 'deepseek-v4.1-flash', provider: 'opencode-go', reasoningEffort: 'high',
+        usage: { inputTokens: 400, outputTokens: 200, cacheTokens: 0, totalTokens: 600 },
+      },
       base: { baseRevision: 4 },
       patch: {
-        schema: 'dsm.dream.patch/1', stage: 'generalize', baseRevision: 4, summary: '跨情境原则', model: 'deepseek-v4.1-flash',
-        usage: { inputTokens: 400, outputTokens: 200 },
+        schema: 'dsm.dream.patch/1', stage: 'generalize', baseRevision: 4, summary: '跨情境原则',
         ops: [{
           op: 'create_capability', tmpId: 'c1', principle: '本地服务启动前同时核对端口与日志目录', trigger: '部署本地服务时',
           guardrails: ['不得跳过权限检查'], limits: '仅本机环境', procedure: ['确认端口', '确认日志可写'], derivedFrom: ['e_abc123', 'e_def456'],
         }],
       },
-      validation: { ok: true, errors: [], warnings: [], ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }] },
+      validation: {
+        ok: true, errors: [], warnings: [], model: 'deepseek-v4.1-flash', provider: 'opencode-go',
+        usage: { inputTokens: 400, outputTokens: 200, cacheTokens: 0, totalTokens: 600 },
+        ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }],
+      },
       review: { status: 'pending', baseRevision: 4, createdAt: NOW - 60000, pendingOpIndexes: [0], ops: [{ index: 0, op: 'create_capability', decision: 'review', reasons: ['l4-no-migration-validation'] }] },
+    },
+    diff: {
+      beforeRevision: 4, beforeSource: 'baseRevision', originalBeforeRevision: 4, originalBeforeSource: 'baseRevision',
+      ops: [{
+        index: 0, op: 'create_capability', targetId: 'c1', targetLayer: null, decision: 'review', pending: true,
+        isCreate: true, targetFound: false, beforeSource: 'none', beforeAvailable: true,
+        changes: [{ field: 'principle', before: null, after: '本地服务启动前同时核对端口与日志目录', beforeAvailable: true }],
+        note: null,
+      }],
     },
   }
   const dreams = {
@@ -318,7 +338,7 @@ test('v3 ui: overview renders KPIs, injection quota, migration wizard, timeline 
   const tree = await ui.render(ui.mod.__internals.V3Panel)
   const txt = textOf(tree)
   mustInclude(txt, ['结构化记忆', 'v3 · 四层模型', '概览', '详细情报', '关键信息', '持续经验', '泛化能力', '梦境与复核', '设置与数据'], 'hero/tabs')
-  mustInclude(txt, ['注入配额', '1,800 B / 12,288 B', '33/33 条', '2/2 条', '1/1 条', '会话 pin', 'L1 详细情报默认不注入'], 'injection')
+  mustInclude(txt, ['注入配额', '1,800 B / 12,288 B', '33/33 条', '2/2 条', '1/1 条', '已 pin 会话快照', 'rev 4', '会话 s1', 'scope global + workspace + project', 'L1 详细情报默认不注入'], 'injection')
   mustInclude(txt, ['自动梦境与当前状态', '今日 cycle', '模型', 'opencode-go/deepseek-v4.1-flash', '刷新注入快照', '运行 doctor'], 'ops')
   mustInclude(txt, ['修订时间线', '梦境 · generalize', '用户记住'], 'timeline')
   mustInclude(txt, ['检测到 v2 记忆数据，尚未迁移到 v3', '22 个会话', '33 个画像要点', '备份并迁移到 v3'], 'migration banner')
@@ -393,6 +413,12 @@ test('v3 ui: layer explorer lists items, opens evidence detail and fires feedbac
 
 test('v3 ui: dreams review shows structured ops/validator reasons and posts accept; settings save diffs only', async () => {
   const ui = loadPanel()
+  // Q1 producer shape: the review fixture's patch must be accepted by the
+  // production dream-patch validator and carry no envelope fields.
+  const fixturePatch = ui.fixtures.reviewArtifact.artifact.patch
+  const shape = validatePatchShape(fixturePatch, { stage: 'generalize', baseRevision: 4 })
+  assertEqual(shape.ok, true, `UI review patch fixture must pass validatePatchShape: ${JSON.stringify(shape.errors)}`)
+  assert(!Object.prototype.hasOwnProperty.call(fixturePatch, 'usage') && !Object.prototype.hasOwnProperty.call(fixturePatch, 'model'), 'patch fixture must not contain usage/model')
   let tree = await ui.render(ui.mod.__internals.V3Panel)
   const dreamsTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0]
   dreamsTab.props.onClick()
@@ -420,6 +446,8 @@ test('v3 ui: dreams review shows structured ops/validator reasons and posts acce
   tree = await ui.render(ui.mod.__internals.V3Panel)
   txt = textOf(tree)
   mustInclude(txt, ['新增泛化能力', '本地服务启动前同时核对端口与日志目录', '无迁移验证的 L4 需要人工确认', 'validator accept 0', 'review 1', '全部接受', '接受所选', '拒绝提案', '原始 op JSON'], 'review')
+  // U2: real artifact usage/model (job/validation, never patch) and old→new diff.
+  mustInclude(txt, ['opencode-go/deepseek-v4.1-flash', 'in 400', 'out 200', '合计 600 tokens', '旧值 → 新值（新建，旧值 ∅）', '旧：∅'], 'review usage/model + diff')
   assertEqual(byClass(tree, 'dsv-op').length, 1)
   // accept selected (all selected → null opIndexes)
   const accept = byText(tree, (el) => el.props.className === 'dsv-btn primary', '全部接受')[0]
@@ -722,4 +750,93 @@ test('v3 ui: "记住此条" entry shows an empty-input error, posts remember, an
   mustInclude(txt, ['已记住', 'd_remembered_1', '修订 5'], 'success notice')
   const cleared = findAll(tree, (el) => el.type === 'input' && el.props['aria-label'] === '手动记住内容')[0]
   assertEqual(cleared.props.value, '', 'input is cleared after a successful remember')
+})
+
+test('v3 ui: unpinned injection card explicitly says 未 pin and never claims a pinned session snapshot', async () => {
+  const ui = loadPanel((fixtures) => {
+    fixtures.overview.injection = {
+      ...fixtures.overview.injection,
+      mode: 'live-preview', pinned: false, pinnedRevision: null, pinRevision: 4,
+      currentRevision: 5, revision: 5, newerThanPin: true,
+      scope: { levels: ['global'], summary: 'global' },
+      sessionSnapshot: { available: false, sessionId: 's1', revision: null, scope: null },
+    }
+  })
+  const tree = await ui.render(ui.mod.__internals.V3Panel)
+  const txt = textOf(tree)
+  mustInclude(txt, ['注入配额', '未 pin · 以当前修订 rev 5 为准', '非会话 pin · 预览', '已有 pin 登记 rev 4，但会话快照尚未组装'], 'unpinned injection')
+  assert(!txt.includes('已 pin 会话快照'), 'unpinned live preview must not be labelled as a pinned snapshot')
+})
+
+test('v3 ui: pinned injection card shows the pinned snapshot revision/scope, not the current revision', async () => {
+  const ui = loadPanel((fixtures) => {
+    fixtures.overview.injection = {
+      ...fixtures.overview.injection,
+      mode: 'session-snapshot', pinned: true, pinnedRevision: 4, pinRevision: 4,
+      revision: 4, currentRevision: 5, newerThanPin: true,
+      scope: { levels: ['global', 'workspace'], summary: 'global + workspace' },
+      sessionSnapshot: { available: true, sessionId: 's1', revision: 4, scope: { levels: ['global', 'workspace'], summary: 'global + workspace' } },
+    }
+  })
+  const tree = await ui.render(ui.mod.__internals.V3Panel)
+  const txt = textOf(tree)
+  mustInclude(txt, ['已 pin 会话快照：rev 4', '会话 s1', 'scope global + workspace', '当前 rev 5，有新修订'], 'pinned injection')
+  assert(!txt.includes('未 pin'), 'a real cached session snapshot is pinned')
+})
+
+test('v3 ui: pending update review renders old→new diff values for changed fields', async () => {
+  const ui = loadPanel((fixtures) => {
+    const artifact = fixtures.reviewArtifact.artifact
+    artifact.patch.stage = 'integrate'
+    artifact.patch.ops = [{ op: 'update_key', id: 'k_abc123', statement: '端口改为 3081' }]
+    artifact.validation.ops = [{ index: 0, op: 'update_key', decision: 'review', reasons: ['protected-update'], protectedTarget: true }]
+    artifact.review.ops = [{ index: 0, op: 'update_key', decision: 'review', reasons: ['protected-update'], protectedTarget: true }]
+    artifact.review.pendingOpIndexes = [0]
+    artifact.review.acceptableOpIndexes = [0]
+    artifact.review.notAcceptableOpIndexes = []
+    fixtures.reviewArtifact.pendingOpIndexes = [0]
+    fixtures.reviewArtifact.acceptableOpIndexes = [0]
+    fixtures.reviewArtifact.notAcceptableOpIndexes = []
+    fixtures.reviewArtifact.diff = {
+      beforeRevision: 4, beforeSource: 'baseRevision', originalBeforeRevision: 4, originalBeforeSource: 'baseRevision',
+      ops: [{
+        index: 0, op: 'update_key', targetId: 'k_abc123', targetLayer: 'key', decision: 'review', pending: true,
+        isCreate: false, targetFound: true, beforeSource: 'baseRevision', beforeAvailable: true,
+        changes: [
+          { field: 'statement', before: '端口固定为 3080', after: '端口改为 3081', beforeAvailable: true },
+          { field: 'tags', before: ['e2e'], after: ['e2e', 'rename'], beforeAvailable: true },
+        ],
+        note: null,
+      }],
+    }
+    fixtures.dreams.pendingReviews[0].opCount = 1
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const txt = textOf(tree)
+  mustInclude(txt, [
+    '旧值 → 新值', '命题', '旧：「端口固定为 3080」', '新：「端口改为 3081」',
+    '标签', '旧：["e2e"]', '新：["e2e","rename"]', '受保护记录', '可接受 1 项',
+  ], 'pending update diff')
+  assertEqual(byClass(tree, 'dsv-op-diff').length, 1, 'one diff block for the pending op')
+})
+
+test('v3 ui: a review artifact without usage renders — honestly, never a fabricated in 0 / out 0', async () => {
+  const ui = loadPanel((fixtures) => {
+    const artifact = fixtures.reviewArtifact.artifact
+    delete artifact.job.usage
+    delete artifact.validation.usage
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const txt = textOf(tree)
+  mustInclude(txt, ['用量', '—（artifact 未记录用量）'], 'missing usage')
+  assert(!txt.includes('in 0'), 'missing usage must not be shown as fabricated zero tokens')
+  assert(!txt.includes('out 0'), 'missing usage must not be shown as fabricated zero tokens')
 })

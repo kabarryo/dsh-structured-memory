@@ -10,11 +10,15 @@
  * only manual trigger surface.
  */
 
-import { listPendingReviews, readDreamArtifacts } from './dream/queue.js'
+import { listPendingReviews, readDreamArtifacts, pendingOpAcceptability } from './dream/queue.js'
 import { recallMemory, getMemory } from './retrieval/expand.js'
 import { findRecord } from './schema/invariants.js'
 import { startOfLocalDay } from './util.js'
 import { resolve, join, isAbsolute } from 'node:path'
+import {
+  reviewMetaOf, reviewModelLabel, formatReviewUsage, loadReviewDiff,
+  buildReviewDiff, formatReviewDiffValue, DIFF_FIELD_LABELS,
+} from './review-view.js'
 
 export const DREAM_STAGES = ['integrate', 'distill', 'generalize', 'maintain']
 
@@ -46,12 +50,39 @@ function argText(rawInput) {
   return String(rawInput ?? '').trim()
 }
 
+/** Compact scope label without leaking workspace/project paths into chat text. */
+export function scopeSummaryOf(scopeCtx) {
+  if (scopeCtx === null || scopeCtx === undefined || typeof scopeCtx !== 'object') {
+    return { levels: ['global'], summary: 'global' }
+  }
+  const levels = ['global']
+  if (typeof scopeCtx.workspace === 'string' && scopeCtx.workspace.length > 0) levels.push('workspace')
+  const project = scopeCtx.project
+  const hasProject = typeof project === 'string'
+    ? project.length > 0
+    : (project !== null && project !== undefined && typeof project === 'object' &&
+      ((typeof project.root === 'string' && project.root.length > 0) || (typeof project.remote === 'string' && project.remote.length > 0)))
+  if (hasProject) levels.push('project')
+  return { levels, summary: levels.join(' + ') }
+}
+
+function injectionSnapshotLine(injection, revision) {
+  if (injection !== null && injection !== undefined && injection.pinned === true) {
+    const scope = injection.scope && injection.scope.summary
+      ? injection.scope.summary
+      : (Array.isArray(injection.scope && injection.scope.levels) ? injection.scope.levels.join(' + ') : null)
+    return `注入快照：已 pin 会话 ${injection.sessionId ?? '?'} 的 rev ${injection.revision ?? '?'}${scope ? ` · scope ${scope}` : ''}`
+  }
+  return `注入快照：未 pin · 以当前修订 rev ${revision === null || revision === undefined ? '—' : revision} 为准（非会话 pin；当前显示为最近一次组装/实时预览）`
+}
+
 export function memoryStatusText({ repo, config, revision, counts, active, injection, model, now = Date.now() }) {
   const lines = [
     `结构化记忆 v3 · 修订 ${revision}`,
     `L1 详细情报 ${counts.details ?? 0} 条（默认不注入，按需 recall/get）`,
     `L2 关键信息 ${counts.keys ?? 0} 条（active ${active?.keys ?? '?'}）· L3 持续经验 ${counts.experiences ?? 0} 条（active ${active?.experiences ?? '?'}）· L4 泛化能力 ${counts.capabilities ?? 0} 条（active ${active?.capabilities ?? '?'}）`,
-    `注入预算：总 ${config.budgets.totalBytes} B · 本次组装显示 ${injection ? injection.metrics.layers.map((layer) => `${layer.chinese} ${layer.shown}/${layer.total}`).join(' · ') : '未组装'}`,
+    `注入预算：总 ${config.budgets.totalBytes} B · 本次组装显示 ${injection !== null && injection !== undefined && injection.metrics !== null && injection.metrics !== undefined && Array.isArray(injection.metrics.layers) ? injection.metrics.layers.map((layer) => `${layer.chinese} ${layer.shown}/${layer.total}`).join(' · ') : '未组装'}`,
+    injectionSnapshotLine(injection, revision),
     model === null || model === undefined
       ? '记忆模型：未选择 —— capture-extract / dream 不会运行；到 插件页 → 设置 里由你选择 provider/model（本插件不会借用当前会话模型）'
       : `记忆模型：${model.provider}/${model.model}${model.reasoningEffort ? ` · 档位 ${model.reasoningEffort}` : ''}`,
@@ -85,7 +116,7 @@ export function formatDreamResult(result) {
   return lines.join('\n')
 }
 
-export function formatReviewArtifact(artifact, id = null) {
+export function formatReviewArtifact(artifact, id = null, options = {}) {
   if (artifact === null || artifact === undefined) return `没有找到待复核的梦境 ${id ?? ''}。`
   const review = artifact.review ?? {}
   const patch = artifact.patch ?? {}
@@ -93,18 +124,33 @@ export function formatReviewArtifact(artifact, id = null) {
   const ops = Array.isArray(patch.ops) ? patch.ops : []
   const verdicts = {}
   if (Array.isArray(validation.ops)) for (const entry of validation.ops) if (Number.isInteger(entry?.index)) verdicts[entry.index] = entry
-  const pendingIndexes = Array.isArray(review.pendingOpIndexes)
-    ? review.pendingOpIndexes
-    : Object.values(verdicts).filter((entry) => entry?.decision === 'review').map((entry) => entry.index)
-  const acceptableOpIndexes = Array.isArray(review.acceptableOpIndexes)
-    ? review.acceptableOpIndexes
-    : pendingIndexes
+  const revOps = {}
+  if (Array.isArray(review.ops)) for (const entry of review.ops) if (Number.isInteger(entry?.index)) revOps[entry.index] = entry
+  // Same acceptance computation as the bridge/UI (pendingOpAcceptability):
+  // only pending ops can be acceptable; legacy artifacts without the field
+  // treat every pending op as acceptable.
+  const acceptability = pendingOpAcceptability(review)
+  const pendingIndexes = acceptability.pendingOpIndexes
+  const acceptableOpIndexes = acceptability.acceptableOpIndexes
   const acceptableSet = new Set(acceptableOpIndexes)
   const pendingSet = new Set(pendingIndexes)
   const pending = review.status === 'pending' || review.status === 'partial'
+  // U2: usage/model live on artifact.job / artifact.validation — never on the
+  // 5-field dream patch. Missing usage is rendered as "—", never as a fake 0.
+  const meta = reviewMetaOf(artifact)
+  const diff = options.diff !== undefined
+    ? options.diff
+    : buildReviewDiff(artifact, {
+        baseStore: options.baseStore ?? null,
+        originalStore: options.originalStore ?? null,
+        baseSource: options.baseSource,
+        originalSource: options.originalSource,
+      })
+  const diffOps = new Map((diff && Array.isArray(diff.ops) ? diff.ops : []).map((entry) => [entry.index, entry]))
   const lines = [
     `梦境 ${id ?? artifact.id ?? '?'} · 阶段 ${patch.stage ?? validation.stage ?? '?'} · 状态 ${review.status ?? 'pending'}`,
-    `baseRevision：${review.baseRevision ?? patch.baseRevision ?? '?'} · 模型：${patch.model ?? validation.model ?? '—'}${patch.usage ? ` · usage ${JSON.stringify(patch.usage)}` : ''}`,
+    `baseRevision：${review.baseRevision ?? patch.baseRevision ?? '?'} · 模型：${reviewModelLabel(meta)}${meta.reasoningEffort ? ` · 档位 ${meta.reasoningEffort}` : ''}`,
+    `模型用量：${formatReviewUsage(meta.usage)}`,
     `理由：${patch.summary ?? '（无）'}`,
     `待复核 ops（${ops.length} 条）：`,
   ]
@@ -114,15 +160,36 @@ export function formatReviewArtifact(artifact, id = null) {
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i]
     const verdict = verdicts[i]
+    const revOp = revOps[i]
     const label = op.tmpId ?? op.id ?? op.target ?? ''
     const why = verdict && Array.isArray(verdict.reasons) && verdict.reasons.length > 0 ? ` · ${verdict.reasons.join(',')}` : ''
     const flags = []
     if (pending && pendingSet.has(i)) flags.push(acceptableSet.has(i) ? '可接受' : '不可接受（证据不足，不可激活）')
-    if (verdict?.protectedTarget === true) flags.push('受保护记录')
+    // Match the UI: protected-target may be recorded on the validation verdict
+    // and/or the review op copy; either one is enough to surface protection.
+    if (verdict?.protectedTarget === true || revOp?.protectedTarget === true) flags.push('受保护记录')
     const flagText = flags.length > 0 ? ` · ${flags.join(' · ')}` : ''
     lines.push(`  [${i}] ${op.op} ${label}${why}${flagText}`)
     const detail = op.statement ?? op.principle ?? op.insight ?? op.to ?? ''
     if (detail) lines.push(`      ${String(detail).replace(/\s+/g, ' ').slice(0, 220)}`)
+    const diffOp = diffOps.get(i) ?? null
+    if (diffOp !== null && Array.isArray(diffOp.changes) && diffOp.changes.length > 0) {
+      const sourceNote = diffOp.isCreate
+        ? '（新建，旧值 ∅）'
+        : (diffOp.beforeSource === 'current'
+          ? '（旧值取自当前库；base 修订不可读）'
+          : (diffOp.beforeSource === 'unavailable' ? '（旧值不可读）' : ''))
+      lines.push(`      变更${sourceNote}：`)
+      for (const change of diffOp.changes) {
+        const fieldLabel = DIFF_FIELD_LABELS[change.field] ?? change.field
+        const beforeText = change.beforeAvailable === false ? '旧值不可读' : formatReviewDiffValue(change.before)
+        const afterText = formatReviewDiffValue(change.after)
+        const proposedText = change.proposed !== undefined ? `（拟议值 ${formatReviewDiffValue(change.proposed)}）` : ''
+        lines.push(`        ${fieldLabel}：${beforeText} → ${afterText}${proposedText}${change.note ? `（${change.note}）` : ''}`)
+      }
+    } else if (diffOp !== null && diffOp.note) {
+      lines.push(`      ${diffOp.note}`)
+    }
   }
   return lines.join('\n')
 }
@@ -199,9 +266,14 @@ export function createCommandHandlers(runtime) {
         const id = rest[0]
         if (!id) return { kind: 'error', text: '用法：/dream review <id>' }
         const artifact = await readDreamArtifacts(runtime.config.root, id)
-        return artifact === null
-          ? { kind: 'error', text: `没有找到梦境 ${id}。` }
-          : { kind: 'success', text: formatReviewArtifact(artifact, id) }
+        if (artifact === null) return { kind: 'error', text: `没有找到梦境 ${id}。` }
+        // U2: old values come from the generation at review.baseRevision
+        // (falling back to the current store with a visible source label).
+        let diff = null
+        try {
+          diff = await loadReviewDiff(artifact, runtime.repo ?? null)
+        } catch { diff = null }
+        return { kind: 'success', text: formatReviewArtifact(artifact, id, { diff: diff ?? undefined }) }
       }
       if (verbLower === 'apply' || verbLower === 'accept') {
         const id = rest[0]
@@ -258,7 +330,37 @@ export function createCommandHandlers(runtime) {
     try {
       if (verbLower === 'status' || verbLower === '') {
         const status = await runtime.inspectStatus()
-        return { kind: 'success', text: memoryStatusText({ ...status, config: runtime.config, now: runtime.now() }) }
+        // U2 injection honesty: inspectStatus assembles the latest snapshot,
+        // not necessarily the session's pinned snapshot. Read the cache-only
+        // session snapshot (getSnapshot) and label which one is shown.
+        let injection = status.injection ?? null
+        if (injection !== null && typeof injection === 'object' && typeof sessionId === 'string' && sessionId.length > 0) {
+          let snapshot = null
+          try {
+            if (typeof runtime.getSnapshot === 'function') snapshot = runtime.getSnapshot(sessionId)
+          } catch { snapshot = null }
+          if (snapshot !== null && snapshot !== undefined) {
+            let scope = snapshot.scopeCtx ?? snapshot.scope ?? null
+            if (scope === null && runtime.sessionContexts !== undefined && typeof runtime.sessionContexts.get === 'function') {
+              scope = runtime.sessionContexts.get(sessionId) ?? null
+            }
+            injection = {
+              ...injection,
+              pinned: true,
+              mode: 'session-snapshot',
+              sessionId,
+              revision: snapshot.revision,
+              metrics: snapshot.metrics ?? null,
+              text: typeof snapshot.text === 'string' ? snapshot.text : '',
+              scope: scopeSummaryOf(scope ?? scopeCtx),
+            }
+          } else {
+            injection = { ...injection, pinned: false, mode: 'latest-snapshot', sessionId }
+          }
+        } else if (injection !== null && typeof injection === 'object') {
+          injection = { ...injection, pinned: false }
+        }
+        return { kind: 'success', text: memoryStatusText({ ...status, injection, config: runtime.config, now: runtime.now() }) }
       }
       if (verbLower === 'recall' || verbLower === 'search') {
         const query = rest.join(' ').trim()

@@ -33,6 +33,7 @@ import { evidenceFor } from '../schema/invariants.js'
 import { stripPrivateSpans, scrubValue } from '../schema/privacy.js'
 import { startOfLocalDay, nowIso } from '../util.js'
 import { writeRememberEntry } from '../tools.js'
+import { reviewMetaOf, loadReviewDiff } from '../review-view.js'
 
 export const STORE_BRIDGE_PATH = '/api/dsh-structured-memory-v3'
 export const BRIDGE_CSRF_HEADER = 'x-dsh-memory-csrf'
@@ -798,46 +799,120 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
 
   // ------------------------------------------------------------------ views
 
+  /** Scope level summary only (never raw workspace/project paths). */
+  function scopeSummaryOf(scopeCtx) {
+    if (scopeCtx === null || scopeCtx === undefined || typeof scopeCtx !== 'object') {
+      return { levels: ['global'], summary: 'global' }
+    }
+    const levels = ['global']
+    if (typeof scopeCtx.workspace === 'string' && scopeCtx.workspace.length > 0) levels.push('workspace')
+    const project = scopeCtx.project
+    const hasProject = typeof project === 'string'
+      ? project.length > 0
+      : (project !== null && project !== undefined && typeof project === 'object' &&
+        ((typeof project.root === 'string' && project.root.length > 0) || (typeof project.remote === 'string' && project.remote.length > 0)))
+    if (hasProject) levels.push('project')
+    return { levels, summary: levels.join(' + ') }
+  }
+
+  function finiteRevision(value) {
+    if (value === null || value === undefined || value === '') return null
+    const n = Number(value)
+    return Number.isFinite(n) ? n : null
+  }
+
+  /**
+   * U2 injection honesty. A session's actual injected content is its CACHED
+   * snapshot (`runtime.getSnapshot`, cache-only — never `runtime.latest`). Only
+   * when that cache exists do we label the card "pinned"; otherwise the text
+   * below is an explicitly unpinned live preview of the current revision.
+   */
   async function computeInjection({ runtime, repo, config, sessionId, scopeCtx }) {
-    let snapshot = null
-    if (sessionId !== null && typeof runtime?.computeInjectionFor === 'function') {
-      try {
-        snapshot = await runtime.computeInjectionFor(sessionId, scopeCtx)
-      } catch { /* fall back below */ }
+    let currentRevision = null
+    try { currentRevision = await repo.currentRevision() } catch { currentRevision = null }
+    let pinRevision = sessionId !== null ? pinInfo(runtime, sessionId) : null
+
+    if (sessionId !== null && typeof runtime?.getSnapshot === 'function') {
+      let cached = null
+      try { cached = runtime.getSnapshot(sessionId) } catch { cached = null }
+      if (cached !== null && cached !== undefined) {
+        const revision = finiteRevision(cached.revision)
+        let snapshotScope = cached.scopeCtx ?? cached.scope ?? null
+        if (snapshotScope === null && runtime.sessionContexts !== undefined && typeof runtime.sessionContexts.get === 'function') {
+          try { snapshotScope = runtime.sessionContexts.get(sessionId) ?? null } catch { snapshotScope = null }
+        }
+        const scope = scopeSummaryOf(snapshotScope ?? scopeCtx)
+        return {
+          sessionId,
+          mode: 'session-snapshot',
+          pinned: true,
+          pinnedRevision: revision,
+          pinRevision: pinRevision !== null ? pinRevision : revision,
+          revision,
+          currentRevision,
+          newerThanPin: revision !== null && currentRevision !== null && revision < currentRevision,
+          scope,
+          sessionSnapshot: { available: true, sessionId, revision, scope },
+          metrics: cached.metrics ?? null,
+          text: typeof cached.text === 'string' ? cached.text : '',
+        }
+      }
     }
-    if ((snapshot === null || snapshot === undefined) && typeof runtime?.latestSnapshot === 'function') {
+
+    // No cached session snapshot: live preview only. Never call this pinned.
+    let preview = null
+    let mode = 'live-composed'
+    if (sessionId === null && typeof runtime?.latestSnapshot === 'function') {
       try {
-        snapshot = await runtime.latestSnapshot(sessionId ?? undefined)
-      } catch { /* fall back below */ }
+        preview = await runtime.latestSnapshot()
+        if (preview !== null && preview !== undefined) mode = 'latest-snapshot'
+      } catch { preview = null }
     }
-    if (snapshot === null || snapshot === undefined) {
+    if ((preview === null || preview === undefined) && sessionId !== null && typeof runtime?.computeInjectionFor === 'function') {
+      try {
+        preview = await runtime.computeInjectionFor(sessionId, scopeCtx)
+        if (preview !== null && preview !== undefined) mode = 'live-preview'
+      } catch { preview = null }
+    }
+    if ((preview === null || preview === undefined) && typeof runtime?.latestSnapshot === 'function') {
+      try {
+        preview = await runtime.latestSnapshot(sessionId ?? undefined)
+        if (preview !== null && preview !== undefined) mode = sessionId === null ? 'latest-snapshot' : 'live-preview'
+      } catch { preview = null }
+    }
+    if (preview === null || preview === undefined) {
       try {
         const current = await repo.readCurrent()
         const inject = await importRetrievalInject()
         if (inject !== null && typeof inject.composeInjectionFromStore === 'function') {
-          snapshot = inject.composeInjectionFromStore(current.store, { revision: current.revision, config, scopeCtx })
+          preview = inject.composeInjectionFromStore(current.store, { revision: current.revision, config, scopeCtx })
+          mode = 'live-composed'
         }
       } catch { /* best effort */ }
     }
-    const base = snapshot?.snapshot ?? snapshot ?? {}
-    let revision = base.revision !== null && base.revision !== undefined && Number.isFinite(Number(base.revision))
-      ? Number(base.revision) : null
-    if (revision === null) {
-      try { revision = await repo.currentRevision() } catch { revision = 0 }
+    const base = preview?.snapshot ?? preview ?? {}
+    let revision = finiteRevision(base.revision)
+    if (revision === null) revision = currentRevision
+    const previewPin = finiteRevision(base.pinnedRevision) ?? finiteRevision(base.pinned?.revision)
+    if (pinRevision === null && sessionId !== null) pinRevision = previewPin
+    const previewScope = base.scopeCtx ?? base.scope ?? null
+    let storedScope = null
+    if (sessionId !== null && runtime.sessionContexts !== undefined && typeof runtime.sessionContexts.get === 'function') {
+      try { storedScope = runtime.sessionContexts.get(sessionId) ?? null } catch { storedScope = null }
     }
-    let pinnedRevision = base.pinnedRevision !== null && base.pinnedRevision !== undefined && Number.isFinite(Number(base.pinnedRevision))
-      ? Number(base.pinnedRevision) : null
-    if (pinnedRevision === null && base.pinned?.revision !== null && base.pinned?.revision !== undefined && Number.isFinite(Number(base.pinned.revision))) {
-      pinnedRevision = Number(base.pinned.revision)
-    }
-    if (pinnedRevision === null && sessionId !== null) pinnedRevision = pinInfo(runtime, sessionId)
-    const newerThanPin = pinnedRevision !== null && revision > pinnedRevision
+    const scope = scopeSummaryOf(storedScope ?? previewScope ?? scopeCtx)
     return {
       sessionId: sessionId ?? null,
+      mode,
+      pinned: false,
+      pinnedRevision: null,
+      pinRevision: sessionId !== null ? pinRevision : null,
       revision,
-      pinnedRevision,
-      newerThanPin,
-      metrics: base.metrics ?? snapshot?.metrics ?? null,
+      currentRevision,
+      newerThanPin: pinRevision !== null && currentRevision !== null && currentRevision > pinRevision,
+      scope,
+      sessionSnapshot: { available: false, sessionId: sessionId ?? null, revision: null, scope: null },
+      metrics: base.metrics ?? preview?.metrics ?? null,
       text: typeof base.text === 'string' ? base.text : '',
     }
   }
@@ -1242,6 +1317,12 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       }
     } catch { /* fall back to "all pending acceptable" */ }
     if (acceptableOpIndexes === null) acceptableOpIndexes = [...pendingOpIndexes]
+    // U2: usage/model live on artifact.job / artifact.validation (the 5-field
+    // dream patch never carries them). Surface them explicitly so the page and
+    // `/dream review` consume the same production-shape values.
+    const meta = reviewMetaOf(artifact)
+    let diff = null
+    try { diff = await loadReviewDiff(artifact, repo) } catch { diff = null }
     return {
       ok: true,
       id,
@@ -1251,6 +1332,11 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       pendingOpIndexes,
       acceptableOpIndexes,
       notAcceptableOpIndexes,
+      usage: meta.usage,
+      model: meta.model,
+      provider: meta.provider,
+      reasoningEffort: meta.reasoningEffort,
+      diff,
     }
   }
 
