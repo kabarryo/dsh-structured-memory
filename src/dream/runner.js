@@ -28,7 +28,7 @@ import { estimateTokensCjkAware, startOfLocalDay } from '../util.js'
 import { stripPrivateSpans, sha256Hex } from '../schema/privacy.js'
 import { isSuppressed, isTombstoned } from '../lifecycle.js'
 import { parseDreamPatch } from './patch.js'
-import { validateDreamPatch, applyValidatedPatch } from './validators.js'
+import { validateDreamPatch, applyValidatedPatch, isInertCandidateOp } from './validators.js'
 import { applyPolicy, summarizePolicy } from './policy.js'
 import { buildDreamPrompt, buildStageInput } from './prompts.js'
 import {
@@ -46,6 +46,8 @@ import {
   jobArtifactOf,
   selectStageInputs,
   listPendingReviews,
+  acquireReviewLock,
+  releaseReviewLock,
 } from './queue.js'
 
 const MAX_PROMPT_SHRINK_STEPS = 12
@@ -382,14 +384,33 @@ function deriveOpInputIds(opDef) {
   return [...new Set(ids)]
 }
 
-/** `{opInputs: {opIndex: [inputId]}, inputIds: [inputId]}` for review ops. */
-function buildOpInputMap(ops) {
+/** Selection-input ids of one stage (the ids the cursor would advance). */
+function stageSelectionInputIds(stage, selection) {
+  if (stage === 'integrate') return (selection?.newDetails ?? []).map((detail) => detail.id)
+  if (stage === 'distill') return (selection?.newKeys ?? []).map((key) => key.id)
+  if (stage === 'generalize') return (selection?.newExperiences ?? []).map((experience) => experience.id)
+  return []
+}
+
+/**
+ * `{opInputs: {opIndex: [inputId]}, inputIds: [inputId]}` for review ops.
+ *
+ * E5/P1-B: an op cites its selection inputs through `derivedFrom`, but a
+ * protected update/merge/transition may cite only its target (or nothing at
+ * all). Such an op must not silently swallow the whole stage selection: when
+ * it references NO stage input, conservatively hold every stage selection input
+ * for it, so a stale rejection can re-propose that evidence later.
+ */
+function buildOpInputMap(ops, stage, selection) {
+  const stageInputIds = stageSelectionInputIds(stage, selection)
+  const stageSet = new Set(stageInputIds)
   const opInputs = {}
   const inputIds = []
   for (const entry of ops ?? []) {
     const index = entry?.index ?? entry?.opIndex
     if (!Number.isInteger(index)) continue
-    const ids = deriveOpInputIds(entry.opDef)
+    const cited = deriveOpInputIds(entry.opDef).filter((id) => stageSet.has(id))
+    const ids = cited.length > 0 ? cited : [...stageInputIds]
     opInputs[String(index)] = ids
     for (const id of ids) if (!inputIds.includes(id)) inputIds.push(id)
   }
@@ -465,7 +486,11 @@ function analyzePendingAcceptability({ store, revision, patch, stage, config, op
     })
     if (revalidated === null || revalidated === undefined || revalidated.ok !== true) return null
     const acceptable = []
-    for (const entry of revalidated.ops ?? []) if (entry?.decision === 'accept') acceptable.push(entry.index)
+    for (const entry of revalidated.ops ?? []) {
+      // P2: an op that would only store an inert candidate cannot be accepted
+      // into anything active — it is not acceptable, even with userAccept.
+      if (entry?.decision === 'accept' && !isInertCandidateOp(entry)) acceptable.push(entry.index)
+    }
     const acceptableOpIndexes = [...new Set(acceptable)].sort((a, b) => a - b)
     return {
       acceptableOpIndexes,
@@ -497,15 +522,24 @@ function markStageInputsProcessed(coordination, stage, inputIds, revision, at) {
   const cursorKey = STAGE_CURSOR_KEY[stage]
   if (cursorKey === undefined || !Array.isArray(inputIds) || inputIds.length === 0) return false
   try {
+    // P2/R4: merge against the LATEST cursor inside one transaction. A runner
+    // completing a stage concurrently with an accept/reject must never clobber
+    // the ids the other writer just processed (and vice versa).
+    if (typeof coordination.markDreamInputsProcessed === 'function') {
+      coordination.markDreamInputsProcessed(cursorKey, inputIds, { revision, at, limit: CURSOR_LIMIT })
+      return true
+    }
     const cursor = coordination.getDreamCursor()
-    const next = { ...cursor }
-    const set = new Set(Array.isArray(cursor[cursorKey]) ? cursor[cursorKey] : [])
-    for (const id of inputIds) if (typeof id === 'string' && id.length > 0) set.add(id)
-    let list = [...set]
-    if (list.length > CURSOR_LIMIT) list = list.slice(-CURSOR_LIMIT)
-    next[cursorKey] = list
-    next.revision = Number(revision) || Number(cursor.revision) || 0
-    next.at = at
+    const next = advanceCursor(cursor, {
+      stage,
+      selection: {
+        newDetails: stage === 'integrate' ? inputIds.map((id) => ({ id })) : [],
+        newKeys: stage === 'distill' ? inputIds.map((id) => ({ id })) : [],
+        newExperiences: stage === 'generalize' ? inputIds.map((id) => ({ id })) : [],
+      },
+      revision,
+      at,
+    })
     coordination.setDreamCursor(next)
     return true
   } catch {
@@ -1251,7 +1285,7 @@ export async function runDreamCycle({
         // referenced by a pending op stay unprocessed until the user resolves
         // them; auto-applied/unreferenced inputs advance now.
         const pendingOps = ops.filter((op) => op?.decision === 'review')
-        const { opInputs, inputIds: pendingInputIds } = buildOpInputMap(pendingOps)
+        const { opInputs, inputIds: pendingInputIds } = buildOpInputMap(pendingOps, stage, selection)
         // E4: only ops that an explicit user acceptance would actually apply may
         // be offered for acceptance (an un-acceptable review must say so and
         // must not gate the auto scheduler forever).
@@ -1365,9 +1399,17 @@ export async function runDreamCycle({
         // must not be re-proposed. Pending op inputs are the exception: they
         // stay unprocessed until the review is accepted/rejected (E5).
         try {
-          coordination.setDreamCursor(advanceCursor(cursor, {
-            stage, selection, revision: commitRevision, at, holdIds: pendingInputIds,
-          }))
+          // P2/R4: read the latest cursor inside the transaction and merge, so
+          // an accept/reject that advanced it during the model call is kept.
+          if (typeof coordination.mutateDreamCursor === 'function') {
+            coordination.mutateDreamCursor((latest) => advanceCursor(latest, {
+              stage, selection, revision: commitRevision, at, holdIds: pendingInputIds,
+            }))
+          } else {
+            coordination.setDreamCursor(advanceCursor(cursor, {
+              stage, selection, revision: commitRevision, at, holdIds: pendingInputIds,
+            }))
+          }
         } catch { /* next run may re-propose; deterministic validator dedupes */ }
 
         stageResults.push({
@@ -1501,8 +1543,37 @@ export async function runDreamCycle({
  * cannot be accepted (structural store invariants / flag_review) stay pending
  * and lead to `partial`.
  */
-export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Date.now } = {}) {
+async function withReviewLock({ repo, dreamId, now, run }) {
   const at = clockNow(now)
+  // An unknown/invalid dream id has no artifacts to race on: keep the historic
+  // `missing` answer instead of failing on the lock path.
+  const existing = await readDreamArtifacts(repo.root, dreamId)
+  if (existing === null) return { ok: false, status: 'missing', errors: ['review-not-found'] }
+  const holder = `dream-review:${process.pid}:${randomBytes(6).toString('hex')}`
+  let lock
+  try {
+    lock = await acquireReviewLock({ root: repo.root, dreamId, holder, now: at })
+  } catch (error) {
+    return { ok: false, status: 'error', errors: [`review-lock-failed:${scrubText(error?.message ?? String(error))}`] }
+  }
+  if (lock === null || lock === undefined || lock.acquired !== true) {
+    return { ok: false, status: 'busy', errors: ['review-locked'] }
+  }
+  try {
+    return await run(at)
+  } finally {
+    try { releaseReviewLock({ root: repo.root, dreamId, holder }) } catch { /* best effort */ }
+  }
+}
+
+export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Date.now } = {}) {
+  return withReviewLock({
+    repo, dreamId, now,
+    run: (at) => acceptProposalLocked({ repo, dreamId, opIndexes, at }),
+  })
+}
+
+async function acceptProposalLocked({ repo, dreamId, opIndexes, at }) {
   const config = ensureConfig(repo.config ?? {})
   const artifacts = await readDreamArtifacts(repo.root, dreamId)
   if (artifacts === null || artifacts.review === null || artifacts.review === undefined) {
@@ -1589,6 +1660,13 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
       }
       continue
     }
+    // P2: an op that only stores an inert candidate can never be activated by
+    // user acceptance (candidateReason insufficient-evidence). Offering it as
+    // acceptable would report success while writing an inert record.
+    if (isInertCandidateOp(entry)) {
+      unacceptableReasons.set(entry.index, ['insufficient-evidence'])
+      continue
+    }
     if (opTouchesForgotten(current.store, entry.opDef)) {
       entry.decision = 'reject'
       entry.reasons = [...new Set([...(Array.isArray(entry.reasons) ? entry.reasons : []), 'suppressed'])]
@@ -1598,28 +1676,66 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
     }
   }
   if (acceptable.length === 0) {
+    const blockedSet = new Set(blockedBySuppression)
+    const remainingAfterBlock = pending.filter((index) => !blockedSet.has(index))
+    // P2/R7: a failed/partial accept attempt must NOT wipe the acceptable list
+    // for the ops that are still pending. Recompute acceptability for every
+    // remaining pending op and preserve it in the review artifact so the UI
+    // keeps offering accept for them.
+    const reanalysis = remainingAfterBlock.length > 0
+      ? analyzePendingAcceptability({
+          store: current.store,
+          revision: currentRev,
+          patch,
+          stage,
+          config,
+          opIndexes: remainingAfterBlock,
+          now: at,
+          dreamId,
+        })
+      : { acceptableOpIndexes: [], notAcceptableOpIndexes: [] }
+    const declaredAcceptable = Array.isArray(review.acceptableOpIndexes)
+      ? review.acceptableOpIndexes.filter((index) => remainingAfterBlock.includes(index))
+      : [...remainingAfterBlock]
+    const stillAcceptable = reanalysis === null
+      ? declaredAcceptable
+      : reanalysis.acceptableOpIndexes.filter((index) => remainingAfterBlock.includes(index))
+    const stillNotAcceptable = remainingAfterBlock.filter((index) => !stillAcceptable.includes(index))
+    const nextOps = (Array.isArray(review.ops) ? review.ops : []).map((op) => (
+      blockedSet.has(op?.index)
+        ? { ...op, decision: 'reject', rejectedBySuppression: true, reasons: [...new Set([...(op.reasons ?? []), 'suppressed'])] }
+        : op
+    ))
+    const nextStatus = remainingAfterBlock.length === 0
+      ? 'rejected'
+      : (review.status === 'partial' ? 'partial' : 'pending')
+    const reasons = (validation.review ?? []).map((item) => ({ opIndex: item.opIndex, reasons: item.reasons ?? [] }))
+    const unacceptableOpIndexes = requested.filter((index) => !blockedSet.has(index))
+    const nextReview = {
+      ...review,
+      status: nextStatus,
+      ops: nextOps,
+      pendingOpIndexes: remainingAfterBlock,
+      rejectedOpIndexes: [...new Set([...(review.rejectedOpIndexes ?? []), ...blockedBySuppression])],
+      acceptableOpIndexes: stillAcceptable,
+      notAcceptableOpIndexes: stillNotAcceptable,
+      updatedAt: at,
+      lastAccept: {
+        at, requestedOpIndexes: requested, acceptedOpIndexes: [],
+        remainingOpIndexes: remainingAfterBlock, suppressedOpIndexes: blockedBySuppression,
+        revision: currentRev, changed: false,
+      },
+      lastAcceptAttempt: {
+        at,
+        requestedOpIndexes: requested,
+        acceptableOpIndexes: [],
+        notAcceptableOpIndexes: unacceptableOpIndexes,
+        reasons,
+        revision: currentRev,
+      },
+    }
+    try { await writeReview(repo.root, dreamId, nextReview) } catch { /* review write is best effort; the error below is authoritative */ }
     if (blockedBySuppression.length > 0) {
-      const blockedSet = new Set(blockedBySuppression)
-      const remainingAfterBlock = pending.filter((index) => !blockedSet.has(index))
-      const nextOps = (Array.isArray(review.ops) ? review.ops : []).map((op) => (
-        blockedSet.has(op?.index)
-          ? { ...op, decision: 'reject', rejectedBySuppression: true, reasons: [...new Set([...(op.reasons ?? []), 'suppressed'])] }
-          : op
-      ))
-      const nextReview = {
-        ...review,
-        status: remainingAfterBlock.length > 0 ? 'partial' : 'rejected',
-        ops: nextOps,
-        pendingOpIndexes: remainingAfterBlock,
-        rejectedOpIndexes: [...new Set([...(review.rejectedOpIndexes ?? []), ...blockedBySuppression])],
-        updatedAt: at,
-        lastAccept: {
-          at, requestedOpIndexes: requested, acceptedOpIndexes: [],
-          remainingOpIndexes: remainingAfterBlock, suppressedOpIndexes: blockedBySuppression,
-          revision: currentRev, changed: false,
-        },
-      }
-      await writeReview(repo.root, dreamId, nextReview)
       try {
         const row = repo.coordination.getJob(dreamId)
         if (row !== null && row !== undefined) {
@@ -1640,11 +1756,8 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
       } catch { /* best effort */ }
     }
     // No op in this request can be applied even with explicit user acceptance.
-    // Report per-op reasons (E4) and mark the review as fully non-acceptable so
-    // the UI does not offer accept and the auto scheduler is not blocked.
-    const blockedSet = new Set(blockedBySuppression)
-    const unacceptableOpIndexes = requested.filter((index) => !blockedSet.has(index))
-    const reasons = (validation.review ?? []).map((item) => ({ opIndex: item.opIndex, reasons: item.reasons ?? [] }))
+    // Report per-op reasons (E4); the review keeps its recomputed acceptable
+    // index list for the still-pending ops so the UI still offers accept.
     const reasonCodes = new Set()
     for (const list of unacceptableReasons.values()) for (const reason of list) reasonCodes.add(reason)
     const EVIDENCE_CODES = new Set([
@@ -1655,27 +1768,10 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
     const code = blockedBySuppression.length > 0
       ? 'suppressed'
       : ([...reasonCodes].some((reason) => EVIDENCE_CODES.has(reason)) ? 'insufficient-evidence' : 'unacceptable-op-indexes')
-    if (blockedBySuppression.length === 0) {
-      try {
-        await writeReview(repo.root, dreamId, {
-          ...review,
-          acceptableOpIndexes: [],
-          notAcceptableOpIndexes: pending,
-          lastAcceptAttempt: {
-            at,
-            requestedOpIndexes: requested,
-            acceptableOpIndexes: [],
-            notAcceptableOpIndexes: unacceptableOpIndexes,
-            reasons,
-            revision: currentRev,
-          },
-          updatedAt: at,
-        })
-      } catch { /* review write is best effort; the error below is authoritative */ }
-    }
     return {
       ok: false, status: 'error',
       unacceptableOpIndexes,
+      acceptableOpIndexes: stillAcceptable,
       errors: [{
         code,
         message: blockedBySuppression.length > 0
@@ -1833,7 +1929,13 @@ export async function acceptProposal({ repo, dreamId, opIndexes = null, now = Da
 
 /** Reject the remaining pending ops of a proposal (no store mutation). */
 export async function rejectProposal({ repo, dreamId, reason = '', now = Date.now } = {}) {
-  const at = clockNow(now)
+  return withReviewLock({
+    repo, dreamId, now,
+    run: (at) => rejectProposalLocked({ repo, dreamId, reason, at }),
+  })
+}
+
+async function rejectProposalLocked({ repo, dreamId, reason, at }) {
   const artifacts = await readDreamArtifacts(repo.root, dreamId)
   if (artifacts === null || artifacts.review === null || artifacts.review === undefined) {
     return { ok: false, status: 'missing', errors: ['review-not-found'] }
@@ -1841,7 +1943,14 @@ export async function rejectProposal({ repo, dreamId, reason = '', now = Date.no
   const review = artifacts.review
   if (review.status === 'rejected') return { ok: true, status: 'rejected' }
   if (review.status !== 'pending' && review.status !== 'partial') {
-    return { ok: false, status: 'error', errors: [`review-not-pending:${review.status}`] }
+    // P2/R4a: another writer resolved this proposal (accept/rollback) while we
+    // waited. Never overwrite an accepted store commit or its review/job.
+    return {
+      ok: false,
+      status: 'conflict',
+      errors: [`review-not-pending:${review.status}`],
+      reviewStatus: review.status,
+    }
   }
   // E5: a stale review was based on a revision that no longer exists. Its
   // inputs were never marked processed, so rejecting it makes the next dream
@@ -1910,7 +2019,13 @@ export async function rejectProposal({ repo, dreamId, reason = '', now = Date.no
  * old proposals become stale and later writes cannot collide.
  */
 export async function rollbackDream({ repo, dreamId, now = Date.now } = {}) {
-  const at = clockNow(now)
+  return withReviewLock({
+    repo, dreamId, now,
+    run: (at) => rollbackDreamLocked({ repo, dreamId, at }),
+  })
+}
+
+async function rollbackDreamLocked({ repo, dreamId, at }) {
   const artifacts = await readDreamArtifacts(repo.root, dreamId)
   if (artifacts === null) return { ok: false, status: 'missing', errors: ['dream-not-found'] }
   const rawTarget = artifacts.job?.baseRevision ?? artifacts.base?.baseRevision ?? artifacts.review?.originalBaseRevision

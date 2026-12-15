@@ -221,9 +221,64 @@ function semanticChange(target, updates, layer) {
   return fields.some((field) => updates[field] !== undefined && !sameFieldValue(updates[field], target[field]))
 }
 
-/** E4: flag written on a record the user explicitly accepted in review. */
+/**
+ * E4/P1-A: flag written on a record an explicit operator acceptance left (or
+ * turned) active. Every accepted op that produces an active record must carry
+ * it — otherwise the accepted record is not `isProtectedRecord` and a later
+ * model update would be auto-applied.
+ */
 function userAcceptedFields(ctx) {
-  return { userAccepted: true, acceptedBy: 'user', acceptedAt: nowIso(ctx.now) }
+  return { userAccepted: true, acceptedBy: 'operator', acceptedAt: nowIso(ctx.now) }
+}
+
+/**
+ * Apply the acceptance flags to an effect field map / record when (and only
+ * when) an explicit user acceptance produces an ACTIVE record. Inert
+ * candidates and contested drafts never carry the flags: they are not
+ * injectable and must not become protection anchors.
+ */
+function markAccepted(ctx, target, status) {
+  if (ctx.userAccept === true && status === 'active') Object.assign(target, userAcceptedFields(ctx))
+  return target
+}
+
+/**
+ * E6/P1-C: fields that turn a demoted record back into a clean active one.
+ * A reactivation must not leave feedback/candidate/cascade metadata behind.
+ */
+function reactivationFields(ctx, { previousStatus, reason, evidenceAdded = [], previousCandidateReason } = {}) {
+  const at = nowIso(ctx.now)
+  return {
+    status: 'active',
+    lastValidatedAt: at,
+    reactivatedAt: at,
+    reactivation: {
+      at,
+      reason,
+      previousStatus,
+      evidenceAdded: [...evidenceAdded],
+      ...(previousCandidateReason !== undefined ? { previousCandidateReason } : {}),
+    },
+    needsReview: undefined,
+    reviewReason: undefined,
+    reviewRequestedAt: undefined,
+    candidateReason: undefined,
+    degradedBy: undefined,
+    expiredAt: undefined,
+  }
+}
+
+/**
+ * P1-C: an accepted op that only stores an inert candidate (under-evidenced
+ * L3/L4) is NOT acceptable: a user acceptance can never activate it, so the
+ * review must not offer it. Used by the runner's acceptability analysis and by
+ * acceptProposal for legacy artifacts.
+ */
+export function isInertCandidateOp(entry) {
+  if (entry === null || entry === undefined || typeof entry !== 'object') return false
+  if (entry.decision !== 'accept') return false
+  if (entry.changes?.autoCandidate === true || entry.changes?.create?.autoCandidate === true) return true
+  return entry.status === 'candidate' && entry.targetId !== undefined
 }
 
 /**
@@ -266,6 +321,19 @@ function findDuplicateExperience(store, contextKey, normalizedInsight) {
     normalizeMemoryText(experience.insight) === normalizedInsight)
   matches.sort((a, b) => rank[a.status] - rank[b.status])
   return matches[0] ?? null
+}
+
+/**
+ * P1-C: the live lower-layer subset of a derivedFrom list. A demoted lower
+ * record never counts as activation evidence, so a reactivation evaluates (and
+ * rewrites) only the refs that still count.
+ */
+function liveKeyRefs(store, ids) {
+  return uniqStrings(ids ?? []).filter((id) => isLiveUpperRecord(store, 'key', getRecord(store, 'key', id)))
+}
+
+function liveExperienceRefs(store, ids) {
+  return uniqStrings(ids ?? []).filter((id) => isLiveUpperRecord(store, 'experience', getRecord(store, 'experience', id)))
 }
 
 function checkRefs(ctx, i, field, ids, layer) {
@@ -616,20 +684,47 @@ function opCreateKey(ctx, i, opDef) {
   if (dup !== null) {
     const merged = uniqStrings([...(dup.derivedFrom ?? []), ...derivedFrom])
     const added = derivedFrom.filter((id) => !(dup.derivedFrom ?? []).includes(id))
-    const effects = [
-      { kind: 'set', collection: 'keys', id: dup.id, fields: { derivedFrom: merged } },
-      { kind: 'alias', tmpId, id: dup.id },
-    ]
+    const fields = { derivedFrom: merged }
     if (added.length === 0) {
       ctx.warnings.push({ code: 'duplicate-no-new-evidence', message: `duplicate create_key for ${dup.id} added no new derivedFrom`, opIndex: i })
+    } else if (dup.status !== 'active') {
+      // P1-C: a contested/candidate key that receives genuinely new primary
+      // support is reactivated instead of silently staying inert forever. A
+      // demotion cannot be undone by re-citing old evidence: the new detail
+      // must be primary AND substantively support the statement.
+      const mergedEvidence = keyEvidence(ctx.store, {
+        statement: dup.statement, derivedFrom: merged, createdRevision: dup.createdRevision,
+      })
+      const addedPrimary = mergedEvidence.primaryDetailIds.some((id) => added.includes(id))
+      const reactivatable = mergedEvidence.details.length > 0 &&
+        mergedEvidence.primaryDetails.length > 0 &&
+        !mergedEvidence.untrustedOnly &&
+        addedPrimary
+      if (reactivatable) {
+        Object.assign(fields, reactivationFields(ctx, {
+          previousStatus: dup.status,
+          reason: 'new-primary-evidence',
+          evidenceAdded: added,
+          previousCandidateReason: dup.candidateReason,
+        }))
+      }
     }
+    markAccepted(ctx, fields, fields.status ?? dup.status)
+    const effects = [
+      { kind: 'set', collection: 'keys', id: dup.id, fields },
+      { kind: 'alias', tmpId, id: dup.id },
+    ]
     return {
       decision: 'accept',
       reasons: [],
       targetId: dup.id,
       tmpId,
-      status: dup.status,
-      changes: { dedupedInto: dup.id, addDerivedFrom: added },
+      status: fields.status ?? dup.status,
+      changes: {
+        dedupedInto: dup.id,
+        addDerivedFrom: added,
+        reactivated: fields.status === 'active' && dup.status !== 'active',
+      },
       effects: { accept: effects, review: effects },
     }
   }
@@ -696,7 +791,9 @@ function opCreateKey(ctx, i, opDef) {
     reasons.length = 0
     finalStatus = 'active'
     draftStatus = 'active'
-    if (!eligible) finalUserAccepted = true
+    // P1-A: every accepted create that becomes active records the acceptance,
+    // not only the under-evidenced ones.
+    finalUserAccepted = finalStatus === 'active'
   }
 
   const recordId = allocId(ctx, 'key')
@@ -826,10 +923,14 @@ function opUpdateKey(ctx, i, opDef) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
-  // E4 (F5): a protected record may never have its semantic content rewritten
-  // automatically. Only explicit user acceptance confirms such an update.
+  // E4 (F5) + P2: a protected record may never have its semantic content,
+  // its scope, or its evidence-graph applicability rewritten automatically.
+  // Only explicit user acceptance confirms such an update.
   const targetProtected = isProtectedRecord(target)
-  if (targetProtected && semanticChange(target, updates, 'key') && !userAccept) {
+  const derivedAdded = derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id))
+  const scopeChanged = updates.scope !== undefined && !sameFieldValue(updates.scope, target.scope)
+  if (targetProtected && !userAccept &&
+      (semanticChange(target, updates, 'key') || scopeChanged || derivedAdded.length > 0)) {
     decision = 'review'
     addReason(reasons, 'protected-update')
   }
@@ -841,13 +942,15 @@ function opUpdateKey(ctx, i, opDef) {
   if (target.status === 'active') {
     if (userAccept) {
       finalFields.status = 'active'
-      if (!activeOkNoUser || targetProtected) Object.assign(finalFields, userAcceptedFields(ctx))
     } else if (!activeOkNoUser) {
       finalFields.status = 'candidate'
     } else if (conflictMap.size > 0) {
       finalFields.status = 'active'
     }
   }
+  // P1-A: any accepted update that leaves the record active records the
+  // operator's acceptance (not only evidence-deficient / protected targets).
+  markAccepted(ctx, finalFields, finalFields.status ?? target.status)
   const reviewFields = { ...updates, derivedFrom }
   if (target.status === 'active') reviewFields.status = draftStatus
 
@@ -870,7 +973,8 @@ function opUpdateKey(ctx, i, opDef) {
       update: {
         id: target.id,
         fields: Object.keys(updates),
-        derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
+        derivedFromAdded: derivedAdded,
+        scopeChanged,
         anchorsDropped: anchorDropped,
         protectedTarget: targetProtected,
       },
@@ -914,9 +1018,17 @@ function opMergeKey(ctx, i, opDef) {
   for (const from of fromKeys) dropped.push(...missingAnchors(from.statement ?? '', targetText))
   const reasons = []
   let decision = 'accept'
+  const targetProtected = isProtectedRecord(target)
   if (protectedFrom.length > 0 && !userAccept) {
     decision = 'review'
     addReason(reasons, 'protected-supersede')
+  }
+  // P2: merging rewrites the target's evidence graph (derivedFrom/tags/
+  // mergedFrom) and supersedes the source keys; a protected target requires
+  // explicit confirmation just like a protected content update.
+  if (targetProtected && !userAccept) {
+    decision = 'review'
+    addReason(reasons, 'protected-update')
   }
   if (dropped.length > 0 && !isNonEmptyString(opDef.reason) && !userAccept) {
     decision = 'review'
@@ -929,15 +1041,19 @@ function opMergeKey(ctx, i, opDef) {
   ])
   const mergedTags = uniqStrings([...(target.tags ?? []), ...fromKeys.flatMap((key) => key.tags ?? [])])
   const mergedFrom = uniqStrings([...(target.mergedFrom ?? []), ...fromIds])
+  const targetFields = { derivedFrom: mergedDerived, tags: mergedTags, mergedFrom }
+  // P1-A: an accepted merge into an active target records the operator's
+  // acceptance on the target so later model updates go through review.
+  markAccepted(ctx, targetFields, target.status)
   const effects = [
-    { kind: 'set', collection: 'keys', id: target.id, fields: { derivedFrom: mergedDerived, tags: mergedTags, mergedFrom } },
+    { kind: 'set', collection: 'keys', id: target.id, fields: targetFields },
     ...fromIds.map((id) => ({ kind: 'set', collection: 'keys', id, fields: { status: 'superseded', supersededBy: target.id } })),
   ]
   return {
     decision,
     reasons,
     targetId: target.id,
-    ...(protectedFrom.length > 0 || isProtectedRecord(target) ? { protectedTarget: true } : {}),
+    ...(protectedFrom.length > 0 || targetProtected ? { protectedTarget: true } : {}),
     status: target.status,
     changes: {
       merge: { target: target.id, from: fromIds, mergedFrom, derivedFrom: extraDerived, tags: mergedTags, anchorsDropped: dropped },
@@ -987,20 +1103,62 @@ function opCreateExperience(ctx, i, opDef) {
   if (dup !== null) {
     const merged = uniqStrings([...(dup.derivedFrom ?? []), ...derivedFrom])
     const added = derivedFrom.filter((id) => !(dup.derivedFrom ?? []).includes(id))
-    const effects = [
-      { kind: 'set', collection: 'experiences', id: dup.id, fields: { derivedFrom: merged } },
-      { kind: 'alias', tmpId, id: dup.id },
-    ]
+    let fields = { derivedFrom: merged }
+    let promoted = false
+    let promotedDerivedFrom = []
     if (added.length === 0) {
       ctx.warnings.push({ code: 'duplicate-no-new-evidence', message: `duplicate create_experience for ${dup.id} added no new derivedFrom`, opIndex: i })
+    } else if (dup.status !== 'active') {
+      // P1-C: a contested/candidate L3 is reactivated when new evidence makes
+      // it activatable again. Demoted lower keys that no longer count are
+      // dropped from derivedFrom so the active invariant holds; the new
+      // evidence must itself include a live primary-rooted key.
+      const liveMerged = liveKeyRefs(ctx.store, merged)
+      const probe = { ...clone(dup), derivedFrom: liveMerged }
+      const mergedEvidence = l3Evidence(ctx.store, probe)
+      const addedLivePrimary = added.some((id) => {
+        const key = getRecord(ctx.store, 'key', id)
+        return key !== null && isLiveUpperRecord(ctx.store, 'key', key) &&
+          activationEvidenceForRecord(ctx.store, 'key', key).primaryDetails.length > 0
+      })
+      const activatable = liveMerged.length >= config.validation.minL2Sources &&
+        mergedEvidence.liveDerivedCount >= config.validation.minL2Sources &&
+        mergedEvidence.primaryFamilies.length >= 2 &&
+        mergedEvidence.inactiveDerivedIds.length === 0 &&
+        !mergedEvidence.untrustedOnly &&
+        addedLivePrimary
+      if (activatable) {
+        promotedDerivedFrom = liveMerged
+        fields = {
+          derivedFrom: liveMerged,
+          context: buildDerivedContext(ctx.store, liveMerged),
+          ...reactivationFields(ctx, {
+            previousStatus: dup.status,
+            reason: 'new-primary-evidence',
+            evidenceAdded: added,
+            previousCandidateReason: dup.candidateReason,
+          }),
+        }
+        promoted = true
+      }
     }
+    markAccepted(ctx, fields, promoted ? 'active' : dup.status)
+    const effects = [
+      { kind: 'set', collection: 'experiences', id: dup.id, fields },
+      { kind: 'alias', tmpId, id: dup.id },
+    ]
     return {
       decision: 'accept',
       reasons: [],
       targetId: dup.id,
       tmpId,
-      status: dup.status,
-      changes: { dedupedInto: dup.id, addDerivedFrom: added },
+      status: promoted ? 'active' : dup.status,
+      changes: {
+        dedupedInto: dup.id,
+        addDerivedFrom: added,
+        droppedInactiveDerivedFrom: promoted ? (dup.derivedFrom ?? []).filter((id) => !promotedDerivedFrom.includes(id)) : [],
+        reactivated: promoted,
+      },
       effects: { accept: effects, review: effects },
     }
   }
@@ -1151,10 +1309,15 @@ function opUpdateExperience(ctx, i, opDef) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
-  // E4 (F5): protected records may not have their semantic content rewritten
-  // automatically; only explicit user acceptance may accept the review.
+  // E4 (F5) + P2: protected records may not have their semantic content,
+  // scope or evidence-graph applicability rewritten automatically; only
+  // explicit user acceptance may accept the review.
   const targetProtected = isProtectedRecord(target)
-  if (targetProtected && semanticChange(target, updates, 'experience') && !userAccept) {
+  const derivedAdded = derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id))
+  const scopeChanged = updates.scope !== undefined && !sameFieldValue(updates.scope, target.scope)
+  const contextChanged = context.contextKey !== target.context?.contextKey
+  if (targetProtected && !userAccept &&
+      (semanticChange(target, updates, 'experience') || scopeChanged || contextChanged || derivedAdded.length > 0)) {
     decision = 'review'
     addReason(reasons, 'protected-update')
   }
@@ -1163,8 +1326,9 @@ function opUpdateExperience(ctx, i, opDef) {
     reasons.length = 0
   }
   const finalFields = { ...updates, derivedFrom, context }
-  const prospectiveStatus = target.status
-  if (userAccept && prospectiveStatus === 'active') Object.assign(finalFields, userAcceptedFields(ctx))
+  // P1-A: accepted updates that leave the record active record the operator
+  // acceptance so a later model rewrite goes through review.
+  markAccepted(ctx, finalFields, target.status)
   const effects = [{ kind: 'set', collection: 'experiences', id: target.id, fields: finalFields }]
   const finalStatus = finalFields.status ?? target.status
   return {
@@ -1177,8 +1341,9 @@ function opUpdateExperience(ctx, i, opDef) {
       update: {
         id: target.id,
         fields: Object.keys(updates),
-        derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
-        contextChanged: context.contextKey !== target.context?.contextKey,
+        derivedFromAdded: derivedAdded,
+        contextChanged,
+        scopeChanged,
         anchorsDropped: anchorDropped,
         duplicateOf: dup?.id,
         protectedTarget: targetProtected,
@@ -1232,7 +1397,7 @@ function opCreateCapability(ctx, i, opDef) {
   }
   const makeRecordWith = (status, trust, accepted) => {
     const record = makeCapability({ ...baseInput, status, trust }, { id: recordId, revision: ctx.createdRevision, now: ctx.now, generatedBy: ctx.generatedBy })
-    if (accepted) record.userAccepted = true
+    if (accepted) Object.assign(record, userAcceptedFields(ctx))
     return record
   }
   const probe = makeRecordWith('candidate', 'standard', false)
@@ -1271,7 +1436,9 @@ function opCreateCapability(ctx, i, opDef) {
   }
   const finalStatus = (autoOk || canUserActivate) ? 'active' : 'candidate'
   const reviewStatus = decision === 'accept' ? finalStatus : 'candidate'
-  const finalUserAccepted = canUserActivate && !autoOk
+  // P1-A: any accepted L4 that ends up active records the acceptance (also
+  // when it was already autoOk and the user confirmed it in review).
+  const finalUserAccepted = userAccept === true && decision === 'accept' && finalStatus === 'active'
   const trust = untrusted ? 'untrusted' : 'standard'
   const withAcceptance = (record, accepted, candidate) => {
     if (accepted) Object.assign(record, userAcceptedFields(ctx))
@@ -1374,9 +1541,13 @@ function opUpdateCapability(ctx, i, opDef) {
     decision = 'review'
     addReason(reasons, 'anchor-review')
   }
-  // E4 (F5): protected records are never rewritten automatically.
+  // E4 (F5) + P2: protected records are never rewritten automatically,
+  // including scope and evidence-graph applicability changes.
   const targetProtected = isProtectedRecord(target)
-  if (targetProtected && semanticChange(target, updates, 'capability') && !userAccept) {
+  const derivedAdded = derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id))
+  const scopeChanged = updates.scope !== undefined && !sameFieldValue(updates.scope, target.scope)
+  if (targetProtected && !userAccept &&
+      (semanticChange(target, updates, 'capability') || scopeChanged || derivedAdded.length > 0)) {
     decision = 'review'
     addReason(reasons, 'protected-update')
   }
@@ -1385,7 +1556,7 @@ function opUpdateCapability(ctx, i, opDef) {
     reasons.length = 0
   }
   const finalFields = { ...updates, derivedFrom, validations }
-  if (userAccept && target.status === 'active') Object.assign(finalFields, userAcceptedFields(ctx))
+  markAccepted(ctx, finalFields, target.status)
   const effects = [{ kind: 'set', collection: 'capabilities', id: target.id, fields: finalFields }]
   return {
     decision,
@@ -1397,7 +1568,8 @@ function opUpdateCapability(ctx, i, opDef) {
       update: {
         id: target.id,
         fields: Object.keys(updates),
-        derivedFromAdded: derivedFrom.filter((id) => !(target.derivedFrom ?? []).includes(id)),
+        derivedFromAdded: derivedAdded,
+        scopeChanged,
         validationsAdded: 0,
         anchorsDropped: anchorDropped,
         protectedTarget: targetProtected,
@@ -1463,6 +1635,11 @@ function opTransition(ctx, i, opDef, layer) {
   let acceptStatus = to
   let draftStatus = to
   let acceptUserAccepted = false
+  // P1-C: activating a demoted record evaluates only the refs that still count
+  // (live active lower layers). Demoted refs are dropped from derivedFrom so
+  // the active-store invariant holds after the transition.
+  let activateDerivedFrom = null
+  let activateContext = null
   if (to === 'active' && target.status !== 'active') {
     if (layer === 'key') {
       const ev = keyEvidence(ctx.store, target)
@@ -1481,8 +1658,9 @@ function opTransition(ctx, i, opDef, layer) {
         }
       }
     } else if (layer === 'experience') {
-      const ev = l3Evidence(ctx.store, target)
-      const ok = (target.derivedFrom?.length ?? 0) >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
+      const liveDerived = liveKeyRefs(ctx.store, target.derivedFrom)
+      const ev = l3Evidence(ctx.store, { ...clone(target), derivedFrom: liveDerived })
+      const ok = liveDerived.length >= config.validation.minL2Sources && ev.primaryFamilies.length >= 2 && !ev.untrustedOnly && ev.inactiveDerivedIds.length === 0
       if (!ok) {
         // E4/A8: no user action can activate an under-evidenced L3, so this is
         // a rejected op (clear audit) instead of an un-acceptable pending review.
@@ -1495,9 +1673,13 @@ function opTransition(ctx, i, opDef, layer) {
         })
         return { decision: 'reject', reasons: rejectReasons, targetId: target.id }
       }
+      if (liveDerived.length !== (target.derivedFrom ?? []).length) activateDerivedFrom = liveDerived
+      activateContext = buildDerivedContext(ctx.store, liveDerived)
     } else if (layer === 'capability') {
-      const check = checkCapabilityEvidence(ctx.store, target)
-      const ev = capabilityEvidence(ctx.store, target)
+      const liveDerived = liveExperienceRefs(ctx.store, target.derivedFrom)
+      const probe = { ...clone(target), derivedFrom: liveDerived }
+      const check = checkCapabilityEvidence(ctx.store, probe)
+      const ev = capabilityEvidence(ctx.store, probe)
       const untrusted = ev.untrustedOnly || check.reasons.some((item) => item.code === 'l3-untrusted')
       const structuralOk = check.structuralOk && !ev.untrustedOnly
       if (!structuralOk) {
@@ -1509,7 +1691,9 @@ function opTransition(ctx, i, opDef, layer) {
           message: `ops[${i}] cannot activate capability ${target.id}: ${rejectReasons.join(', ')}`,
         })
         return { decision: 'reject', reasons: rejectReasons, targetId: target.id }
-      } else if (!check.ok) {
+      }
+      if (liveDerived.length !== (target.derivedFrom ?? []).length) activateDerivedFrom = liveDerived
+      if (!check.ok) {
         if (userAccept) {
           acceptUserAccepted = true
         } else {
@@ -1528,6 +1712,15 @@ function opTransition(ctx, i, opDef, layer) {
   const acceptFields = { status: acceptStatus }
   if (acceptStatus === 'superseded') acceptFields.supersededBy = opDef.by
   if (acceptUserAccepted && acceptStatus === 'active') acceptFields.userAccepted = true
+  // E6/P1-C: an activation must not keep candidate/feedback/cascade metadata.
+  if (target.status !== 'active' && acceptStatus === 'active') {
+    Object.assign(acceptFields, reactivationFields(ctx, {
+      previousStatus: target.status,
+      reason: reason || 'transition',
+    }))
+    if (activateDerivedFrom !== null) acceptFields.derivedFrom = activateDerivedFrom
+    if (activateContext !== null) acceptFields.context = activateContext
+  }
   // E4: accepting a transition to active is an explicit user acceptance and is
   // persisted on every layer so `isProtectedRecord` keeps protecting it.
   if (ctx.userAccept === true && acceptStatus === 'active' && target.status !== 'active') {
@@ -1936,6 +2129,16 @@ export function applyValidatedPatch(store, validation, { opIndexes = null, now, 
       effects = entry.effects?.accept ?? entry.effects?.review ?? []
     } else {
       effects = entry.effects?.accept ?? []
+    }
+    // E4/F5 defense in depth: `pin` is operator-only. A forged/stale plan may
+    // not replay a pinned record (or a pin flag write) into the store.
+    for (const effect of effects ?? []) {
+      const pinned = effect?.kind === 'append' ? effect.record?.pin === true : effect?.fields?.pin === true
+      if (pinned) {
+        const wrapped = new Error(`applyValidatedPatch: ops[${index}] would write pin, which is an operator-only capability`)
+        wrapped.code = 'apply-mismatch'
+        throw wrapped
+      }
     }
     try {
       applyEffectList(result, effects, created)

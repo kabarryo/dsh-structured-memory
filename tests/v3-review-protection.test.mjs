@@ -270,7 +270,7 @@ test('B3-B E4: protected (pin/userAccepted/trusted) records only change content 
     const acceptedKeyAfter = accepted.appliedStore.keys.find((key) => key.id === 'k_pin')
     assertEqual(acceptedKeyAfter.statement, 'Office deployment uses port 4200.')
     assertEqual(acceptedKeyAfter.userAccepted, true)
-    assertEqual(acceptedKeyAfter.acceptedBy, 'user')
+    assertEqual(acceptedKeyAfter.acceptedBy, 'operator')
     assert(typeof acceptedKeyAfter.acceptedAt === 'string' && acceptedKeyAfter.acceptedAt.length > 0)
     assertEqual(validateStore(accepted.appliedStore, { config: ctx.config }).ok, true)
     assertEqual(applyValidatedPatch(current.store, accepted).store.keys.find((key) => key.id === 'k_pin').statement, 'Office deployment uses port 4200.')
@@ -296,7 +296,7 @@ test('B3-B E4: protected (pin/userAccepted/trusted) records only change content 
     assertEqual(expAccepted.ops[0].decision, 'accept')
     const expAfter = expAccepted.appliedStore.experiences.find((record) => record.id === 'e_prot')
     assertEqual(expAfter.userAccepted, true)
-    assertEqual(expAfter.acceptedBy, 'user')
+    assertEqual(expAfter.acceptedBy, 'operator')
 
     const capUpdate = validate(ctx, { store: current.store, revision: current.revision, patch: patchOf('generalize', [
       { op: 'update_capability', id: 'c_prot', principle: 'Always install with pnpm before every test run.' },
@@ -345,7 +345,7 @@ test('B3-B E4: accepting an L3 in review persists userAccepted and later protect
     const created = current.store.experiences[0]
     assertEqual(created.status, 'active')
     assertEqual(created.userAccepted, true, 'an accepted L3 carries userAccepted')
-    assertEqual(created.acceptedBy, 'user')
+    assertEqual(created.acceptedBy, 'operator')
     assert(typeof created.acceptedAt === 'string' && created.acceptedAt.length > 0)
     assertEqual(validateStore(current.store, { config: ctx.config }).ok, true)
 

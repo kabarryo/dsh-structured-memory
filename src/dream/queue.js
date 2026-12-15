@@ -453,6 +453,118 @@ export function inspectDreamLock(root, { now = Date.now() } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// review lock — per-dream artifact lease under <dreams>/<id>/review.lock
+// ---------------------------------------------------------------------------
+
+/**
+ * Accept and reject mutate review.json + the job row + the store. Two callers
+ * (UI accept, CLI reject, a racing double click) must not interleave: a reject
+ * that read the review before an accept committed would overwrite the accepted
+ * review/job and un-process accepted inputs. This is a short artifact-level
+ * mkdir lease around the read-check-write of one proposal. It is distinct from
+ * the dream compute lock (accept/reject must work while a cycle is running).
+ */
+export const REVIEW_LOCK_NAME = 'review.lock'
+export const DEFAULT_REVIEW_LOCK_TTL_MS = 30 * 1000
+export const DEFAULT_REVIEW_LOCK_TIMEOUT_MS = 5 * 1000
+
+function reviewLockPathOf(root, dreamId) {
+  return join(dreamDirOf(root, dreamId), REVIEW_LOCK_NAME)
+}
+
+/**
+ * Acquire the per-proposal review lock (async: waits up to `timeoutMs` for a
+ * concurrent accept/reject to finish). Stale locks (expired lease or dead
+ * owner pid) are stolen. Returns `{acquired, owner?, path}`.
+ */
+export async function acquireReviewLock({
+  root, dreamId, holder, ttlMs = DEFAULT_REVIEW_LOCK_TTL_MS,
+  now = Date.now(), timeoutMs = DEFAULT_REVIEW_LOCK_TIMEOUT_MS,
+} = {}) {
+  if (typeof holder !== 'string' || holder.length === 0) throw new Error('acquireReviewLock requires a holder')
+  const at = Number(now)
+  const ttl = Math.max(1000, Number(ttlMs) || DEFAULT_REVIEW_LOCK_TTL_MS)
+  const budget = Math.max(0, Number(timeoutMs) || DEFAULT_REVIEW_LOCK_TIMEOUT_MS)
+  const path = reviewLockPathOf(root, dreamId)
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+  } catch { /* mkdir below reports the real error */ }
+  const owner = {
+    holder,
+    pid: process.pid,
+    dreamId,
+    acquiredAt: at,
+    renewedAt: at,
+    expiresAt: at + ttl,
+    nonce: randomBytes(6).toString('hex'),
+  }
+  const startedAt = Date.now()
+  for (;;) {
+    let created = false
+    try {
+      mkdirSync(path)
+      created = true
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
+    if (created) {
+      try {
+        writeJsonAtomicSync(join(path, 'owner.json'), owner)
+        return { acquired: true, owner, path }
+      } catch (error) {
+        try { rmSync(path, { recursive: true, force: true }) } catch { /* best effort */ }
+        throw error
+      }
+    }
+    const existing = readLockOwner(path)
+    let stale
+    if (existing === null) {
+      // Another process is between mkdir and owner.json: tolerate it briefly.
+      stale = lockDirAgeMs(path, Date.now()) > 5000
+    } else {
+      stale = isDreamLockOwnerStale(existing, at)
+    }
+    if (stale) {
+      try { rmSync(path, { recursive: true, force: true }) } catch { /* raced with the owner */ }
+      continue
+    }
+    if (Date.now() - startedAt >= budget) return { acquired: false, owner: existing ?? undefined, path }
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
+/** Release the review lock when `holder` still owns it (no-op otherwise). */
+export function releaseReviewLock({ root, dreamId, holder } = {}) {
+  let path
+  try { path = reviewLockPathOf(root, dreamId) } catch { return false }
+  const owner = readLockOwner(path)
+  if (owner === null || owner.holder !== holder) return false
+  const trash = `${path}.released.${process.pid}.${randomBytes(4).toString('hex')}`
+  try {
+    renameSync(path, trash)
+  } catch {
+    return false
+  }
+  const moved = readLockOwner(trash)
+  if (moved !== null && moved.holder !== holder && !existsSync(path)) {
+    try { renameSync(trash, path) } catch { /* leave trash; owner check handles it */ }
+    if (!existsSync(trash)) return false
+  }
+  try { rmSync(trash, { recursive: true, force: true }) } catch { /* best effort */ }
+  return true
+}
+
+/** Inspect a review lock (diagnostics/tests). */
+export function inspectReviewLock(root, dreamId, { now = Date.now() } = {}) {
+  const path = reviewLockPathOf(root, dreamId)
+  if (!existsSync(path)) return { held: false, path }
+  const owner = readLockOwner(path)
+  if (owner === null) return { held: lockDirAgeMs(path, Date.now()) <= 5000, owner: undefined, path }
+  return { held: !isDreamLockOwnerStale(owner, Number(now)), owner, path }
+}
+
+// ---------------------------------------------------------------------------
 // stage input selection (shared by runner + scheduler auto gates)
 // ---------------------------------------------------------------------------
 
@@ -1111,7 +1223,36 @@ export class DreamScheduler {
         // Another worker owns the compute lock: don't consume this idle period.
         return { ran: false, reason: 'busy', result }
       }
-      this._recordAutoState(at, lastActivityAt, materialSnapshot, status, autoExtra)
+      // B4-C4/P3: only a cycle that actually did the work of an idle period may
+      // consume the fresh-capture re-arm watermark.
+      //   - blocked_no_model / paused_budget / skipped did no work at all;
+      //   - a completed cycle that executed no `integrate` stage (e.g. a
+      //     crash-recovered queued job with stages:['distill']) never looked at
+      //     the fresh L1 details.
+      // In both cases record only the details the cursor has actually processed
+      // (plus the previous watermark), so an unprocessed fresh L1 keeps the
+      // re-arm armed for the next idle period instead of being swallowed.
+      const executedStages = Array.isArray(result?.stages)
+        ? result.stages.map((stage) => stage?.stage).filter((stage) => typeof stage === 'string')
+        : []
+      const noWork = status === 'blocked_no_model' || status === 'paused_budget' || status === 'skipped'
+      const noDetailWork = executedStages.length > 0 && !executedStages.includes('integrate')
+      const consumed = !noWork && !noDetailWork
+      let autoSnapshot = materialSnapshot
+      let recordExtra = autoExtra
+      if (!consumed) {
+        const previousSeen = Array.isArray(state.lastAuto?.seenDetailIds) ? state.lastAuto.seenDetailIds : []
+        let processed = []
+        try { processed = this.coordination.getDreamCursor().processedDetailIds ?? [] } catch { processed = [] }
+        recordExtra = {
+          seenDetailIds: [...new Set([...previousSeen, ...processed.filter((id) => typeof id === 'string')])],
+          freshDetailIds: state.freshDetailIds,
+        }
+        // Never let the admission snapshot re-mark unprocessed details as seen
+        // through the legacy `detailIds` fallback.
+        autoSnapshot = { ...materialSnapshot, detailIds: [] }
+      }
+      this._recordAutoState(at, lastActivityAt, autoSnapshot, status, recordExtra)
       if (status === 'completed') return { ran: true, reason: 'completed', result }
       if (status === 'error') return { ran: true, reason: 'error', result }
       if (status === 'blocked_no_model') return { ran: false, reason: 'blocked-no-model', result }

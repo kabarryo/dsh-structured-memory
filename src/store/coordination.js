@@ -619,6 +619,63 @@ export class Coordination {
     this.setMeta('dream_cursor', cursor)
   }
 
+  /**
+   * Atomic read-modify-write of the dream cursor.
+   *
+   * The runner, accept and reject all advance the cursor for different stages
+   * and can interleave (e.g. the user accepts a review while a dream cycle is
+   * waiting on the model). Writing a snapshot captured earlier would drop the
+   * other writer's processed ids and re-propose inputs that were already
+   * resolved. Every writer must therefore merge against the LATEST cursor
+   * inside one `BEGIN IMMEDIATE` transaction.
+   *
+   * `mutator(latestCursor)` returns the next cursor (or null/undefined to leave
+   * it unchanged); the transaction is shared with other synchronous users of
+   * this connection and serialised across processes by SQLite.
+   */
+  mutateDreamCursor(mutator) {
+    if (typeof mutator !== 'function') {
+      throw new CoordinationError('schema', 'mutateDreamCursor requires a function')
+    }
+    return this.transaction(() => {
+      const current = this.getDreamCursor()
+      const next = mutator({
+        ...current,
+        processedDetailIds: [...(current.processedDetailIds ?? [])],
+        processedKeyIds: [...(current.processedKeyIds ?? [])],
+        processedExperienceIds: [...(current.processedExperienceIds ?? [])],
+      })
+      if (next === null || next === undefined) return current
+      this.setDreamCursor(next)
+      return next
+    })
+  }
+
+  /**
+   * Union `ids` into one processed-* cursor list, preserving every id another
+   * writer added meanwhile (merge-safe by construction). Returns the new
+   * cursor (or the current one when nothing changed).
+   */
+  markDreamInputsProcessed(cursorKey, ids, { revision = null, at = null, limit = 20000 } = {}) {
+    const allowed = ['processedDetailIds', 'processedKeyIds', 'processedExperienceIds']
+    if (!allowed.includes(cursorKey)) {
+      throw new CoordinationError('schema', `markDreamInputsProcessed: unknown cursor key ${String(cursorKey)}`)
+    }
+    const incoming = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id.length > 0) : []
+    if (incoming.length === 0) return this.getDreamCursor()
+    return this.mutateDreamCursor((cursor) => {
+      const set = new Set(cursor[cursorKey] ?? [])
+      for (const id of incoming) set.add(id)
+      let list = [...set]
+      if (list.length > limit) list = list.slice(-limit)
+      const next = { ...cursor, [cursorKey]: list }
+      const rev = Number(revision)
+      if (Number.isFinite(rev) && rev > 0) next.revision = Math.max(rev, Number(cursor.revision) || 0)
+      if (at !== null && at !== undefined) next.at = at
+      return next
+    })
+  }
+
   // ------------------------------------------------------------ activity / leases
 
   touchActivity({ at = this.now(), kind = 'turn', pid = process.pid, sessionId = null } = {}) {

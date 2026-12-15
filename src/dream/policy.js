@@ -69,6 +69,14 @@ export function applyPolicy(validation, mode = 'balanced') {
   for (const entry of out.ops) {
     if (mode === 'conservative') {
       if (entry.decision === 'accept') {
+        // P2: an accepted op that only stores an INERT candidate (under-
+        // evidenced L3/L4, auto-candidate) must not become a review. A user
+        // acceptance can never activate it, so offering "accept" would be a
+        // dead end (it reports success but stores a candidate). It is stored
+        // directly like in balanced mode; only ops that really change an
+        // active record need step confirmation.
+        if (entry.changes?.autoCandidate === true || entry.changes?.create?.autoCandidate === true) continue
+        if (entry.status === 'candidate' && entry.targetId !== undefined) continue
         entry.decision = 'review'
         const reasons = Array.isArray(entry.reasons) ? [...entry.reasons] : []
         if (!reasons.includes('conservative-step-confirmation')) reasons.push('conservative-step-confirmation')
