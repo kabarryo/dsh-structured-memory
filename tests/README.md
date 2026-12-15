@@ -61,5 +61,6 @@ v3 测试直接 import `src/`，不依赖 DSH；仍通过 `npm test` 单入口�
 | `v3-privacy-loop.test.mjs` | `<private>` 不进 token 账本/备份/哈希；旧 `tokens.messageText` 清理与子串回退移除；`/memory purge <text>/<id>` 真实命令路径；截断 dream 草稿清理与诚实 residue；默认 forget=抑制并隐藏 L1/上层（recall/get/search/injection），显式 archive；自然语言“不要记这个”无 token、误报不签 token |
 | `v3-runtime-injection.test.mjs` | 真实 `applyV3` + `systemPrompt.context` 路径：冷启动不落旧 revision、外部提交后新会话取当前修订并 pin、cwd/workspace/project 首轮作用域、refresh 透传 scope、late `setSessionScope`、普通提交 pin 稳定、隐私 epoch 失效本地/第二 runtime 缓存 |
 | `v3-remember-entry.test.mjs` | `/remember` 命令注册与直接写入；bridge remember 共享写入/剥离/scope 填入；工具 workspace/project scope 自动补 path 与无上下文报错；`"I can't remember this"` 等不签 token |
+| `v3-b2-followup.test.mjs` | B2 独立复核修复：token meta 不存 phrase；legacy token 文本短超时清理 + 重试标记；共享根不被 over-hide、隐藏 children 不泄漏；嵌入否定/“I can't remember” 不劫持强记住请求；宿主 cwd 迟到/切换重算 scope；rollback 保留 suppression/tombstone 并 bump privacy epoch |
 
-合计 372 条（109 条 v2 兼容 + 263 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。
+合计 382 条（109 条 v2 兼容 + 273 条 v3），`npm test` 通过；CI 见 `.github/workflows/test.yml`。

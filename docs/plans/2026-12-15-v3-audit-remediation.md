@@ -150,7 +150,7 @@
 |---|---|---|
 | **B0 冻结与基线**（部分完成） | 原计划状态、本计划、防复发策略、验收矩阵、入口对账红基线（11 条）已落地；**停自动写入前冷备份/是否暂停 live 自动路径待用户确认**；失败复现骨架随各任务补出；README 口径在 U3 统一。 | 不再宣称 v3.0.0 完成；所有 F/A 有对应任务；验收矩阵基线建立；入口对账红基线记录在案；测试基线 322/322 记录在案。 |
 | **B1 M1 存储与迁移**（已完成，待 B6 独立验收） | S1–S4 全部实现并提交 `9954b92`；新增 24 条回归（含复核后补的 profile 旧 active key supersede、retention 读重试）。 | 并发压力、heal 竞争、备份/恢复、迁移崩溃/差异测试全绿（346/346）；独立 `verify-b1` 未发现 P0/P1 阻断；历史 P2/P3 备注见 §9。 |
-| **B2 M2/M5 隐私与注入** | P1、P2、P3、P4、R1、R2；P1 可提前到 B1 并行。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；无 P0/P1 隐私项。 |
+| **B2 M2/M5 隐私与注入**（已完成，待 B6 独立验收） | P1、P2、P3、P4、R1、R2、U1 实现并提交 `2b4312c`、`5cc39a1`；独立 `verify-b2` 的 6 组发现由 `634caa5` 修复；新增隐私/注入/入口/post-verify 回归 36 条（382/382）。 | 原始 private 不落盘/备份；purge/forget 闭环与缓存失效；真实注入路径在冷启动、外部提交、scope 三种场景正确；`/remember` 命令+面板入口；`audit:wiring` 11→3（余 U2）。 |
 | **B3 M3 证据与复核** | E1 → E2/E3 → E4/E5/E6；E1 的统一谓词先落地，E2/E3 依赖它；E5 与 E6 的测试可与 C4 共用 runner/queue 夹具。 | 所有证据反例（含 A2、checkpoint 洗白、dead lower、混合 pending）回归；balanced 零确认仍在无 pending 的正例上通过；L4 无自证。 |
 | **B4 M4 捕获与调度** | C1 → C2 → C3 → C4；C1 依赖 S1；C2 依赖 E2；C4 依赖 E5 的 pending 语义。 | 并发 capture 一次写入；10 条 pending 可重试/可回填；>100 会话补录；崩溃恢复自动继续；租约与再武装符合 ADR-003。 |
 | **B5 M6 入口/UI/文档** | U1、U2、U3；U1 只依赖 runtime/bridge，可与 B2 并行；U2 依赖真实 artifact 形状；U3 最后校对。 | 命令与 UI 可达、用量正确、文案与实现一致；所有规范决定写入文档。 |
@@ -238,6 +238,37 @@
 - `__testHooks` 仍在 `migrateV2Store` 签名中（仅内部测试用，不经用户/模型输入可达）。
 - 损坏/不完整备份目录清理、`writeV2Backup` 手写快照的 hash 回退等小边界；Node 22 的 `readOnly`/`VACUUM INTO` 行为需 CI 实跑（当前本机 Node 26.15）。
 - live 自动路径的暂停/冷备份仍待用户确认；本轮未改 live 配置或 live 数据。
+
+### B2 — 隐私 / 遗忘 / 注入 / 入口（2026-12-15，提交 `2b4312c`、`5cc39a1`、`634caa5`）
+
+已完成 P1–P4、R1–R2、U1：
+
+- **P1 token 隐私**：`handleUserMessage` 在意图判断前剥离 `<private>`，统一经 `issueCaptureIntentToken`；`Repository.issueCaptureRequest` 防御性剥离且只接受从公开文本派生的 hash；`Coordination.issueToken` 永不写 `messageText`，`consumeToken` 删除 messageText 子串回退；token meta 不再存 `phrase`（只存 source/strong/pattern/lang）。`open()` 清理 legacy `tokens.messageText`（短 busy_timeout、`secure_delete`、可重试 pending 标记 + 后续一次 checkpoint/VACUUM），避免长时间阻塞又不会遗留原始字节。
+- **P2 purge**：`/memory purge <text>` 先解析已知对象 id，否则走 text purge（runtime 也在 objectId not-found 时回退 text）；`rawOutputSummary` 改为 `{redacted,length,sha256,privateSpansRemoved}` 不再落原文；旧截断草稿按 2000/120 字符前缀 + hash 清理；residue 诚实报告（当前库残留不再返回 ok:true）。
+- **P3 forget/suppress**：默认 forget = tombstone + suppression；显式 `archive` 仅保留（不写 suppression，但默认检索隐藏）；`/memory forget`、`forget_memory`、bridge、runtime、UI 默认均为 suppress。`hiddenRecordIds` 统一计算 tombstone/suppressed 记录、目标根 L1 与后代；索引 schema v2 增加 `hidden` 列（旧索引自动重建），SQL+JS+search 后过滤三层一致；`status:'all'`/`scope:'all'` 不可绕过模型工具；`getMemory` 过滤隐藏 children/证据；共享根的健康 sibling 不被误隐藏（按 suppression `createdRevision` 只传播到此后新建的复活记录）。自然语言“不要记这个”走 `forgetFromMessage`（id→文本→sourceRef；定位不到只写 hash/sourceRef suppression），不签 token；嵌入否定（“请记住：不要…”）仍按强记住请求处理。
+- **P4 缓存失效**：`privacy_epoch` 随 forget/archive/`forgetFromMessage`/purge 在同一个 commit 内原子写入；`runtime.getPrivacyEpoch/syncPrivacyEpoch` 清理 `snapshotCache`、pins、latest；adapter 每次 text 读 epoch，变化时清 `state.snapshots`、跳过 cooldown、forceRepin 当前修订并返回 ''，下一次返回干净快照；正常提交不变 epoch、不破坏 pin。`rollback` 也保留 suppression/tombstone 覆盖并 bump epoch，防止 rollback 复活被遗忘内容。
+- **R1 注入**：有 sessionId 的 `getSnapshot` 只读 `snapshotCache`（miss→null，不再回退 latest）；`refreshSnapshot(sessionId, options)` 接收完整 adapter options，cwd 覆盖 stored workspace/project root；新会话 pin 当前修订；`ensureSessionSnapshot` 按 `(revision, scopeSig)` 缓存；`setSessionScope` 失效缓存并触发 scope 刷新；adapter scope 变化不再返回旧 scope 文本；`/memory refresh`、bridge refresh 透传 scopeCtx。冷启动无 cwd 时先 pin 当前修订的 global-only 快照，cwd 出现后同 pin 重算 scoped 快照。
+- **R2 scope**：`remember`/`save_memory` 工具与 bridge 从 `scopeCtx`/sessionContexts/cwd 为 workspace/project 补 path/remote；显式值保留，无法解析时 `invalid-scope` 拒绝且不落库。
+- **U1**：注册 `/remember <文本> [--global|--workspace|--project]`，直接写 primary L1（用户来源、剥离 private、operator generatedBy、不需要 token）；bridge remember 与 `/remember` 共享 `writeRememberEntry`；面板 L1 页新增“记住此条”输入+按钮，调用 bridge `remember`、刷新列表与概览；`audit:wiring` 违规 11→3（剩余为 U2 的 `patch.usage`/`patch.model` 与对应 fixture）；`/remember` 文案不再指向不存在入口。
+
+新增/更新回归：`tests/v3-privacy-loop.test.mjs`（7）、`tests/v3-runtime-injection.test.mjs`（10）、`tests/v3-remember-entry.test.mjs`（7）、`tests/v3-b2-followup.test.mjs`（10）、v3-ui/tools/bridge/capture/dream-runner/store/lifecycle 预期更新。全量 **382/382**。
+
+独立验证（`verify-b2`）：P1 部分、P3 部分、R1 部分、P4 部分均先发现新问题；`634caa5` 已修并被复跑脚本确认：
+
+- token meta phrase 泄漏（secret 进 DB/WAL/备份）→ 已改只存非敏感分类；
+- legacy scrub 在读者存在时阻塞 open ~21s 且不再重试 → 短超时 + pending 标记重试，~105ms；
+- 共享根 over-hide / getMemory children 泄漏 → 仅目标根 + 受控传播，children/证据过滤；
+- 嵌入否定/EN unable 误判 → 最早强正例优先；真实负例仍通过；
+- 宿主 cwd 迟到/切换被忽略 → adapter/runtime 合并当前 cwd 覆盖并触发同 pin 重算；
+- rollback 复活遗忘内容 → rollback 合并当前隐私保护 + bump epoch，普通 rollback 仍恢复旧内容。
+
+仍记录但不阻断 B2 的遗留（P3/文档）：
+
+- README 命令表补 `/remember` 行归 U3（代码/工具提示/skill 已有）。
+- `restoreBackup` 仍是 operator 显式离线恢复（不做隐私 overlay；被擦文本的备份会被 purge 删除，故正常路径无旧数据可恢复）。
+- `audit:wiring` 余 3 条属 U2（复核 usage 形状），B5 处理。
+- 冷启动无 cwd 时按当前修订 pin global-only 快照（计划原措辞“不 pin 占位快照”未采用）；cwd 一旦可知即同 pin 重算、无需手动 refresh。
+- 真实 DSH 桌面/Web 视觉与实时 `/remember`、注入渲染仍待 B6 live smoke。
 
 ---
 
