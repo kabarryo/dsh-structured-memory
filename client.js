@@ -2017,6 +2017,13 @@ function destHint(value) {
       'superseded-not-newer': '新证据不比旧证据新',
       'suppressed': '已被用户抑制',
     }
+    const V3_SKIP_REASON_LABEL = {
+      'no-new-details': '没有新的 L1 待整合',
+      'no-new-keys': '没有一手证据支撑的 active L2（需 primary L1）',
+      'no-new-experiences': '没有 active L3 经验',
+      'no-cross-context': '缺少跨情境 L3（需 ≥2 个 context）',
+      'no-new-input': '没有新材料',
+    }
     const V3_MODE_META = {
       balanced: { name: 'balanced', desc: '默认。validator 通过的低风险变更自动应用；受保护冲突、无迁移验证的 L4 进复核。' },
       conservative: { name: 'conservative', desc: '每个提案都等用户 accept；在第一个待审处停下。' },
@@ -2381,7 +2388,13 @@ function destHint(value) {
           const body = dreamStage ? { stages: [dreamStage] } : {}
           const data = await post('dream.run', body)
           const stages = Array.isArray(data.stages) ? data.stages : []
-          const brief = stages.map((s) => (V3_STAGE_LABEL[s.stage] ? V3_STAGE_LABEL[s.stage].split(' ')[0] : s.stage) + '：' + (V3_JOB_STATUS_LABEL[s.status] || s.status) + (s.error ? '（' + (s.error.message || s.error.code || s.error) + '）' : '')).join(' · ')
+          const brief = stages.map((s) => {
+            const stageName = V3_STAGE_LABEL[s.stage] ? V3_STAGE_LABEL[s.stage].split(' ')[0] : s.stage
+            const detail = s.error
+              ? '（' + (s.error.message || s.error.code || s.error) + '）'
+              : (s.status === 'skipped' && s.reason ? '（' + (V3_SKIP_REASON_LABEL[s.reason] || s.reason) + '）' : '')
+            return stageName + '：' + (V3_JOB_STATUS_LABEL[s.status] || s.status) + detail
+          }).join(' · ')
           ok('梦境 ' + (data.status === 'completed' ? '完成' : (data.status || '结束')) + (brief.length > 0 ? ' · ' + brief : '') + (Array.isArray(data.pending) && data.pending.length > 0 ? ' · 待复核 ' + data.pending.length + ' 项' : ''))
           await loadDreams()
           await loadOverview(true)
@@ -2711,6 +2724,23 @@ function destHint(value) {
               h('div', { key: 't', className: 'dsv-alert-title' }, '尚未选择记忆模型'),
               h('div', { key: 'd' }, 'capture-extract 与 dream 不会调用模型（压缩捕获会回退保存 checkpoint 摘要；梦境状态 blocked_no_model）。本插件不会提供默认模型，也不会借用当前会话模型——请由你在设置里显式选择 provider/model。'),
               h('div', { key: 'a', className: 'dsv-alert-actions' }, h('button', { key: 'go', type: 'button', className: 'dsv-btn soft', onClick: () => setTab('settings') }, [v3Icon('settings', 12), '去设置里选择模型'])),
+            ]),
+          ]))
+        }
+        const evidence = overview && overview.evidence ? overview.evidence : null
+        const experiencesActive = overview && overview.activeCounts ? (overview.activeCounts.experiences || 0) : 0
+        if (evidence !== null && experiencesActive === 0 && (evidence.hint === 'primary-missing' || evidence.hint === 'single-family')) {
+          const ed = evidence.details || {}
+          const eak = evidence.activeKeys || {}
+          const efams = Array.isArray(eak.primaryFamilies) ? eak.primaryFamilies : []
+          nodes.push(h('div', { key: 'evidence', className: 'dsv-alert info' }, [
+            h('span', { key: 'i', style: { marginTop: '1px' } }, v3Icon('shield', 16)),
+            h('div', { key: 'b', className: 'dsv-alert-body' }, [
+              h('div', { key: 't', className: 'dsv-alert-title' }, evidence.hint === 'primary-missing' ? 'L3 / L4 仍为 0：缺少一手证据（primary L1）' : 'L3 还差一个一手来源族（session）'),
+              h('div', { key: 'd' }, evidence.hint === 'primary-missing'
+                ? ('当前 ' + (ed.checkpoint || 0) + ' 条 L1 全为 checkpoint、' + (eak.total || 0) + ' 条 active L2 没有 primary 根源 → distill 跳过（no-new-keys）。这是证据门槛，不是梦境失败：迁移摘要/压缩兜底摘要不能单独支撑 active L3/L4。解锁：下一次压缩捕获（capture-extract）或用「记住」产生 primary L1。')
+                : ('已有 ' + (eak.primaryRooted || 0) + ' 条 primary-rooted active L2，但只来自 ' + efams.length + ' 个来源族（需要 ≥' + (evidence.minFamilies || 2) + ' 个不同 session）。在另一个会话也产生 primary 证据后，distill 才能晋升经验。')),
+              h('div', { key: 'a', className: 'dsv-alert-actions' }, h('button', { key: 'go', type: 'button', className: 'dsv-btn soft', onClick: () => setTab('dreams') }, [v3Icon('layers', 12), '查看证据门槛'])),
             ]),
           ]))
         }
@@ -3207,6 +3237,67 @@ function destHint(value) {
         ])
       }
 
+      function renderEvidenceGateCard() {
+        const ev = overview && overview.evidence ? overview.evidence : null
+        if (ev === null) return null
+        const d = ev.details || {}
+        const ak = ev.activeKeys || {}
+        const gate = ev.gate || {}
+        const distill = gate.distill || {}
+        const generalize = gate.generalize || {}
+        const fams = Array.isArray(ak.primaryFamilies) ? ak.primaryFamilies : []
+        const minFamilies = ev.minFamilies || 2
+        const hint = ev.hint || 'ready'
+        let explain = ''
+        if (hint === 'primary-missing') {
+          explain = 'L3 / L4 为 0 是证据门槛，不是梦境没跑：当前 ' + (d.checkpoint || 0) + ' 条 L1 全是 checkpoint（迁移的 v2 会话摘要/画像 + 压缩兜底摘要），0 条 primary 一手证据；' + (ak.total || 0) + ' 条 active L2 全部只有 checkpoint 根源。validator / store 不变式不允许仅由压缩摘要支撑 active L3/L4，所以 distill 没有可处理输入（跳过原因 no-new-keys）。反复运行梦境或接受 checkpoint-only 候选不会解锁。解锁方式：下一次压缩成功后 capture-extract 会用你选的记忆模型从 shadowed 原始消息里抽取带原文/消息号核对的 primary L1（模型与 24k 输出上限已修好）；或在对话中明确要求「记住」。L3 active 需要 ≥2 个不同来源族（session）的 primary-rooted L2；L4 需要 ≥2 个不同情境的 active L3。'
+        } else if (hint === 'single-family') {
+          explain = '已有一手证据，但只覆盖 ' + fams.length + '/' + minFamilies + ' 个来源族（' + (fams.length > 0 ? fams.join('、') : '—') + '）。L3 active 需要 ≥2 个不同来源族（session）的 primary-rooted L2；再在别的会话产生 primary 证据后，distill 才能把经验晋升为 active。'
+        } else if (hint === 'no-experiences') {
+          explain = '已有 ' + (ak.primaryRooted || 0) + ' 条 primary-rooted active L2，覆盖 ' + fams.length + ' 个来源族（需要 ≥' + minFamilies + '）。条件已满足：下一轮整轮梦境会运行 distill 生成 L3 经验。'
+        } else if (hint === 'single-context') {
+          explain = '已有 ' + (ev.activeExperiences || 0) + ' 条 active L3，但只覆盖 ' + (ev.experienceContexts || 0) + ' 个情境；L4 需要至少 2 个不同情境的 active L3（或一次成功的迁移验证）。继续积累另一情境的经验即可。'
+        } else if (hint === 'ready-for-capability') {
+          explain = '已有 ' + (ev.activeExperiences || 0) + ' 条跨 ' + (ev.experienceContexts || 0) + ' 个情境的 active L3，下一轮 generalize 会尝试泛化 L4。'
+        } else {
+          explain = 'L3 / L4 的证据条件已经满足，下一轮整轮梦境会继续推进缺失的层级。'
+        }
+        return h('div', { key: 'evidence', className: 'dsv-card' }, [
+          h('div', { key: 'h', className: 'dsv-card-head' }, [
+            h('div', { key: 't', className: 'dsv-card-title' }, [v3Icon('shield', 14), '为什么 L3 / L4 还是 0？（证据门槛）']),
+            h('div', { key: 'r', className: 'dsv-row' }, [
+              chip('L1 primary ' + (d.primary || 0), (d.primary || 0) > 0 ? 'ok' : 'warn'),
+              chip('L1 checkpoint ' + (d.checkpoint || 0), 'solid'),
+              chip('active L2 有一手根源 ' + (ak.primaryRooted || 0) + ' / 共 ' + (ak.total || 0), (ak.primaryRooted || 0) > 0 ? 'ok' : 'warn'),
+              chip('来源族 ' + fams.length + ' / 需要 ≥' + minFamilies, fams.length >= minFamilies ? 'ok' : 'warn'),
+            ]),
+          ]),
+          h('div', { key: 'gates', className: 'dsv-stack', style: { gap: '6px', marginBottom: '8px' } }, [
+            h('div', { key: 'd', className: 'dsv-row' }, [
+              layerTag('experience'),
+              h('span', { key: 't', style: { fontWeight: 600, fontSize: '12px' } }, 'L2 → L3 经验'),
+              chip(distill.canActivate ? '条件满足' : (distill.willRun ? '证据不足' : '等待一手证据'), distill.canActivate ? 'ok' : 'warn'),
+              h('span', { key: 's', className: 'dsv-muted', style: { fontSize: '11.5px' } }, distill.canActivate
+                ? 'primary-rooted active L2 ' + (ak.primaryRooted || 0) + ' 条 · 来源族 ' + fams.length + ' 个 → distill 可运行'
+                : (distill.willRun
+                  ? '有一手 L2，但来源族只有 ' + fams.length + ' 个（需要 ≥' + minFamilies + ' 个不同 session）'
+                  : '没有 primary-rooted 的 active L2 → distill 跳过（no-new-keys）')),
+            ]),
+            h('div', { key: 'g', className: 'dsv-row' }, [
+              layerTag('capability'),
+              h('span', { key: 't', style: { fontWeight: 600, fontSize: '12px' } }, 'L3 → L4 能力'),
+              chip(generalize.canActivate ? '条件满足' : (generalize.willRun ? '证据不足' : '等待 active L3'), generalize.canActivate ? 'ok' : 'warn'),
+              h('span', { key: 's', className: 'dsv-muted', style: { fontSize: '11.5px' } }, generalize.canActivate
+                ? 'active L3 ' + (ev.activeExperiences || 0) + ' 条 · 情境 ' + (ev.experienceContexts || 0) + ' 个 → generalize 可运行'
+                : (generalize.willRun
+                  ? '有 active L3，但情境/经验数还不够（情境 ' + (ev.experienceContexts || 0) + ' 个）'
+                  : ((ev.activeExperiences || 0) === 0 ? '没有 active L3 经验 → generalize 跳过（no-new-experiences）' : '缺少跨情境 L3（需要 ≥2 个 context）'))),
+            ]),
+          ]),
+          h('div', { key: 'explain', className: 'dsv-muted', style: { fontSize: '11.5px', lineHeight: 1.65 } }, explain),
+        ])
+      }
+
       function renderDreams() {
         if (dreams === null) return h('div', { className: 'dsv-card' }, h('div', { className: 'dsv-empty' }, [h('span', { key: 's', className: 'dsv-spin' }), h('div', { key: 't', className: 'dsv-empty-title' }, '加载梦境与复核…')]))
         const pending = Array.isArray(dreams.pendingReviews) ? dreams.pendingReviews : []
@@ -3251,7 +3342,18 @@ function destHint(value) {
               h('span', { key: 'l' }, 'dream.lock ' + (lock && lock.held ? '占用中' + (lock.owner && lock.owner.holder ? ' · ' + lock.owner.holder : '') : '空闲')),
               last ? h('span', { key: 'last' }, '最近 cycle ' + (last.trigger || '?') + ' · ' + (last.outcome || '—') + ' · ' + v3Time(last.startedAt)) : h('span', { key: 'last' }, '尚无 cycle 记录'),
             ]),
+            last && Array.isArray(last.stages) && last.stages.length > 0
+              ? h('div', { key: 'laststages', className: 'dsv-row', style: { marginTop: '7px', fontSize: '11px', gap: '5px' } }, [
+                  h('span', { key: 'l', className: 'dsv-faint' }, '上一轮阶段：'),
+                  ...last.stages.map((s) => {
+                    const st = V3_JOB_STATUS_LABEL[s.status] || s.status || '—'
+                    const reason = s.reason ? ' · ' + (V3_SKIP_REASON_LABEL[s.reason] || s.reason) : ''
+                    return h('span', { key: s.stage || 'stage', className: 'dsv-chip ' + (s.status === 'failed' ? 'err' : (s.status === 'skipped' ? 'solid' : 'ok')) }, ((V3_STAGE_LABEL[s.stage] || s.stage || '?').split(' ')[0]) + ' ' + st + reason)
+                  }),
+                ])
+              : null,
           ]),
+          renderEvidenceGateCard(),
           h('div', { key: 'grid', className: 'dsv-dream-grid' }, [
             h('div', { key: 'left', className: 'dsv-stack' }, [
               h('div', { key: 'pending', className: 'dsv-card' }, [

@@ -74,8 +74,10 @@ DSH 的跨会话记忆插件（v3）。把会话压缩摘要与用户明确要�
 
 - **概览**：四层 KPI 卡片（总数 / active / 状态分布条，点击进入对应层）、注入配额可视化条（按层 shown/total 与字节占用、是否截断、会话 pin 状态、注入文本预览）、自动梦境与当前状态卡（模式/模型/今日 cycle/待复核/最近压缩/doctor 按钮）、修订时间线（最近 8 代 revisions 与变更计数），以及 v2 迁移向导 / v2-dirty 告警。
 - **L1 详细情报 / L2 关键信息 / L3 持续经验 / L4 泛化能力**：左侧卡片列表（状态/类型/权重/pin/标签/摘要，支持搜索、状态筛选、分页），右侧详情（按层展示原文/结构化字段、属性网格、L1 根证据链（primary/checkpoint、原话、来源、compaction 定位）、派生 children 可跳转）；支持用户反馈（有用/没用/已过期/已纠正）、归档、抑制重抽取、两步确认的隐私硬擦除。
-- **梦境与复核**：手动运行梦境（整轮或指定 integrate/distill/generalize/maintain）；待复核提案列表（可处理/已过期分组）+ 结构化 diff 视图（每个 op 的字段、validator verdict 与原因码、模型/usage/baseRevision、原始 op JSON 折叠）；**只有「待人工确认」的 op 可勾选**，已自动应用/已拒绝的仅作记录；全部接受 / 按待确认项勾选接受 / 拒绝（部分接受后自动刷新剩余项）；过期（stale）提案显示告警、禁止接受、可拒绝并关闭；存在可处理待复核时点「立即运行梦境」先二次确认（防止新修订把待复核刷成 stale）；最近作业表（状态、错误摘要、查看、回滚）。
+- **梦境与复核**：手动运行梦境（整轮或指定 integrate/distill/generalize/maintain）；**证据门槛卡**（L1 primary/checkpoint、primary-rooted active L2/来源族、active L3/情境数，以及 distill/generalize 是否就绪与跳过原因，直接回答「为什么 L3/L4 还是 0」；全 checkpoint 时给出解锁方式）；待复核提案列表（可处理/已过期分组）+ 结构化 diff 视图（每个 op 的字段、validator verdict 与原因码、模型/usage/baseRevision、原始 op JSON 折叠）；**只有「待人工确认」的 op 可勾选**，已自动应用/已拒绝的仅作记录；全部接受 / 按待确认项勾选接受 / 拒绝（部分接受后自动刷新剩余项）；过期（stale）提案显示告警、禁止接受、可拒绝并关闭；存在可处理待复核时点「立即运行梦境」先二次确认（防止新修订把待复核刷成 stale）；运行结果提示带每个被跳过阶段的原因；最近作业表（状态、错误摘要、查看、回滚）。
 - **设置与数据**：按卡片分组——记忆模型（从模型目录选择 provider/model/档位，明确不提供默认模型；捕获模型可选覆盖）、自主模式与调度（balanced/conservative/autonomous 卡片、空闲门槛/冷却/日上限/批量/保留）、注入预算（总/预留/上限/底线）、捕获与校验阈值、v2 迁移状态与重新导入、导出/导入（预览→确认，trust 降级仅候选）、doctor/维护扫描。改动统一「保存设置」，只提交 diff 字段。
+
+> **为什么 L3 / L4 一直是 0？** 这是证据门槛而不是梦境没跑：active L3 至少需要 ≥2 条来自 **≥2 个不同来源族（`session:<id>`）** 的 primary-rooted active L2；active L4 还需要 ≥2 个不同情境的 active L3。**checkpoint 永远不算独立证据**——迁移来的 v2 会话摘要/画像和压缩兜底摘要都只是 checkpoint，所以全 checkpoint 的库 `distill` 会跳过（`no-new-keys`），接受 checkpoint-only 候选（`userAccepted`）也不会解锁。primary L1 只来自：成功压缩后的 `capture-extract`（对 shadowed 原始用户/工具消息做原文与消息号核对）或用户明确「记住」。面板「梦境与复核 → 证据门槛」卡与概览提示会实时显示缺什么（L1 primary/checkpoint 数、primary-rooted active L2 与来源族数、L3/情境数），运行提示也会带跳过原因（如 `no-new-keys`）。
 
 ## 配置
 

@@ -529,3 +529,39 @@ test('v3 ui: a stale review is flagged, cannot be accepted, and can be rejected/
   assert(ui.calls.some((call) => call.action === 'review.reject' && call.body.id === 'dream_gen_1'), 'reject should be posted for a stale review')
   assert(!ui.calls.some((call) => call.action === 'review.accept'), 'no accept may be attempted for a stale review')
 })
+
+test('v3 ui: evidence-gate card and overview alert explain zero L3/L4 when all L1 are checkpoint-only', async () => {
+  const ui = loadPanel((fixtures) => {
+    fixtures.overview.activeCounts.experiences = 0
+    fixtures.overview.activeCounts.capabilities = 0
+    fixtures.overview.counts.experiences = 0
+    fixtures.overview.counts.capabilities = 0
+    fixtures.overview.evidence = {
+      details: { primary: 0, checkpoint: 87 },
+      activeKeys: { total: 49, primaryRooted: 0, checkpointOnly: 49, primaryFamilies: [] },
+      activeExperiences: 0, activeCapabilities: 0, experienceContexts: 0, minFamilies: 2,
+      gate: {
+        distill: { willRun: false, canActivate: false, reason: 'no-primary-evidence' },
+        generalize: { willRun: false, canActivate: false, reason: 'no-active-experiences' },
+      },
+      hint: 'primary-missing',
+    }
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, [
+    'L3 / L4 仍为 0：缺少一手证据（primary L1）', '87 条 L1 全为 checkpoint', '49 条 active L2 没有 primary 根源',
+    'distill 跳过（no-new-keys）', '查看证据门槛',
+  ], 'overview evidence alert')
+  const openGate = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn soft'), '查看证据门槛')[0]
+  assert(openGate, 'evidence-gate link button expected')
+  openGate.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, [
+    '为什么 L3 / L4 还是 0？（证据门槛）', 'L1 primary 0', 'L1 checkpoint 87', 'active L2 有一手根源 0 / 共 49',
+    '来源族 0 / 需要 ≥2', '等待一手证据', '没有 primary-rooted 的 active L2 → distill 跳过（no-new-keys）',
+    '没有 active L3 经验 → generalize 跳过（no-new-experiences）', 'validator / store 不变式不允许仅由压缩摘要支撑 active L3/L4',
+    '反复运行梦境或接受 checkpoint-only 候选不会解锁', 'capture-extract',
+  ], 'evidence gate card')
+})

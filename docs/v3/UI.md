@@ -54,6 +54,15 @@
 - **防叠加**：有可处理的（非 stale）待复核提案时，点「立即运行梦境」先进入内联确认
   （提示新修订会使这些提案过期）；空闲自动梦境在 `actionablePending > 0` 时让位
   （gate reason `pending-review`），避免后台 auto cycle 悄悄刷 stale 待复核。
+- **为什么 L3/L4 为 0（证据门槛卡）**：`overview.evidence` 由
+  `buildEvidenceDiagnostics(store, config)` 计算：L1 primary/checkpoint 计数、
+  primary-rooted active L2 及其来源族（`session:<id>`）、active L3/情境数，以及
+  `gate.distill` / `gate.generalize` 的 `willRun` / `canActivate` / `reason` 与 `hint`
+  （`primary-missing` / `single-family` / `no-experiences` / `single-context` /
+  `ready-for-capability` / `ready`）。梦境页显示「证据门槛」卡（指标 + L2→L3 / L3→L4
+  两行门槛 + 解锁说明），概览在 `primary-missing` / `single-family` 且无 active L3 时
+  显示紧凑告警并可跳转。运行 toast 与「上一轮阶段」会带上跳过原因（`no-new-keys` →
+  「没有一手证据支撑的 active L2（需 primary L1）」等），避免把 skipped 误当成失败。
 - **危险动作**：隐私硬擦除、回滚、迁移/重新导入都需要显式确认或二次点击；说明影响范围
   （隐私擦除不删 DSH 会话日志）。
 - **可访问性**：`role=tablist/tab` + `aria-selected`、`role=switch` + `aria-checked`、

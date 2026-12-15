@@ -15,7 +15,7 @@ import { makeDetail, makeKey } from '../src/schema/layers.js'
 import {
   STORE_BRIDGE_PATH, BRIDGE_CSRF_HEADER, bootstrapToken, checkBridgeAuth, createBridgeHandler,
   installBridge, isLoopbackRequest, parseLoopbackHost, readBridgeBody, resetBridgeTokenCache,
-  sendBridgeJson,
+  sendBridgeJson, buildEvidenceDiagnostics,
 } from '../src/adapters/bridge.js'
 
 const PATH = STORE_BRIDGE_PATH
@@ -1341,4 +1341,78 @@ test('v3 bridge: migration reimport flag only runs when v2 is dirty; normal migr
     assertEqual(r.status, 409); assertEqual(r.json.code, 'v3-not-empty')
     assertEqual(env.calls.migrateV2, 1)
   } finally { await env.dispose() }
+})
+
+test('v3 bridge: evidence diagnostics explain why L3/L4 are gated (checkpoint-only vs primary families)', async () => {
+  const cfg = { validation: { minL2Sources: 2 } }
+  const detail = (id, sessionId, grade, actor = 'user') => ({
+    id, evidenceGrade: grade, source: { actor, sessionId, seq: 1 }, quote: 'q', content: 'c', trust: 'standard',
+  })
+  const key = (id, derivedFrom) => ({ id, status: 'active', derivedFrom, trust: 'standard' })
+
+  // current live shape: all L1 are checkpoint -> nothing for distill, hint primary-missing
+  let ev = buildEvidenceDiagnostics({
+    details: [detail('d1', 's1', 'checkpoint', 'operator')],
+    keys: [key('k1', ['d1'])], experiences: [], capabilities: [],
+  }, cfg)
+  assertEqual(ev.details, { primary: 0, checkpoint: 1 })
+  assertEqual(ev.activeKeys.primaryRooted, 0)
+  assertEqual(ev.activeKeys.checkpointOnly, 1)
+  assertEqual(ev.gate.distill, { willRun: false, canActivate: false, reason: 'no-primary-evidence' })
+  assertEqual(ev.gate.generalize.reason, 'no-active-experiences')
+  assertEqual(ev.hint, 'primary-missing')
+
+  // one primary session family: distill runs, but active L3 still needs >=2 families
+  ev = buildEvidenceDiagnostics({
+    details: [detail('d1', 's1', 'primary'), detail('d2', 's1', 'checkpoint', 'operator')],
+    keys: [key('k1', ['d1']), key('k2', ['d2'])], experiences: [], capabilities: [],
+  }, cfg)
+  assertEqual(ev.activeKeys.primaryRooted, 1)
+  assertEqual(ev.activeKeys.primaryFamilies, ['session:s1'])
+  assertEqual(ev.gate.distill.willRun, true)
+  assertEqual(ev.gate.distill.canActivate, false)
+  assertEqual(ev.gate.distill.reason, 'single-family')
+  assertEqual(ev.hint, 'single-family')
+
+  // two primary session families: distill is ready to activate an experience
+  const base = {
+    details: [detail('d1', 's1', 'primary'), detail('d2', 's2', 'primary')],
+    keys: [key('k1', ['d1']), key('k2', ['d2'])], experiences: [], capabilities: [],
+  }
+  ev = buildEvidenceDiagnostics(base, cfg)
+  assertEqual(ev.gate.distill, { willRun: true, canActivate: true, reason: 'ready' })
+  assertEqual(ev.hint, 'no-experiences')
+
+  // two active experiences in two contexts -> generalize ready; L4 still needs >=2 experiences
+  const experiences = [
+    { id: 'e1', status: 'active', derivedFrom: ['k1', 'k2'], context: { contextKey: 'ctx-a' } },
+    { id: 'e2', status: 'active', derivedFrom: ['k1', 'k2'], context: { contextKey: 'ctx-b' } },
+  ]
+  ev = buildEvidenceDiagnostics({ ...base, experiences }, cfg)
+  assertEqual(ev.activeExperiences, 2)
+  assertEqual(ev.experienceContexts, 2)
+  assertEqual(ev.gate.generalize, { willRun: true, canActivate: true, reason: 'ready' })
+  assertEqual(ev.hint, 'ready-for-capability')
+  ev = buildEvidenceDiagnostics({ ...base, experiences: [experiences[0]] }, cfg)
+  assertEqual(ev.gate.generalize.willRun, false)
+  assertEqual(ev.gate.generalize.reason, 'single-context')
+  assertEqual(ev.hint, 'single-context')
+
+  // overview exposes the diagnostics computed from the real store snapshot
+  const env = await setup()
+  try {
+    await seedBasic(env.repo)
+    const r = await env.call({ view: 'overview' })
+    assertEqual(r.status, 200)
+    assert(r.json.evidence !== null && typeof r.json.evidence === 'object', 'overview.evidence expected')
+    assertEqual(r.json.evidence.details, { primary: 2, checkpoint: 0 })
+    assertEqual(r.json.evidence.activeKeys.total, 1, 'only the active key counts (the candidate key does not)')
+    assertEqual(r.json.evidence.activeKeys.primaryRooted, 1)
+    assertEqual(r.json.evidence.activeKeys.primaryFamilies, ['session:s1'])
+    assertEqual(r.json.evidence.gate.distill.willRun, true)
+    assertEqual(r.json.evidence.gate.distill.canActivate, false)
+    assertEqual(r.json.evidence.hint, 'single-family')
+  } finally {
+    await env.dispose()
+  }
 })

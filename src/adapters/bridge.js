@@ -30,6 +30,7 @@ import { join, resolve } from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { ensureConfig, AUTO_MODES } from '../config.js'
 import { makeDetail } from '../schema/layers.js'
+import { evidenceFor } from '../schema/invariants.js'
 import { stripPrivateSpans, scrubValue } from '../schema/privacy.js'
 import { startOfLocalDay, nowIso, truncateChars } from '../util.js'
 
@@ -38,6 +39,85 @@ export const BRIDGE_CSRF_HEADER = 'x-dsh-memory-csrf'
 export const BRIDGE_TOKEN_FILE = 'bridge-token'
 export const BRIDGE_BODY_MAX_BYTES = 1024 * 1024
 export const DREAM_STAGES = ['integrate', 'distill', 'generalize', 'maintain']
+
+/**
+ * Evidence-gate diagnostics for the dashboard: why L3/L4 are (not) forming.
+ * Pure function over a store snapshot + config (exported for tests).
+ *
+ * L2→L3: distill only picks active keys with at least one primary L1 root; an
+ *        active experience additionally needs >= minL2Sources (2) distinct
+ *        primary source families (`session:<id>` etc.).
+ * L3→L4: generalize needs active experiences and a cross-context basis
+ *        (>=2 contextKeys, or a successful migration validation elsewhere);
+ *        an active capability needs >=2 active experiences.
+ */
+export function buildEvidenceDiagnostics(store, config = {}) {
+  const details = Array.isArray(store?.details) ? store.details : []
+  const keys = Array.isArray(store?.keys) ? store.keys : []
+  const experiences = Array.isArray(store?.experiences) ? store.experiences : []
+  const capabilities = Array.isArray(store?.capabilities) ? store.capabilities : []
+  let primary = 0
+  let checkpoint = 0
+  for (const detail of details) {
+    if (detail?.evidenceGrade === 'primary') primary += 1
+    else checkpoint += 1
+  }
+  const activeKeys = keys.filter((key) => key?.status === 'active')
+  let primaryRooted = 0
+  let checkpointOnly = 0
+  const familySet = new Set()
+  for (const key of activeKeys) {
+    let ev = null
+    try { ev = evidenceFor(store, 'key', key.id) } catch { ev = null }
+    const fams = Array.isArray(ev?.primaryFamilies) ? ev.primaryFamilies : []
+    if (fams.length > 0) {
+      primaryRooted += 1
+      for (const fam of fams) familySet.add(fam)
+    } else checkpointOnly += 1
+  }
+  const primaryFamilies = [...familySet].sort()
+  const activeExperiences = experiences.filter((item) => item?.status === 'active')
+  const activeCapabilities = capabilities.filter((item) => item?.status === 'active')
+  const contextKeys = new Set(activeExperiences.map((item) => item?.context?.contextKey).filter(Boolean))
+  let migrationValidationBasis = false
+  for (const capability of capabilities) {
+    for (const validation of capability?.validations ?? []) {
+      if (validation?.outcome !== 'success') continue
+      const source = experiences.find((experience) => experience?.id === validation.l3Id)
+      if (source !== undefined && validation.contextKey && validation.contextKey !== source.context?.contextKey) {
+        migrationValidationBasis = true
+      }
+    }
+  }
+  const minFamilies = Math.max(2, Number(config?.validation?.minL2Sources) || 2)
+  const distillWillRun = primaryRooted > 0
+  const distillCanActivate = primaryFamilies.length >= minFamilies
+  const generalizeWillRun = activeExperiences.length > 0 && (contextKeys.size >= 2 || migrationValidationBasis)
+  const generalizeCanActivate = generalizeWillRun && activeExperiences.length >= 2
+  let hint = 'ready'
+  if (primary === 0) hint = 'primary-missing'
+  else if (primaryFamilies.length < minFamilies) hint = 'single-family'
+  else if (activeExperiences.length === 0) hint = 'no-experiences'
+  else if (!generalizeWillRun) hint = 'single-context'
+  else if (activeCapabilities.length === 0) hint = 'ready-for-capability'
+  const distillReason = !distillWillRun ? 'no-primary-evidence' : (!distillCanActivate ? 'single-family' : 'ready')
+  const generalizeReason = activeExperiences.length === 0
+    ? 'no-active-experiences'
+    : (!generalizeWillRun ? 'single-context' : (!generalizeCanActivate ? 'insufficient-experiences' : 'ready'))
+  return {
+    details: { primary, checkpoint },
+    activeKeys: { total: activeKeys.length, primaryRooted, checkpointOnly, primaryFamilies },
+    activeExperiences: activeExperiences.length,
+    activeCapabilities: activeCapabilities.length,
+    experienceContexts: contextKeys.size,
+    minFamilies,
+    gate: {
+      distill: { willRun: distillWillRun, canActivate: distillCanActivate, reason: distillReason },
+      generalize: { willRun: generalizeWillRun, canActivate: generalizeCanActivate, reason: generalizeReason },
+    },
+    hint,
+  }
+}
 
 const FEEDBACK_RESULTS = ['useful', 'useless', 'expired', 'corrected']
 const ALLOWED_SETTINGS = Object.freeze({
@@ -1007,6 +1087,7 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
       cyclesToday,
       pendingReviewCount: pendingSummaries.length,
       pendingReviews: pendingSummaries.map((item) => item.id),
+      evidence: buildEvidenceDiagnostics(store, config),
       migration,
       recentRevisions,
     }
