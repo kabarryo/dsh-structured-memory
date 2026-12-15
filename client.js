@@ -2339,6 +2339,13 @@ function destHint(value) {
       const [error, setError] = react.useState('')
       const [snapshotOpen, setSnapshotOpen] = react.useState(false)
       const [rawOpen, setRawOpen] = react.useState({})
+      const [backfillPreview, setBackfillPreview] = react.useState(null)
+      const [backfillResult, setBackfillResult] = react.useState(null)
+      const [backfillBusy, setBackfillBusy] = react.useState(false)
+      const [validateL3, setValidateL3] = react.useState('')
+      const [validateNote, setValidateNote] = react.useState('')
+      const [validateArm, setValidateArm] = react.useState(null)
+      const [validateBusy, setValidateBusy] = react.useState(false)
 
       function ok(text) { setNotice(text || ''); setError('') }
       function fail(e) { setError(e && e.message ? e.message : String(e)); setNotice('') }
@@ -2425,6 +2432,9 @@ function destHint(value) {
           const data = await v3Api('GET', { view: 'get', params: { id } })
           if (data.ok === false) throw new Error(data.message || data.code || '读取失败')
           if (data.found !== true) throw new Error('未找到该记忆对象')
+          setValidateArm(null)
+          setValidateL3('')
+          setValidateNote('')
           setSelected(data)
         } catch (e) { fail(e); setSelected(null) } finally { setListBusy(false) }
       }
@@ -2641,6 +2651,52 @@ function destHint(value) {
         await withBusy(setOverviewBusy, async () => {
           await post('refresh', sid ? { sessionId: sid } : {})
           ok('已将当前会话的注入快照刷新到最新修订')
+          await loadOverview(true)
+        })
+      }
+
+      /**
+       * B4-C2 operator backfill (data card): preview first (dry-run writes
+       * nothing), then an explicit confirm click is the only path that calls
+       * the memory model and appends primary L1.
+       */
+      async function runBackfill(confirm) {
+        await withBusy(setBackfillBusy, async () => {
+          const data = await post('captures.backfill', confirm === true ? { confirm: true } : {})
+          if (confirm === true) {
+            setBackfillPreview(null)
+            setBackfillResult(data)
+            ok('回填完成：捕获 ' + (data.captured || 0) + ' · 追加 L1 ' + (data.detailsAppended || 0) + ' · 失败 ' + (data.failed || 0) + ' · 剩余待处理 ' + (data.remaining || 0))
+            await loadOverview(true)
+          } else {
+            setBackfillPreview(data)
+            setBackfillResult(null)
+            const pending = Array.isArray(data.pending) ? data.pending : []
+            ok(pending.length === 0
+              ? '没有待回填的压缩捕获'
+              : '待回填 ' + pending.length + ' 个（可重试 ' + (data.retryableCount || 0) + '）：确认后才会调用记忆模型写入')
+          }
+        })
+      }
+
+      /**
+       * E3 operator L4 validation (capability detail): never a model tool.
+       * Two-step arm → confirm; the backend writes the operator-signed L1 and
+       * the validation in one revision.
+       */
+      async function submitCapabilityValidation(objectId, outcome, l3Id) {
+        const targetL3 = typeof l3Id === 'string' && l3Id.length > 0 ? l3Id : validateL3
+        if (targetL3.length === 0) { fail(new Error('请选择要验证的来源 L3')); return }
+        await withBusy(setValidateBusy, async () => {
+          const data = await post('capabilities.validate', { capabilityId: objectId, l3Id: targetL3, outcome, note: validateNote.trim() })
+          setValidateArm(null)
+          setValidateNote('')
+          ok('已记录操作员验证（' + (outcome === 'success' ? '成功' : '失败') + '）：能力状态 ' + (data.status || '?') + ' · 修订 ' + (data.revision === undefined ? '?' : data.revision))
+          try {
+            const detail = await v3Api('GET', { view: 'get', params: { id: objectId } })
+            if (detail && detail.found === true) setSelected(detail)
+          } catch { /* keep the stale detail open; the notice already reports success */ }
+          await loadList(tab, query.trim(), statusFilter, cursor, true)
           await loadOverview(true)
         })
       }
@@ -3155,6 +3211,42 @@ function destHint(value) {
           ]))
         }
 
+        if (layer === 'capability') {
+          // E3 operator validation: command/bridge only — the dream model can
+          // never write `validations` (pin/userAccepted/validations are
+          // operator-signed). Kept next to the evidence chain so the operator
+          // sees which derived L3 is being validated.
+          const derivedL3 = Array.isArray(obj.derivedFrom) ? obj.derivedFrom : []
+          const validations = Array.isArray(obj.validations) ? obj.validations : []
+          const effectiveL3 = validateL3 || (derivedL3.length > 0 ? derivedL3[0] : '')
+          detailNodes.push(h('div', { key: 'operator-validate', className: 'dsv-section' }, [
+            h('div', { key: 't', className: 'dsv-section-title' }, ['操作员验证（E3）', chip('模型不可写', 'solid'), chip('已有验证 ' + validations.length, validations.length > 0 ? 'ok' : 'solid')]),
+            h('div', { key: 'hint', className: 'dsv-muted', style: { fontSize: '11.5px', lineHeight: 1.6 } }, '在独立情境中验证该能力：成功会在证据充分时把候选/过期/有争议的 L4 激活为 active，失败会把 active 降为 contested。会写入一条 operator 签名的 primary L1 与验证记录（同一修订）。模型梦境无法写这些字段，命令行入口是 /memory validate <capabilityId> <l3Id> <success|failure> [--note <text>]。'),
+            derivedL3.length === 0
+              ? h('div', { key: 'none', className: 'dsv-faint', style: { fontSize: '11.5px' } }, '该能力没有可验证的来源 L3。')
+              : h('div', { key: 'form', className: 'dsv-stack', style: { gap: '6px' } }, [
+                  h('div', { key: 'row', className: 'dsv-row' }, [
+                    h('span', { key: 'l', className: 'dsv-muted', style: { fontSize: '11px', flex: '0 0 64px' } }, '来源 L3'),
+                    h('select', { key: 's', className: 'dsv-select', value: effectiveL3, onChange: (e) => { setValidateArm(null); setValidateL3(e.target.value) } }, derivedL3.map((id) => h('option', { key: id, value: id }, id))),
+                    h('input', { key: 'n', className: 'dsv-input', style: { flex: '1 1 150px' }, placeholder: '备注（可选，写入验证记录）', value: validateNote, onChange: (e) => setValidateNote(e.target.value) }),
+                  ]),
+                  h('div', { key: 'a', className: 'dsv-row' }, validateArm === null
+                    ? [
+                        h('button', { key: 'ok', type: 'button', className: 'dsv-btn sm', disabled: validateBusy, onClick: () => setValidateArm('success') }, [v3Icon('check', 12), '记录验证成功…']),
+                        h('button', { key: 'no', type: 'button', className: 'dsv-btn danger sm', disabled: validateBusy, onClick: () => setValidateArm('failure') }, [v3Icon('x', 12), '记录验证失败…']),
+                      ]
+                    : [
+                        h('span', { key: 'w', className: 'dsv-faint', style: { fontSize: '10.5px' } }, validateArm === 'success' ? '将写入 operator 签名 L1 并尝试激活该能力；' : '将把 active 能力降为 contested；'),
+                        h('button', { key: 'go', type: 'button', className: 'dsv-btn primary sm', disabled: validateBusy, onClick: () => void submitCapabilityValidation(obj.id, validateArm, effectiveL3) }, validateBusy ? '写入中…' : (validateArm === 'success' ? '确认记录成功' : '确认记录失败')),
+                        h('button', { key: 'c', type: 'button', className: 'dsv-btn sm', onClick: () => setValidateArm(null) }, '取消'),
+                      ]),
+                  validations.length > 0
+                    ? h('div', { key: 'list', className: 'dsv-faint', style: { fontSize: '10.5px', overflowWrap: 'anywhere' } }, validations.slice(0, 5).map((v) => (v.outcome === 'success' ? '成功' : '失败') + ' · ' + String(v.l3Id || '') + ' · ' + String(v.contextKey || '').slice(0, 10)).join('；'))
+                    : null,
+                ]),
+          ]))
+        }
+
         const actionNodes = []
         if (layer !== 'detail') {
           actionNodes.push(h('div', { key: 'fb', className: 'dsv-actions' }, [
@@ -3454,6 +3546,13 @@ function destHint(value) {
         const fams = Array.isArray(ak.primaryFamilies) ? ak.primaryFamilies : []
         const minFamilies = ev.minFamilies || 2
         const hint = ev.hint || 'ready'
+        // Honest counts: only live active primary-rooted L3s count, contexts
+        // are the plugin-derived ones (stored model-chosen contextKey ignored),
+        // and only operator-signed validations count.
+        const activeExperiences = ev.activeExperiences || 0
+        const eligibleExperiences = ev.eligibleExperiences || 0
+        const contexts = ev.experienceContexts || 0
+        const operatorValidations = ev.operatorValidations || 0
         let explain = ''
         if (hint === 'primary-missing') {
           explain = 'L3 / L4 为 0 是证据门槛，不是梦境没跑：当前 ' + (d.checkpoint || 0) + ' 条 L1 全是 checkpoint（迁移的 v2 会话摘要/画像 + 压缩兜底摘要），0 条 primary 一手证据；' + (ak.total || 0) + ' 条 active L2 全部只有 checkpoint 根源。validator / store 不变式不允许仅由压缩摘要支撑 active L3/L4，所以 distill 没有可处理输入（跳过原因 no-new-keys）。反复运行梦境或接受 checkpoint-only 候选不会解锁。解锁方式：下一次压缩成功后 capture-extract 会用你选的记忆模型从 shadowed 原始消息里抽取带原文/消息号核对的 primary L1（模型与 24k 输出上限已修好）；或在对话中明确要求「记住」。L3 active 需要 ≥2 个不同来源族（session）的 primary-rooted L2；L4 需要 ≥2 个不同情境的 active L3。'
@@ -3461,10 +3560,14 @@ function destHint(value) {
           explain = '已有一手证据，但只覆盖 ' + fams.length + '/' + minFamilies + ' 个来源族（' + (fams.length > 0 ? fams.join('、') : '—') + '）。L3 active 需要 ≥2 个不同来源族（session）的 primary-rooted L2；再在别的会话产生 primary 证据后，distill 才能把经验晋升为 active。'
         } else if (hint === 'no-experiences') {
           explain = '已有 ' + (ak.primaryRooted || 0) + ' 条 primary-rooted active L2，覆盖 ' + fams.length + ' 个来源族（需要 ≥' + minFamilies + '）。条件已满足：下一轮整轮梦境会运行 distill 生成 L3 经验。'
+        } else if (hint === 'experiences-not-rooted') {
+          explain = '已有 ' + activeExperiences + ' 条 active L3，但没有一条满足「≥2 个不同来源族的 live primary L1 且没有失效下层」：validator 不会把它计入跨情境证据，generalize 也拿不到可用输入（no-new-experiences）。这些经验只能靠新的 primary 证据重建，接受 checkpoint-only 候选不会解锁。'
         } else if (hint === 'single-context') {
-          explain = '已有 ' + (ev.activeExperiences || 0) + ' 条 active L3，但只覆盖 ' + (ev.experienceContexts || 0) + ' 个情境；L4 需要至少 2 个不同情境的 active L3（或一次成功的迁移验证）。继续积累另一情境的经验即可。'
+          explain = '已有 ' + eligibleExperiences + ' 条满足证据的 active L3，但插件按来源 session 派生的情境只有 ' + contexts + ' 个（需要 ≥2）。模型写在 context.contextKey 里的「不同情境」不算数：请换另一个会话产出一手证据后再泛化。'
+        } else if (hint === 'operator-validation-basis') {
+          explain = 'generalize 能运行，是因为已有操作员签名的成功验证（' + operatorValidations + ' 条）；但新的 L4 仍需 ≥2 个不同派生情境的 active L3（或它自己的操作员验证），当前派生情境只有 ' + contexts + ' 个。可继续积累另一个情境，或在能力详情里用操作员验证。'
         } else if (hint === 'ready-for-capability') {
-          explain = '已有 ' + (ev.activeExperiences || 0) + ' 条跨 ' + (ev.experienceContexts || 0) + ' 个情境的 active L3，下一轮 generalize 会尝试泛化 L4。'
+          explain = '已有 ' + eligibleExperiences + ' 条满足证据的 active L3，覆盖 ' + contexts + ' 个派生情境，下一轮 generalize 会尝试泛化 L4。'
         } else {
           explain = 'L3 / L4 的证据条件已经满足，下一轮整轮梦境会继续推进缺失的层级。'
         }
@@ -3476,6 +3579,9 @@ function destHint(value) {
               chip('L1 checkpoint ' + (d.checkpoint || 0), 'solid'),
               chip('active L2 有一手根源 ' + (ak.primaryRooted || 0) + ' / 共 ' + (ak.total || 0), (ak.primaryRooted || 0) > 0 ? 'ok' : 'warn'),
               chip('来源族 ' + fams.length + ' / 需要 ≥' + minFamilies, fams.length >= minFamilies ? 'ok' : 'warn'),
+              chip('满足证据的 active L3 ' + eligibleExperiences + ' / 共 ' + activeExperiences, eligibleExperiences > 0 ? 'ok' : 'warn'),
+              chip('派生情境 ' + contexts, contexts >= 2 ? 'ok' : 'warn'),
+              chip('操作员验证 ' + operatorValidations, operatorValidations > 0 ? 'ok' : 'solid'),
             ]),
           ]),
           h('div', { key: 'gates', className: 'dsv-stack', style: { gap: '6px', marginBottom: '8px' } }, [
@@ -3494,10 +3600,12 @@ function destHint(value) {
               h('span', { key: 't', style: { fontWeight: 600, fontSize: '12px' } }, 'L3 → L4 能力'),
               chip(generalize.canActivate ? '条件满足' : (generalize.willRun ? '证据不足' : '等待 active L3'), generalize.canActivate ? 'ok' : 'warn'),
               h('span', { key: 's', className: 'dsv-muted', style: { fontSize: '11.5px' } }, generalize.canActivate
-                ? 'active L3 ' + (ev.activeExperiences || 0) + ' 条 · 情境 ' + (ev.experienceContexts || 0) + ' 个 → generalize 可运行'
+                ? '满足证据的 active L3 ' + eligibleExperiences + ' 条 · 派生情境 ' + contexts + ' 个 → generalize 可运行'
                 : (generalize.willRun
-                  ? '有 active L3，但情境/经验数还不够（情境 ' + (ev.experienceContexts || 0) + ' 个）'
-                  : ((ev.activeExperiences || 0) === 0 ? '没有 active L3 经验 → generalize 跳过（no-new-experiences）' : '缺少跨情境 L3（需要 ≥2 个 context）'))),
+                  ? 'generalize 可运行（操作员验证基础），但新 L4 仍缺 ≥2 个派生情境（当前 ' + contexts + ' 个）'
+                  : (eligibleExperiences === 0
+                    ? (activeExperiences === 0 ? '没有 active L3 经验 → generalize 跳过（no-new-experiences）' : '没有满足证据的 active L3 → generalize 跳过（no-new-experiences）')
+                    : '缺少跨情境 L3（no-cross-context）：派生情境 ' + contexts + ' / 需要 ≥2'))),
             ]),
           ]),
           h('div', { key: 'explain', className: 'dsv-muted', style: { fontSize: '11.5px', lineHeight: 1.65 } }, explain),
@@ -3684,6 +3792,31 @@ function destHint(value) {
             h('button', { key: 'm', type: 'button', className: 'dsv-btn', disabled: settingsBusy, onClick: () => void withBusy(setSettingsBusy, async () => { const d = await post('maintenance.scan', {}); setDoctor({ maintenance: d }); ok('维护扫描完成（只读）') }) }, [v3Icon('spark', 12), '维护扫描']),
           ]),
           doctor !== null ? h('pre', { key: 'doc', className: 'dsv-pre', style: { marginTop: '8px' } }, JSON.stringify(doctor, null, 2)) : null,
+          h('hr', { key: 'sep2', className: 'dsv-sep' }),
+          h('div', { key: 'backfill', className: 'dsv-stack', style: { gap: '7px' } }, [
+            h('div', { key: 'h', className: 'dsv-row' }, [
+              h('span', { key: 't', style: { fontWeight: 600, fontSize: '12px' } }, '回填未捕获的压缩（operator）'),
+              h('span', { key: 's', className: 'dsv-faint', style: { fontSize: '10.5px' } }, 'capture_pending / checkpoint-only 的压缩用记忆模型重新抽取 primary L1；先预览，写入需显式确认'),
+            ]),
+            h('div', { key: 'a', className: 'dsv-row' }, [
+              h('button', { key: 'p', type: 'button', className: 'dsv-btn sm', disabled: backfillBusy, onClick: () => void runBackfill(false) }, [v3Icon('refresh', 12), backfillBusy ? '处理中…' : '预览待回填压缩']),
+              backfillPreview !== null ? h('button', { key: 'c', type: 'button', className: 'dsv-btn primary sm', disabled: backfillBusy, onClick: () => void runBackfill(true) }, '确认回填（调用记忆模型）') : null,
+              backfillPreview !== null ? h('button', { key: 'x', type: 'button', className: 'dsv-btn sm', disabled: backfillBusy, onClick: () => setBackfillPreview(null) }, '取消') : null,
+              h('span', { key: 'hint', className: 'dsv-faint', style: { fontSize: '10.5px' } }, '也可用 /memory backfill-captures [--confirm] [--limit N] [--id <jobId|compactionId>]'),
+            ]),
+            backfillPreview !== null
+              ? h('div', { key: 'pv', className: 'dsv-muted', style: { fontSize: '11.5px' } }, [
+                  '待回填 ' + (backfillPreview.total || 0) + ' 个（可重试 ' + (backfillPreview.retryableCount || 0) + '）· 估算 input ≈ ' + (backfillPreview.estimatedInputTokens || 0) + ' tokens · 剩余待处理捕获作业 ' + (backfillPreview.remaining || 0) + ' 个。未写入任何数据。',
+                  h('pre', { key: 'pre', className: 'dsv-pre', style: { marginTop: '5px' } }, JSON.stringify(backfillPreview.pending || [], null, 2).slice(0, 4000)),
+                ])
+              : null,
+            backfillResult !== null
+              ? h('div', { key: 'rs', className: 'dsv-muted', style: { fontSize: '11.5px' } }, [
+                  '回填完成：捕获 ' + (backfillResult.captured || 0) + ' · 追加 L1 ' + (backfillResult.detailsAppended || 0) + ' · 失败 ' + (backfillResult.failed || 0) + ' · 跳过 ' + (backfillResult.skipped || 0) + ' · 重复 ' + (backfillResult.duplicate || 0) + ' · 剩余待处理 ' + (backfillResult.remaining || 0),
+                  h('pre', { key: 'pre', className: 'dsv-pre', style: { marginTop: '5px' } }, JSON.stringify(backfillResult.results || [], null, 2).slice(0, 4000)),
+                ])
+              : null,
+          ]),
         ])
       }
 

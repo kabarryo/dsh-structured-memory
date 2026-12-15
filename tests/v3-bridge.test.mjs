@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeConfig } from '../src/config.js'
 import { openRepository } from '../src/store/repository.js'
-import { makeDetail, makeKey } from '../src/schema/layers.js'
+import { makeDetail, makeKey, computeContextKey } from '../src/schema/layers.js'
+import { selectStageInputs } from '../src/dream/queue.js'
 import {
   STORE_BRIDGE_PATH, BRIDGE_CSRF_HEADER, bootstrapToken, checkBridgeAuth, createBridgeHandler,
   installBridge, isLoopbackRequest, parseLoopbackHost, readBridgeBody, resetBridgeTokenCache,
@@ -1396,29 +1397,148 @@ test('v3 bridge: migration reimport flag only runs when v2 is dirty; normal migr
   } finally { await env.dispose() }
 })
 
-test('v3 bridge: evidence diagnostics explain why L3/L4 are gated (checkpoint-only vs primary families)', async () => {
+test('v3 bridge: evidence diagnostics use the real activation gate (derived contexts, operator validations)', async () => {
   const cfg = { validation: { minL2Sources: 2 } }
-  const detail = (id, sessionId, grade, actor = 'user') => ({
-    id, evidenceGrade: grade, source: { actor, sessionId, seq: 1 }, quote: 'q', content: 'c', trust: 'standard',
+  const detail = (id, sessionId, { grade = 'primary', trust = 'standard', actor = 'user', content = 'q' } = {}) => ({
+    id, evidenceGrade: grade, trust, quote: content, content, source: { actor, sessionId, seq: 1 },
   })
-  const key = (id, derivedFrom) => ({ id, status: 'active', derivedFrom, trust: 'standard' })
+  // Key statements must be lexically supported by their cited details: the
+  // diagnostics call the real activation predicate, not a grade counter.
+  const key = (id, derivedFrom, statement) => ({ id, status: 'active', derivedFrom, statement, trust: 'standard', createdRevision: 1 })
+  const experience = (id, derivedFrom, contextKey = null) => ({
+    id, status: 'active', derivedFrom, trust: 'standard', createdRevision: 1,
+    ...(contextKey === null ? {} : { context: { scopeKey: 'global', family: 'claimed', contextKey } }),
+  })
+  const baseDetails = [
+    detail('d1', 's1', { content: 'The deployment port is 4100 at the office.' }),
+    detail('d2', 's2', { content: 'The backup policy keeps daily snapshots.' }),
+    detail('d3', 's3', { content: 'The lint command runs before every commit.' }),
+    detail('d4', 's4', { content: 'The release checklist requires a rollback plan.' }),
+  ]
+  const baseKeys = [
+    key('k1', ['d1'], baseDetails[0].content),
+    key('k2', ['d2'], baseDetails[1].content),
+    key('k3', ['d3'], baseDetails[2].content),
+    key('k4', ['d4'], baseDetails[3].content),
+  ]
+  const baseStore = () => ({
+    details: baseDetails.map((item) => ({ ...item })),
+    keys: baseKeys.map((item) => ({ ...item })),
+    experiences: [], capabilities: [], suppressions: [],
+  })
+  const emptyCursor = { processedDetailIds: [], processedKeyIds: [], processedExperienceIds: [] }
 
-  // current live shape: all L1 are checkpoint -> nothing for distill, hint primary-missing
-  let ev = buildEvidenceDiagnostics({
-    details: [detail('d1', 's1', 'checkpoint', 'operator')],
-    keys: [key('k1', ['d1'])], experiences: [], capabilities: [],
+  // Two active L3s that CLAIM different stored contexts but derive from the same
+  // source families: the plugin-derived context is one, so the gate is closed.
+  const sameContext = baseStore()
+  sameContext.experiences = [
+    experience('e1', ['k1', 'k2'], 'ctx-claimed-a'),
+    experience('e2', ['k2', 'k1'], 'ctx-claimed-b'),
+  ]
+  let ev = buildEvidenceDiagnostics(sameContext, cfg)
+  assertEqual(ev.details, { primary: 4, checkpoint: 0 })
+  assertEqual(ev.activeKeys, {
+    total: 4, primaryRooted: 4, checkpointOnly: 0,
+    primaryFamilies: ['session:s1', 'session:s2', 'session:s3', 'session:s4'],
+  })
+  assertEqual(ev.activeExperiences, 2)
+  assertEqual(ev.eligibleExperiences, 2)
+  assertEqual(ev.experienceContexts, 1, 'stored context.contextKey claims are NOT contexts')
+  assertEqual(ev.derivedContextKeys.length, 1)
+  assertEqual(ev.gate.distill, { willRun: true, canActivate: true, reason: 'ready' })
+  assertEqual(ev.gate.generalize.willRun, false)
+  assertEqual(ev.gate.generalize.canActivate, false)
+  assertEqual(ev.gate.generalize.reason, 'no-cross-context')
+  assertEqual(ev.gate.generalize.basis, { contexts: 1, operatorValidation: false, eligibleExperiences: 2 })
+  assertEqual(ev.hint, 'single-context')
+  // ... and the real stage selector agrees with the reported gate.
+  const sameSelection = selectStageInputs({ stage: 'generalize', store: sameContext, cursor: emptyCursor, config: cfg })
+  assertEqual(ev.gate.generalize.willRun, sameSelection.none !== true)
+  assertEqual(sameSelection.reason, 'no-cross-context')
+  assertEqual(selectStageInputs({ stage: 'distill', store: sameContext, cursor: emptyCursor, config: cfg }).none, false)
+
+  // Truly distinct derived contexts (different source families) -> gate ready.
+  const distinct = baseStore()
+  distinct.experiences = [experience('e1', ['k1', 'k2']), experience('e2', ['k3', 'k4'])]
+  ev = buildEvidenceDiagnostics(distinct, cfg)
+  assertEqual(ev.experienceContexts, 2)
+  assertEqual(ev.gate.generalize.willRun, true)
+  assertEqual(ev.gate.generalize.canActivate, true)
+  assertEqual(ev.gate.generalize.reason, 'ready')
+  assertEqual(ev.hint, 'ready-for-capability')
+  const distinctSelection = selectStageInputs({ stage: 'generalize', store: distinct, cursor: emptyCursor, config: cfg })
+  assertEqual(distinctSelection.none, false)
+  assertEqual(distinctSelection.newExperiences.length, 2)
+
+  // An active L3 without >=2 live derived keys is not eligible evidence.
+  const unrooted = baseStore()
+  unrooted.experiences = [{ id: 'e1', status: 'active', derivedFrom: ['k1'], trust: 'standard', createdRevision: 1 }]
+  ev = buildEvidenceDiagnostics(unrooted, cfg)
+  assertEqual(ev.activeExperiences, 1)
+  assertEqual(ev.eligibleExperiences, 0)
+  assertEqual(ev.gate.generalize.willRun, false)
+  assertEqual(ev.hint, 'experiences-not-rooted')
+
+  // A model-supplied "validation" is never an L4 basis and never opens the gate.
+  const modelValidated = baseStore()
+  modelValidated.experiences = [experience('e1', ['k1', 'k2'], 'ctx-claimed-a')]
+  modelValidated.capabilities = [{
+    id: 'c1', status: 'candidate', derivedFrom: ['e1'], trust: 'standard', createdRevision: 1,
+    validations: [{ l3Id: 'e1', contextKey: 'ctx-claimed-a', outcome: 'success', createdBy: 'dream', evidenceDetailId: 'd1' }],
+  }]
+  ev = buildEvidenceDiagnostics(modelValidated, cfg)
+  assertEqual(ev.operatorValidations, 0)
+  assertEqual(ev.operatorSuccessBasis, false)
+  assertEqual(ev.gate.generalize.willRun, false)
+  assertEqual(ev.gate.generalize.reason, 'no-cross-context')
+  assertEqual(ev.hint, 'single-context')
+
+  // A real operator-signed success validation opens the generalize stage gate,
+  // but a NEW capability still needs two derived contexts to activate.
+  const operatorValidated = baseStore()
+  operatorValidated.experiences = [experience('e1', ['k1', 'k2'], 'ctx-claimed-a')]
+  const dOp = detail('d_op', 's-op', { actor: 'operator', content: 'The deployment port was re-verified in a rehearsal.' })
+  operatorValidated.details.push(dOp)
+  operatorValidated.capabilities = [{
+    id: 'c1', status: 'candidate', derivedFrom: ['e1'], trust: 'standard', createdRevision: 1,
+    validations: [{
+      l3Id: 'e1', outcome: 'success', createdBy: 'operator', evidenceDetailId: dOp.id,
+      contextKey: computeContextKey('global', 'session:s-op'),
+    }],
+  }]
+  ev = buildEvidenceDiagnostics(operatorValidated, cfg)
+  assertEqual(ev.operatorValidations, 1)
+  assertEqual(ev.operatorSuccessBasis, true)
+  assertEqual(ev.experienceContexts, 1)
+  assertEqual(ev.gate.generalize.willRun, true, 'the operator validation is a real cross-context basis')
+  assertEqual(ev.gate.generalize.canActivate, false, 'a new capability still needs two derived contexts')
+  assertEqual(ev.gate.generalize.reason, 'operator-validation-basis')
+  assertEqual(ev.hint, 'operator-validation-basis')
+
+  // Checkpoint-only L1: nothing for distill, generalization has no input.
+  ev = buildEvidenceDiagnostics({
+    details: [detail('d_ckpt', 's1', { grade: 'checkpoint', actor: 'agent', content: 'The old password was 123456.' })],
+    keys: [key('k_ck', ['d_ckpt'], 'The old password was 123456.')],
+    experiences: [], capabilities: [],
   }, cfg)
   assertEqual(ev.details, { primary: 0, checkpoint: 1 })
   assertEqual(ev.activeKeys.primaryRooted, 0)
   assertEqual(ev.activeKeys.checkpointOnly, 1)
   assertEqual(ev.gate.distill, { willRun: false, canActivate: false, reason: 'no-primary-evidence' })
-  assertEqual(ev.gate.generalize.reason, 'no-active-experiences')
+  assertEqual(ev.gate.generalize.reason, 'no-new-experiences')
   assertEqual(ev.hint, 'primary-missing')
 
-  // one primary session family: distill runs, but active L3 still needs >=2 families
+  // One primary session family: distill runs, but an active L3 still needs >=2.
   ev = buildEvidenceDiagnostics({
-    details: [detail('d1', 's1', 'primary'), detail('d2', 's1', 'checkpoint', 'operator')],
-    keys: [key('k1', ['d1']), key('k2', ['d2'])], experiences: [], capabilities: [],
+    details: [
+      detail('d1', 's1', { content: 'The deployment port is 4100 at the office.' }),
+      detail('d2', 's1', { grade: 'checkpoint', actor: 'agent', content: 'Migrated summary about deployment.' }),
+    ],
+    keys: [
+      key('k1', ['d1'], 'The deployment port is 4100 at the office.'),
+      key('k2', ['d2'], 'Migrated summary about deployment.'),
+    ],
+    experiences: [], capabilities: [],
   }, cfg)
   assertEqual(ev.activeKeys.primaryRooted, 1)
   assertEqual(ev.activeKeys.primaryFamilies, ['session:s1'])
@@ -1426,30 +1546,6 @@ test('v3 bridge: evidence diagnostics explain why L3/L4 are gated (checkpoint-on
   assertEqual(ev.gate.distill.canActivate, false)
   assertEqual(ev.gate.distill.reason, 'single-family')
   assertEqual(ev.hint, 'single-family')
-
-  // two primary session families: distill is ready to activate an experience
-  const base = {
-    details: [detail('d1', 's1', 'primary'), detail('d2', 's2', 'primary')],
-    keys: [key('k1', ['d1']), key('k2', ['d2'])], experiences: [], capabilities: [],
-  }
-  ev = buildEvidenceDiagnostics(base, cfg)
-  assertEqual(ev.gate.distill, { willRun: true, canActivate: true, reason: 'ready' })
-  assertEqual(ev.hint, 'no-experiences')
-
-  // two active experiences in two contexts -> generalize ready; L4 still needs >=2 experiences
-  const experiences = [
-    { id: 'e1', status: 'active', derivedFrom: ['k1', 'k2'], context: { contextKey: 'ctx-a' } },
-    { id: 'e2', status: 'active', derivedFrom: ['k1', 'k2'], context: { contextKey: 'ctx-b' } },
-  ]
-  ev = buildEvidenceDiagnostics({ ...base, experiences }, cfg)
-  assertEqual(ev.activeExperiences, 2)
-  assertEqual(ev.experienceContexts, 2)
-  assertEqual(ev.gate.generalize, { willRun: true, canActivate: true, reason: 'ready' })
-  assertEqual(ev.hint, 'ready-for-capability')
-  ev = buildEvidenceDiagnostics({ ...base, experiences: [experiences[0]] }, cfg)
-  assertEqual(ev.gate.generalize.willRun, false)
-  assertEqual(ev.gate.generalize.reason, 'single-context')
-  assertEqual(ev.hint, 'single-context')
 
   // overview exposes the diagnostics computed from the real store snapshot
   const env = await setup()
@@ -1462,8 +1558,13 @@ test('v3 bridge: evidence diagnostics explain why L3/L4 are gated (checkpoint-on
     assertEqual(r.json.evidence.activeKeys.total, 1, 'only the active key counts (the candidate key does not)')
     assertEqual(r.json.evidence.activeKeys.primaryRooted, 1)
     assertEqual(r.json.evidence.activeKeys.primaryFamilies, ['session:s1'])
+    assertEqual(r.json.evidence.activeExperiences, 0)
+    assertEqual(r.json.evidence.eligibleExperiences, 0)
+    assertEqual(r.json.evidence.operatorValidations, 0)
     assertEqual(r.json.evidence.gate.distill.willRun, true)
     assertEqual(r.json.evidence.gate.distill.canActivate, false)
+    assertEqual(r.json.evidence.gate.generalize.willRun, false)
+    assertEqual(r.json.evidence.gate.generalize.reason, 'no-new-experiences')
     assertEqual(r.json.evidence.hint, 'single-family')
   } finally {
     await env.dispose()

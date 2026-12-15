@@ -17,7 +17,9 @@
  * Routes:  GET  ?view=bootstrap|overview|list|get|dreams|review|settings|doctor
  *          POST ?action=remember|dream.run|review.accept|review.reject|feedback|
  *               forget|purge|refresh|settings.save|rollback|migration.run|
- *               maintenance.scan   (action may also be in the JSON body)
+ *               maintenance.scan|export|import.preview|import|
+ *               captures.backfill|capabilities.validate
+ *               (action may also be in the JSON body)
  *
  * All responses are JSON: `{ok:true, ...}` or `{ok:false, code, message, errors?}`.
  * Error text is `<private>`-scrubbed. The bridge never logs.
@@ -29,7 +31,10 @@ import {
 import { join, resolve } from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { ensureConfig, AUTO_MODES } from '../config.js'
-import { evidenceFor } from '../schema/invariants.js'
+import {
+  activationEvidenceForRecord, checkCapabilityEvidence, deriveExperienceContext, isLiveUpperRecord,
+} from '../schema/invariants.js'
+import { selectStageInputs } from '../dream/queue.js'
 import { stripPrivateSpans, scrubValue } from '../schema/privacy.js'
 import { startOfLocalDay, nowIso } from '../util.js'
 import { writeRememberEntry } from '../tools.js'
@@ -45,31 +50,50 @@ export const DREAM_STAGES = ['integrate', 'distill', 'generalize', 'maintain']
  * Evidence-gate diagnostics for the dashboard: why L3/L4 are (not) forming.
  * Pure function over a store snapshot + config (exported for tests).
  *
- * L2→L3: distill only picks active keys with at least one primary L1 root; an
- *        active experience additionally needs >= minL2Sources (2) distinct
- *        primary source families (`session:<id>` etc.).
- * L3→L4: generalize needs active experiences and a cross-context basis
- *        (>=2 contextKeys, or a successful migration validation elsewhere);
- *        an active capability needs >=2 active experiences.
+ * This is the HONEST view: every number below is computed with the same
+ * predicate the dream validator / store invariants use, never from fields a
+ * model wrote:
+ *
+ *   - L2: only live active keys with eligible primary roots count
+ *     (`activationEvidenceForRecord`); checkpoint-only / untrusted /
+ *     suppressed roots are reported separately and never unlock distill.
+ *   - L3: only live active experiences that the generalize predicate accepts
+ *     (>=2 primary source families, no inactive derived keys, >=2 live derived
+ *     keys, not untrusted-only) count as eligible.
+ *   - Contexts: the PLUGIN-DERIVED context of each eligible L3
+ *     (`deriveExperienceContext`) — the stored model-chosen
+ *     `context.contextKey` is deliberately ignored, so two L3s that merely
+ *     claim different stored contexts count as one context.
+ *   - L4: only operator-signed validations that the validator accepts count
+ *     (`checkCapabilityEvidence().operatorValidationCount`); model-supplied
+ *     `validations` never do.
+ *   - `gate.*.willRun` comes from `selectStageInputs` (the real scheduler /
+ *     runner gate) with a fresh (empty) cursor, i.e. "would the stage have
+ *     valid input if a cycle ran now?".
  */
 export function buildEvidenceDiagnostics(store, config = {}) {
-  const details = Array.isArray(store?.details) ? store.details : []
-  const keys = Array.isArray(store?.keys) ? store.keys : []
-  const experiences = Array.isArray(store?.experiences) ? store.experiences : []
-  const capabilities = Array.isArray(store?.capabilities) ? store.capabilities : []
+  const safeStore = store !== null && store !== undefined && typeof store === 'object' ? store : {}
+  const details = Array.isArray(safeStore.details) ? safeStore.details : []
+  const keys = Array.isArray(safeStore.keys) ? safeStore.keys : []
+  const experiences = Array.isArray(safeStore.experiences) ? safeStore.experiences : []
+  const capabilities = Array.isArray(safeStore.capabilities) ? safeStore.capabilities : []
   let primary = 0
   let checkpoint = 0
   for (const detail of details) {
     if (detail?.evidenceGrade === 'primary') primary += 1
     else checkpoint += 1
   }
-  const activeKeys = keys.filter((key) => key?.status === 'active')
+
+  // L2 gate: live active keys rooted in eligible primary evidence.
+  const activeKeyRecords = keys.filter((key) => {
+    try { return isLiveUpperRecord(safeStore, 'key', key) } catch { return false }
+  })
   let primaryRooted = 0
   let checkpointOnly = 0
   const familySet = new Set()
-  for (const key of activeKeys) {
+  for (const key of activeKeyRecords) {
     let ev = null
-    try { ev = evidenceFor(store, 'key', key.id) } catch { ev = null }
+    try { ev = activationEvidenceForRecord(safeStore, 'key', key) } catch { ev = null }
     const fams = Array.isArray(ev?.primaryFamilies) ? ev.primaryFamilies : []
     if (fams.length > 0) {
       primaryRooted += 1
@@ -77,44 +101,100 @@ export function buildEvidenceDiagnostics(store, config = {}) {
     } else checkpointOnly += 1
   }
   const primaryFamilies = [...familySet].sort()
-  const activeExperiences = experiences.filter((item) => item?.status === 'active')
-  const activeCapabilities = capabilities.filter((item) => item?.status === 'active')
-  const contextKeys = new Set(activeExperiences.map((item) => item?.context?.contextKey).filter(Boolean))
-  let migrationValidationBasis = false
-  for (const capability of capabilities) {
-    for (const validation of capability?.validations ?? []) {
-      if (validation?.outcome !== 'success') continue
-      const source = experiences.find((experience) => experience?.id === validation.l3Id)
-      if (source !== undefined && validation.contextKey && validation.contextKey !== source.context?.contextKey) {
-        migrationValidationBasis = true
-      }
-    }
-  }
   const minFamilies = Math.max(2, Number(config?.validation?.minL2Sources) || 2)
-  const distillWillRun = primaryRooted > 0
+
+  // L3 gate: live active, primary-rooted experiences + derived contexts.
+  let activeExperiences = 0
+  let eligibleExperiences = 0
+  const derivedContextSet = new Set()
+  for (const experience of experiences) {
+    let live = false
+    try { live = isLiveUpperRecord(safeStore, 'experience', experience) } catch { live = false }
+    if (!live) continue
+    activeExperiences += 1
+    let ev = null
+    try { ev = activationEvidenceForRecord(safeStore, 'experience', experience) } catch { ev = null }
+    if (ev === null) continue
+    const rooted = ev.primaryFamilies.length >= 2 &&
+      ev.inactiveDerivedIds.length === 0 &&
+      ev.untrustedOnly !== true &&
+      ev.liveDerivedCount >= 2
+    if (!rooted) continue
+    let contextKey = null
+    try { contextKey = deriveExperienceContext(safeStore, experience).contextKey } catch { contextKey = null }
+    if (typeof contextKey !== 'string' || contextKey.length === 0) continue
+    eligibleExperiences += 1
+    derivedContextSet.add(contextKey)
+  }
+  const derivedContextKeys = [...derivedContextSet].sort()
+  const experienceContexts = derivedContextKeys.length
+
+  // L4 gate: operator-verified validations only.
+  let operatorValidations = 0
+  let operatorSuccessBasis = false
+  for (const capability of capabilities) {
+    let check = null
+    try { check = checkCapabilityEvidence(safeStore, capability) } catch { check = null }
+    if (check === null) continue
+    operatorValidations += Number(check.operatorValidationCount) || 0
+    if (check.hasSuccessMigration === true) operatorSuccessBasis = true
+  }
+  let activeCapabilities = 0
+  for (const capability of capabilities) {
+    try { if (isLiveUpperRecord(safeStore, 'capability', capability)) activeCapabilities += 1 } catch { /* ignore */ }
+  }
+
+  // The real stage gates. The empty cursor answers "if a cycle ran now", not
+  // "is a dream already queued for these ids".
+  const freshCursor = { processedDetailIds: [], processedKeyIds: [], processedExperienceIds: [] }
+  let distillSelection = null
+  let generalizeSelection = null
+  try { distillSelection = selectStageInputs({ stage: 'distill', store: safeStore, cursor: freshCursor, config }) } catch { distillSelection = null }
+  try { generalizeSelection = selectStageInputs({ stage: 'generalize', store: safeStore, cursor: freshCursor, config }) } catch { generalizeSelection = null }
+
+  const distillWillRun = distillSelection !== null && distillSelection.none !== true
   const distillCanActivate = primaryFamilies.length >= minFamilies
-  const generalizeWillRun = activeExperiences.length > 0 && (contextKeys.size >= 2 || migrationValidationBasis)
-  const generalizeCanActivate = generalizeWillRun && activeExperiences.length >= 2
+  const distillReason = distillCanActivate
+    ? 'ready'
+    : (primaryRooted === 0 ? 'no-primary-evidence' : 'single-family')
+
+  const generalizeWillRun = generalizeSelection !== null && generalizeSelection.none !== true
+  // A capability created from these L3s can only activate with >=2 distinct
+  // plugin-derived contexts (or its own operator-signed validation, which the
+  // model cannot write). An existing capability's validation unlocks the stage
+  // gate but does not transfer to a new capability.
+  const generalizeCanActivate = generalizeWillRun && experienceContexts >= 2
+  const generalizeReason = generalizeWillRun
+    ? (generalizeCanActivate ? 'ready' : 'operator-validation-basis')
+    : (eligibleExperiences === 0 ? 'no-new-experiences' : 'no-cross-context')
+
   let hint = 'ready'
   if (primary === 0) hint = 'primary-missing'
   else if (primaryFamilies.length < minFamilies) hint = 'single-family'
-  else if (activeExperiences.length === 0) hint = 'no-experiences'
-  else if (!generalizeWillRun) hint = 'single-context'
-  else if (activeCapabilities.length === 0) hint = 'ready-for-capability'
-  const distillReason = !distillWillRun ? 'no-primary-evidence' : (!distillCanActivate ? 'single-family' : 'ready')
-  const generalizeReason = activeExperiences.length === 0
-    ? 'no-active-experiences'
-    : (!generalizeWillRun ? 'single-context' : (!generalizeCanActivate ? 'insufficient-experiences' : 'ready'))
+  else if (eligibleExperiences === 0) hint = activeExperiences === 0 ? 'no-experiences' : 'experiences-not-rooted'
+  else if (generalizeCanActivate) hint = activeCapabilities === 0 ? 'ready-for-capability' : 'ready'
+  else if (generalizeWillRun) hint = 'operator-validation-basis'
+  else hint = 'single-context'
+
   return {
     details: { primary, checkpoint },
-    activeKeys: { total: activeKeys.length, primaryRooted, checkpointOnly, primaryFamilies },
-    activeExperiences: activeExperiences.length,
-    activeCapabilities: activeCapabilities.length,
-    experienceContexts: contextKeys.size,
+    activeKeys: { total: activeKeyRecords.length, primaryRooted, checkpointOnly, primaryFamilies },
+    activeExperiences,
+    eligibleExperiences,
+    activeCapabilities,
+    experienceContexts,
+    derivedContextKeys,
+    operatorValidations,
+    operatorSuccessBasis,
     minFamilies,
     gate: {
       distill: { willRun: distillWillRun, canActivate: distillCanActivate, reason: distillReason },
-      generalize: { willRun: generalizeWillRun, canActivate: generalizeCanActivate, reason: generalizeReason },
+      generalize: {
+        willRun: generalizeWillRun,
+        canActivate: generalizeCanActivate,
+        reason: generalizeReason,
+        basis: { contexts: experienceContexts, operatorValidation: operatorSuccessBasis, eligibleExperiences },
+      },
     },
     hint,
   }
@@ -1960,6 +2040,80 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     return { ok: true, ...outcome }
   }
 
+  // ------------------------------------------------ operator entries (B4-C2 / E3)
+
+  /**
+   * POST captures.backfill — operator backfill of compactions whose
+   * capture-extract never produced primary L1 (capture_pending / checkpoint
+   * fallback). Dry-run unless `confirm: true`; the bridge itself never sets the
+   * flag, so a UI click can preview first.
+   */
+  async function actionCapturesBackfill({ runtime, body }) {
+    const fn = typeof runtime?.backfillCaptures === 'function'
+      ? runtime.backfillCaptures
+      : (typeof runtime?.retryPendingCaptures === 'function' ? runtime.retryPendingCaptures : null)
+    if (fn === null) throw httpError(503, 'backfill-unavailable', 'runtime.backfillCaptures is unavailable')
+    const options = { confirm: body?.confirm === true }
+    const limitRaw = body?.limit
+    if (limitRaw !== undefined && limitRaw !== null) {
+      const limit = Number(limitRaw)
+      if (!Number.isInteger(limit) || limit <= 0) throw httpError(400, 'invalid-limit', 'limit must be a positive integer')
+      options.limit = limit
+    }
+    const idsRaw = body?.ids !== undefined && body?.ids !== null ? body.ids : body?.id
+    if (idsRaw !== undefined && idsRaw !== null && idsRaw !== '') {
+      const list = Array.isArray(idsRaw) ? idsRaw : [idsRaw]
+      const ids = list.map((item) => String(item ?? '').trim()).filter((item) => item.length > 0)
+      if (ids.length === 0) throw httpError(400, 'invalid-id', 'id must be a jobId or compactionId')
+      options.ids = ids
+    }
+    if (body?.dryRun === true) options.dryRun = true
+    const outcome = await fn.call(runtime, options)
+    if (outcome === null || outcome === undefined || typeof outcome !== 'object') {
+      throw httpError(500, 'backfill-no-result', 'backfillCaptures returned no result')
+    }
+    if (outcome.ok !== true) {
+      throw httpError(400, outcome.code ?? 'backfill-failed', scrubMessage(outcome.error ?? outcome.message ?? 'backfill failed'))
+    }
+    return { ok: true, ...scrubValue(outcome) }
+  }
+
+  /**
+   * POST capabilities.validate — operator-signed L4 validation (E3). This is
+   * the only non-command path; it is NOT a model tool and the model can never
+   * write the signed validation itself (see `checkOperatorValidation`).
+   */
+  async function actionCapabilityValidate({ repo, runtime, body }) {
+    const capabilityId = requireString(body, 'capabilityId', { max: 200 })
+    const l3Id = requireString(body, 'l3Id', { max: 200 })
+    const outcome = typeof body?.outcome === 'string' ? body.outcome.trim().toLowerCase() : ''
+    if (outcome !== 'success' && outcome !== 'failure') {
+      throw httpError(400, 'invalid-outcome', 'outcome must be "success" or "failure"')
+    }
+    const note = typeof body?.note === 'string' ? stripPrivateSpans(body.note).text.slice(0, 2000) : ''
+    const sessionId = nonEmptyString(body?.sessionId, 200)
+    let result
+    if (typeof runtime?.recordCapabilityValidation === 'function') {
+      result = await runtime.recordCapabilityValidation({ capabilityId, l3Id, outcome, note, sessionId })
+    } else {
+      const lifecycle = await importLifecycle()
+      if (lifecycle === null || typeof lifecycle.recordCapabilityValidation !== 'function') {
+        throw httpError(503, 'lifecycle-unavailable', 'lifecycle.recordCapabilityValidation is unavailable')
+      }
+      result = await lifecycle.recordCapabilityValidation(repo, {
+        capabilityId, l3Id, outcome, note, sessionId, now: Number(now()),
+      })
+    }
+    if (result === null || result === undefined || typeof result !== 'object') {
+      throw httpError(500, 'operator-validation-no-result', 'recordCapabilityValidation returned no result')
+    }
+    if (result.ok !== true) {
+      const status = result.code === 'not-found' ? 404 : 400
+      throw httpError(status, result.code ?? 'operator-validation-failed', scrubMessage(result.message ?? 'operator validation failed'), { capabilityId, l3Id })
+    }
+    return { ok: true, ...scrubValue(result) }
+  }
+
   // ------------------------------------------------------------------ router
 
   async function routeGet(req, res, url) {
@@ -2002,6 +2156,7 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
     'remember', 'dream.run', 'review.accept', 'review.reject', 'feedback', 'forget', 'purge',
     'refresh', 'settings.save', 'rollback', 'migration.run', 'maintenance.scan',
     'export', 'import.preview', 'import',
+    'captures.backfill', 'capabilities.validate',
   ])
 
   async function routePost(req, res, url) {
@@ -2066,6 +2221,12 @@ export function createBridgeHandler({ getRepo, getConfig, getRuntime, webCtx = n
         return
       case 'import':
         sendBridgeJson(res, 200, await actionImport({ ...state, body }))
+        return
+      case 'captures.backfill':
+        sendBridgeJson(res, 200, await actionCapturesBackfill({ ...state, body }))
+        return
+      case 'capabilities.validate':
+        sendBridgeJson(res, 200, await actionCapabilityValidate({ ...state, body }))
         return
       default:
         throw httpError(400, 'unknown-action', `unknown action "${action}"`)

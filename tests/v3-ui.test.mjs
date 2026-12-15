@@ -269,6 +269,31 @@ function loadPanel(mutate) {
         item: { id: 'd_remembered_1', layer: 'detail', content: body.content, scope: { level: 'global' } },
         redacted: 0,
       })
+      if (body.action === 'captures.backfill') {
+        if (body.confirm === true) {
+          return json({
+            ok: true, dryRun: false, confirm: true, confirmed: true, total: 1, processed: 1,
+            captured: 1, detailsAppended: 2, failed: 0, skipped: 0, duplicate: 0, budgetPaused: 0,
+            remaining: 1, results: [{ jobId: 'job_a', status: 'captured', detailIds: ['d_new_1', 'd_new_2'], revision: 5 }],
+          })
+        }
+        return json({
+          ok: true, dryRun: true, confirm: false, confirmed: false, total: 2, retryableCount: 1,
+          estimatedInputTokens: 1200, remaining: 2,
+          pending: [
+            { jobId: 'job_a', sessionId: 's1', compactionId: 'cmp_a', mode: 'backfill', retryable: true, reason: null, inputSource: 'session-log', estimatedInputTokens: 1200 },
+            { jobId: 'job_b', sessionId: 's2', compactionId: 'cmp_b', mode: 'retry', retryable: false, reason: 'missing-retry-inputs', inputSource: null, estimatedInputTokens: null },
+          ],
+        })
+      }
+      if (body.action === 'capabilities.validate') {
+        return json({
+          ok: true, capabilityId: body.capabilityId, l3Id: body.l3Id, outcome: body.outcome,
+          status: body.outcome === 'success' ? 'active' : 'contested', revision: 5,
+          evidenceDetailId: 'd_operator_1',
+          validation: { l3Id: body.l3Id, outcome: body.outcome, createdBy: 'operator', contextKey: 'ctx-op' },
+        })
+      }
       return json({ ok: true })
     }
     throw new Error('unexpected fetch ' + method + ' ' + url)
@@ -675,10 +700,14 @@ test('v3 ui: evidence-gate card and overview alert explain zero L3/L4 when all L
     fixtures.overview.evidence = {
       details: { primary: 0, checkpoint: 87 },
       activeKeys: { total: 49, primaryRooted: 0, checkpointOnly: 49, primaryFamilies: [] },
-      activeExperiences: 0, activeCapabilities: 0, experienceContexts: 0, minFamilies: 2,
+      activeExperiences: 0, eligibleExperiences: 0, activeCapabilities: 0,
+      experienceContexts: 0, derivedContextKeys: [], operatorValidations: 0, operatorSuccessBasis: false, minFamilies: 2,
       gate: {
         distill: { willRun: false, canActivate: false, reason: 'no-primary-evidence' },
-        generalize: { willRun: false, canActivate: false, reason: 'no-active-experiences' },
+        generalize: {
+          willRun: false, canActivate: false, reason: 'no-new-experiences',
+          basis: { contexts: 0, operatorValidation: false, eligibleExperiences: 0 },
+        },
       },
       hint: 'primary-missing',
     }
@@ -697,9 +726,87 @@ test('v3 ui: evidence-gate card and overview alert explain zero L3/L4 when all L
   mustInclude(txt, [
     '为什么 L3 / L4 还是 0？（证据门槛）', 'L1 primary 0', 'L1 checkpoint 87', 'active L2 有一手根源 0 / 共 49',
     '来源族 0 / 需要 ≥2', '等待一手证据', '没有 primary-rooted 的 active L2 → distill 跳过（no-new-keys）',
+    '满足证据的 active L3 0 / 共 0', '派生情境 0', '操作员验证 0',
     '没有 active L3 经验 → generalize 跳过（no-new-experiences）', 'validator / store 不变式不允许仅由压缩摘要支撑 active L3/L4',
     '反复运行梦境或接受 checkpoint-only 候选不会解锁', 'capture-extract',
   ], 'evidence gate card')
+})
+
+test('v3 ui: evidence-gate card shows honest derived-context/operator-validation counts (stored context claims do not count)', async () => {
+  // Two active L3s that *claim* different stored contexts (ctx-claimed-a/b)
+  // but derive from the same session families: the backend reports 1 derived
+  // context and a closed gate; the card must mirror that honestly.
+  const ui = loadPanel((fixtures) => {
+    fixtures.overview.activeCounts.experiences = 2
+    fixtures.overview.counts.experiences = 2
+    fixtures.overview.evidence = {
+      details: { primary: 4, checkpoint: 0 },
+      activeKeys: {
+        total: 4, primaryRooted: 4, checkpointOnly: 0,
+        primaryFamilies: ['session:s1', 'session:s2', 'session:s3', 'session:s4'],
+      },
+      activeExperiences: 2, eligibleExperiences: 2, activeCapabilities: 0,
+      experienceContexts: 1, derivedContextKeys: ['ctx-one'], operatorValidations: 0, operatorSuccessBasis: false, minFamilies: 2,
+      gate: {
+        distill: { willRun: true, canActivate: true, reason: 'ready' },
+        generalize: {
+          willRun: false, canActivate: false, reason: 'no-cross-context',
+          basis: { contexts: 1, operatorValidation: false, eligibleExperiences: 2 },
+        },
+      },
+      hint: 'single-context',
+    }
+  })
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  const dreamsTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0]
+  assert(dreamsTab, 'dreams tab expected')
+  dreamsTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, [
+    '为什么 L3 / L4 还是 0？（证据门槛）',
+    '满足证据的 active L3 2 / 共 2', '派生情境 1', '操作员验证 0',
+    '缺少跨情境 L3（no-cross-context）：派生情境 1 / 需要 ≥2',
+    '已有 2 条满足证据的 active L3，但插件按来源 session 派生的情境只有 1 个（需要 ≥2）',
+    'context.contextKey 里的「不同情境」不算数',
+  ], 'honest single-context gate card')
+  assert(!txt.includes('满足证据的 active L3 2 条 · 派生情境 1 个 → generalize 可运行'), 'must not claim generalize can activate across contexts')
+  assert(!txt.includes('已有 2 条跨 1 个情境的 active L3'), 'must not reuse the old claimed-context wording')
+
+  // Operator-signed success validation opens the stage gate but a NEW L4 still
+  // needs two derived contexts: willRun=true / canActivate=false is rendered
+  // explicitly instead of a fake "ready".
+  const ui2 = loadPanel((fixtures) => {
+    fixtures.overview.activeCounts.experiences = 1
+    fixtures.overview.counts.experiences = 1
+    fixtures.overview.evidence = {
+      details: { primary: 5, checkpoint: 0 },
+      activeKeys: {
+        total: 4, primaryRooted: 4, checkpointOnly: 0,
+        primaryFamilies: ['session:s1', 'session:s2', 'session:s3', 'session:s4'],
+      },
+      activeExperiences: 1, eligibleExperiences: 1, activeCapabilities: 0,
+      experienceContexts: 1, derivedContextKeys: ['ctx-one'], operatorValidations: 1, operatorSuccessBasis: true, minFamilies: 2,
+      gate: {
+        distill: { willRun: true, canActivate: true, reason: 'ready' },
+        generalize: {
+          willRun: true, canActivate: false, reason: 'operator-validation-basis',
+          basis: { contexts: 1, operatorValidation: true, eligibleExperiences: 1 },
+        },
+      },
+      hint: 'operator-validation-basis',
+    }
+  })
+  let tree2 = await ui2.render(ui2.mod.__internals.V3Panel)
+  const dreamsTab2 = findAll(tree2, (el) => el.props.role === 'tab' && textOf(el).includes('梦境与复核'))[0]
+  dreamsTab2.props.onClick()
+  tree2 = await ui2.render(ui2.mod.__internals.V3Panel)
+  txt = textOf(tree2)
+  mustInclude(txt, [
+    '满足证据的 active L3 1 / 共 1', '派生情境 1', '操作员验证 1',
+    'generalize 可运行（操作员验证基础），但新 L4 仍缺 ≥2 个派生情境（当前 1 个）',
+    '已有操作员签名的成功验证（1 条）',
+  ], 'operator-validation-basis gate card')
 })
 
 test('v3 ui: "记住此条" entry shows an empty-input error, posts remember, and refreshes list + overview', async () => {
@@ -839,4 +946,85 @@ test('v3 ui: a review artifact without usage renders — honestly, never a fabri
   mustInclude(txt, ['用量', '—（artifact 未记录用量）'], 'missing usage')
   assert(!txt.includes('in 0'), 'missing usage must not be shown as fabricated zero tokens')
   assert(!txt.includes('out 0'), 'missing usage must not be shown as fabricated zero tokens')
+})
+
+test('v3 ui: settings data card previews pending capture backfill and only writes after an explicit confirm', async () => {
+  const ui = loadPanel()
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  const settingsTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('设置与数据'))[0]
+  assert(settingsTab, 'settings tab expected')
+  settingsTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, ['回填未捕获的压缩（operator）', '预览待回填压缩', '/memory backfill-captures'], 'backfill card')
+
+  const preview = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '预览待回填压缩')[0]
+  assert(preview, 'preview backfill button expected')
+  preview.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  assert(ui.calls.some((c) => c.action === 'captures.backfill' && c.body.confirm !== true), 'preview must not confirm')
+  mustInclude(txt, [
+    '待回填 2 个（可重试 1）', '估算 input ≈ 1200 tokens', '剩余待处理捕获作业 2 个', '未写入任何数据',
+    '确认回填（调用记忆模型）', 'job_a', 'job_b', 'session-log', 'missing-retry-inputs',
+  ], 'backfill preview')
+
+  const confirm = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '确认回填（调用记忆模型）')[0]
+  assert(confirm, 'explicit confirm button expected after preview')
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  assert(ui.calls.some((c) => c.action === 'captures.backfill' && c.body.confirm === true), 'confirm click must post confirm:true')
+  mustInclude(txt, ['回填完成：捕获 1', '追加 L1 2', '剩余待处理 1'], 'backfill result')
+  assert(!txt.includes('确认回填（调用记忆模型）'), 'after a confirmed run the arm-state confirm button is gone')
+})
+
+test('v3 ui: capability detail exposes the operator validation entry and posts only after an explicit confirm', async () => {
+  const ui = loadPanel()
+  let tree = await ui.render(ui.mod.__internals.V3Panel)
+  const capabilityTab = findAll(tree, (el) => el.props.role === 'tab' && textOf(el).includes('泛化能力'))[0]
+  assert(capabilityTab, 'capability tab expected')
+  capabilityTab.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  byClass(tree, 'dsv-item')[0].props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  let txt = textOf(tree)
+  mustInclude(txt, [
+    '操作员验证（E3）', '模型不可写', '记录验证成功…', '记录验证失败…',
+    '/memory validate <capabilityId> <l3Id> <success|failure>',
+  ], 'capability operator validation entry')
+  assertEqual(ui.calls.filter((c) => c.action === 'capabilities.validate').length, 0, 'opening the detail must not validate anything')
+
+  // two-step arm -> confirm for success
+  const armSuccess = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '记录验证成功…')[0]
+  assert(armSuccess, 'success arm button expected')
+  armSuccess.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  txt = textOf(tree)
+  mustInclude(txt, ['确认记录成功', '将写入 operator 签名 L1 并尝试激活该能力'], 'success confirm step')
+  assertEqual(ui.calls.filter((c) => c.action === 'capabilities.validate').length, 0, 'arming must not post')
+  let confirm = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '确认记录成功')[0]
+  assert(confirm, 'success confirm button expected')
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'capabilities.validate' &&
+    c.body.capabilityId === 'c_abc123' && c.body.l3Id === 'e_abc123' && c.body.outcome === 'success'), 'success validation posted with the selected L3')
+  mustInclude(textOf(tree), ['已记录操作员验证（成功）', '能力状态 active', '修订 5'], 'success notice')
+
+  // failure path (demote active -> contested) is a separate explicit confirm
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  const armFailure = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn'), '记录验证失败…')[0]
+  assert(armFailure, 'failure arm button expected')
+  armFailure.props.onClick()
+  tree = await ui.render(ui.mod.__internals.V3Panel)
+  mustInclude(textOf(tree), ['确认记录失败', '将把 active 能力降为 contested'], 'failure confirm step')
+  confirm = byText(tree, (el) => typeof el.props.className === 'string' && el.props.className.includes('dsv-btn primary'), '确认记录失败')[0]
+  assert(confirm, 'failure confirm button expected')
+  confirm.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await ui.render(ui.mod.__internals.V3Panel)
+  assert(ui.calls.some((c) => c.action === 'capabilities.validate' && c.body.outcome === 'failure'), 'failure validation posted')
 })

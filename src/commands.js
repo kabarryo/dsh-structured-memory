@@ -13,6 +13,8 @@
 import { listPendingReviews, readDreamArtifacts, pendingOpAcceptability } from './dream/queue.js'
 import { recallMemory, getMemory } from './retrieval/expand.js'
 import { findRecord } from './schema/invariants.js'
+import { recordCapabilityValidation } from './lifecycle.js'
+import { setRecordPin } from './operator-actions.js'
 import { startOfLocalDay } from './util.js'
 import { resolve, join, isAbsolute } from 'node:path'
 import {
@@ -226,6 +228,139 @@ function formatGetResult(expanded) {
   return lines.join('\n')
 }
 
+// ---------------------------------------------------------------------------
+// Operator entry helpers (B4-C2 backfill / E3 validation / pin-unpin)
+// ---------------------------------------------------------------------------
+
+const PIN_LAYER_LABEL = Object.freeze({ key: 'L2 关键信息', experience: 'L3 持续经验', capability: 'L4 泛化能力' })
+
+/**
+ * `/memory backfill-captures [--confirm] [--limit N] [--id <jobId|compactionId>]`
+ * → `retryPendingCaptures` options. Dry-run is the default; `--confirm` is the
+ * only way to write, and the command never adds it on the operator's behalf.
+ */
+export function parseBackfillCapturesArgs(tokens) {
+  const options = { confirm: false, limit: null, ids: [] }
+  const list = Array.isArray(tokens) ? tokens : []
+  for (let index = 0; index < list.length; index += 1) {
+    const token = String(list[index] ?? '')
+    if (token === '--confirm' || token === 'confirm') { options.confirm = true; continue }
+    if (token === '--id' || token.startsWith('--id=')) {
+      const value = token.startsWith('--id=') ? token.slice('--id='.length) : String(list[++index] ?? '')
+      const trimmed = value.trim()
+      if (trimmed.length === 0) return { error: '--id 需要一个 jobId 或 compactionId。' }
+      for (const id of trimmed.split(',').map((item) => item.trim()).filter((item) => item.length > 0)) options.ids.push(id)
+      continue
+    }
+    if (token === '--limit' || token.startsWith('--limit=')) {
+      const value = token.startsWith('--limit=') ? token.slice('--limit='.length) : String(list[++index] ?? '')
+      const limit = Number(value)
+      if (!Number.isInteger(limit) || limit <= 0) return { error: '--limit 需要正整数（本次最多回填多少个目标）。' }
+      options.limit = limit
+      continue
+    }
+    return { error: `未知参数「${token}」。用法：/memory backfill-captures [--confirm] [--limit N] [--id <jobId|compactionId>]` }
+  }
+  return options
+}
+
+function backfillTargetLine(target) {
+  const bits = [
+    `${target.jobId ?? '?'}`,
+    target.sessionId ? `session=${target.sessionId}` : null,
+    target.compactionId ? `compaction=${target.compactionId}` : null,
+    target.mode ? `mode=${target.mode}` : null,
+    `retryable=${target.retryable === true ? '是' : '否'}`,
+    target.reason ? `reason=${target.reason}` : null,
+    target.inputSource ? `inputSource=${target.inputSource}` : null,
+    target.estimatedInputTokens !== undefined && target.estimatedInputTokens !== null ? `估算 inputTokens≈${target.estimatedInputTokens}` : null,
+    target.attempts !== undefined && target.attempts !== null && target.maxAttempts ? `attempts=${target.attempts}/${target.maxAttempts}` : null,
+    target.nextRunAt ? `nextRunAt=${fmtTime(target.nextRunAt)}` : null,
+    target.error ? `error=${target.error}` : null,
+  ].filter(Boolean)
+  return `- ${bits.join(' · ')}`
+}
+
+/** Dry-run text: lists pending targets with retryability/reason/input source/estimate. */
+export function formatBackfillPreview(result, options = {}) {
+  const pending = Array.isArray(result?.pending) ? result.pending : (Array.isArray(result?.targets) ? result.targets : [])
+  const total = Number(result?.total ?? pending.length) || 0
+  const retryable = Number(result?.retryableCount ?? result?.wouldRetry ?? 0) || 0
+  const estimated = Number(result?.estimatedInputTokens ?? result?.estimatedTokens ?? 0) || 0
+  const remaining = Number(result?.remaining ?? 0) || 0
+  const ids = Array.isArray(options?.ids) ? options.ids.filter((id) => typeof id === 'string' && id.length > 0) : []
+  const filterNote = ids.length > 0 ? `（本次按 --id 过滤：${ids.join(', ')}）` : ''
+  if (total === 0) {
+    const extra = remaining > 0 ? `（仍有 ${remaining} 个 capture_pending 作业，但当前没有可回填目标：缺少原始输入或已达到最大重试次数）` : ''
+    return `没有待回填的压缩捕获：capture_pending / checkpoint-only 压缩都已处理，无需回填。${extra}${filterNote}`
+  }
+  const lines = [`待回填压缩捕获：共 ${total} 个（可重试 ${retryable}）· 估算 input ≈ ${estimated} tokens · 当前待处理捕获作业 ${remaining} 个${filterNote}`]
+  for (const target of pending.slice(0, 40)) lines.push(backfillTargetLine(target))
+  if (pending.length > 40) lines.push(`…另有 ${pending.length - 40} 个目标未列出（可用 --limit 分批）。`)
+  lines.push('未写入任何数据（dry-run）。确认回填请显式追加 --confirm；命令不会自动确认，回填会调用你选择的记忆模型重新抽取 primary L1。')
+  return lines.join('\n')
+}
+
+/** Confirmed text: captured/detailsAppended/failed/remaining (+ per-target failures). */
+export function formatBackfillConfirmed(result) {
+  const captured = Number(result?.captured ?? 0) || 0
+  const appended = Number(result?.detailsAppended ?? 0) || 0
+  const failed = Number(result?.failed ?? 0) || 0
+  const skipped = Number(result?.skipped ?? 0) || 0
+  const duplicate = Number(result?.duplicate ?? 0) || 0
+  const budgetPaused = Number(result?.budgetPaused ?? 0) || 0
+  const remaining = Number(result?.remaining ?? 0) || 0
+  const lines = [
+    `回填完成：捕获 ${captured} · 追加 L1 ${appended} · 失败 ${failed} · 跳过 ${skipped} · 重复 ${duplicate} · 预算暂停 ${budgetPaused} · 剩余待处理 ${remaining}`,
+  ]
+  const budget = result?.budget ?? null
+  if (budget !== null && typeof budget === 'object') {
+    const bits = []
+    if (budget.callsUsed !== undefined) bits.push(`调用 ${budget.callsUsed}/${budget.maxCalls ?? '—'}`)
+    if (budget.estimatedTokensUsed !== undefined) bits.push(`估算 tokens ${budget.estimatedTokensUsed}/${budget.maxTokens ?? '—'}`)
+    if (budget.exhausted === true) bits.push(`预算用尽（${budget.reason ?? 'budget'}）`)
+    if (bits.length > 0) lines.push(`预算：${bits.join(' · ')}`)
+  }
+  const problems = Array.isArray(result?.results)
+    ? result.results.filter((item) => item && (item.status === 'failed' || item.status === 'pending' || item.status === 'error'))
+    : []
+  if (problems.length > 0) {
+    lines.push('未成功的条目：')
+    for (const item of problems.slice(0, 20)) {
+      const bits = [item.jobId ?? '?', item.status, item.reason ? `reason=${item.reason}` : null, item.error ? `error=${item.error}` : null].filter(Boolean)
+      lines.push(`- ${bits.join(' · ')}`)
+    }
+    if (problems.length > 20) lines.push(`…另有 ${problems.length - 20} 条未列出。`)
+  }
+  if (captured > 0) lines.push('已追加 primary L1（或 checkpoint 兜底）：可用 /memory recall 或 get_memory 查看，下一轮梦境会消费这些新证据。')
+  return lines.join('\n')
+}
+
+/** Operator-facing explanation for a rejected `recordCapabilityValidation` call. */
+export function formatValidationFailure(result, { capabilityId, l3Id, outcome } = {}) {
+  const code = result?.code ?? 'operator-validation-failed'
+  const message = result?.message ? String(result.message) : ''
+  const usage = '用法：/memory validate <capabilityId> <l3Id> <success|failure> [--note <text>]'
+  switch (code) {
+    case 'invalid-outcome':
+      return `验证失败：结果必须是 success 或 failure（收到「${outcome ?? ''}」）。${usage}`
+    case 'invalid-target':
+      return `验证失败：需要能力 ID 与 L3 ID。${usage}`
+    case 'not-found':
+      return `验证失败：找不到目标${message ? `（${message}）` : ''}。能力必须存在，且 L3 必须出现在该能力的 derivedFrom 中。`
+    case 'l3-not-derived':
+      return `验证失败：L3 ${l3Id ?? '?'} 不在能力 ${capabilityId ?? '?'} 的 derivedFrom 中（操作员只能验证该能力自身的来源经验）。`
+    case 'l3-not-active':
+      return `验证失败：L3 ${l3Id ?? '?'} 不是 active。只有 active、且由 ≥2 个来源族 primary L1 支撑的 L3 才能作为验证来源。`
+    case 'l3-not-rooted':
+      return `验证失败：L3 ${l3Id ?? '?'} 的证据不足（需要 ≥2 个不同来源族的 live primary L1，且没有失效的下层记录）。`
+    case 'validation-context-same':
+      return '验证失败：这次的独立情境与源 L3 的插件派生情境相同（同一批 session 来源）。请在另一个会话/情境中完成验证后再记录。'
+    default:
+      return `验证失败（${code}）${message ? `：${message}` : ''}。`
+  }
+}
+
 /**
  * Build the two command handlers. `runtime` must provide:
  * repo, config, now(), inspectStatus(), runCycle({trigger, stages}),
@@ -234,7 +369,12 @@ function formatGetResult(expanded) {
  * purge({objectId, text, confirm}), forget({objectId, mode, reason}),
  * feedback({objectId, result, note, sessionId}), doctor(),
  * recall({query, sessionId, scopeCtx}), get({id}), scopeContextOf(sessionId),
- * rememberDirect({content, scope, scopeCtx, sessionId}) for `/remember`.
+ * rememberDirect({content, scope, scopeCtx, sessionId}) for `/remember`,
+ * backfillCaptures({confirm, limit, ids}) for
+ * `/memory backfill-captures`. `/memory validate` calls
+ * `lifecycle.recordCapabilityValidation(repo, …)` directly and
+ * `/memory pin|unpin` calls `operator-actions.setRecordPin(repo, …)`; both are
+ * operator-only entries with no model tool.
  */
 export function createCommandHandlers(runtime) {
   const repoOf = () => runtime.repo
@@ -473,7 +613,99 @@ export function createCommandHandlers(runtime) {
         const report = await runtime.doctor()
         return { kind: 'success', text: JSON.stringify(report, null, 2) }
       }
-      return { kind: 'error', text: `未知参数「${raw}」。可用：status | recall <q> | get <id> | refresh | feedback … | forget … | purge … --confirm | migrate --confirm | export | import <file> [--confirm] | doctor。` }
+      if (verbLower === 'backfill-captures' || verbLower === 'backfill') {
+        const parsed = parseBackfillCapturesArgs(rest)
+        if (parsed.error) return { kind: 'error', text: parsed.error }
+        const backfill = typeof runtime.backfillCaptures === 'function'
+          ? runtime.backfillCaptures
+          : (typeof runtime.retryPendingCaptures === 'function' ? runtime.retryPendingCaptures : null)
+        if (backfill === null) {
+          return { kind: 'error', text: '回填失败：当前运行时未提供 backfillCaptures 入口（backfill-unavailable）。' }
+        }
+        const options = { confirm: parsed.confirm === true }
+        if (parsed.limit !== null) options.limit = parsed.limit
+        if (parsed.ids.length > 0) options.ids = parsed.ids
+        const result = await backfill.call(runtime, options)
+        if (result === null || result === undefined || typeof result !== 'object') {
+          return { kind: 'error', text: '回填失败：runtime.backfillCaptures 未返回结果。' }
+        }
+        if (result.ok !== true) {
+          return { kind: 'error', text: `回填失败：${result.error ?? result.message ?? result.code ?? 'error'}` }
+        }
+        // Never treat a non-confirmed call as a write: the runtime defaults to
+        // dry-run and the command only reports capture counts after confirm.
+        if (options.confirm !== true || result.dryRun === true) {
+          return { kind: 'success', text: formatBackfillPreview(result, options) }
+        }
+        return { kind: 'success', text: formatBackfillConfirmed(result) }
+      }
+      if (verbLower === 'validate') {
+        const positional = []
+        let note = ''
+        for (let index = 0; index < rest.length; index += 1) {
+          const token = rest[index]
+          if (token === '--note' || token.startsWith('--note=')) {
+            note = token.startsWith('--note=') ? token.slice('--note='.length) : rest.slice(index + 1).join(' ')
+            break
+          }
+          if (token.startsWith('--')) return { kind: 'error', text: `未知参数「${token}」。用法：/memory validate <capabilityId> <l3Id> <success|failure> [--note <text>]` }
+          positional.push(token)
+        }
+        if (positional.length < 3) {
+          return { kind: 'error', text: '用法：/memory validate <capabilityId> <l3Id> <success|failure> [--note <text>]（操作员入口；模型没有这个工具）' }
+        }
+        const [capabilityId, l3Id] = positional
+        const outcomeRaw = String(positional[2] ?? '').toLowerCase()
+        if (outcomeRaw !== 'success' && outcomeRaw !== 'failure') {
+          return { kind: 'error', text: `验证失败：结果必须是 success 或 failure（收到「${positional[2]}」）。用法：/memory validate <capabilityId> <l3Id> <success|failure> [--note <text>]` }
+        }
+        const result = await recordCapabilityValidation(repoOf(), {
+          capabilityId,
+          l3Id,
+          outcome: outcomeRaw,
+          note,
+          sessionId: sessionId ?? null,
+          now: typeof runtime.now === 'function' ? Number(runtime.now()) : Date.now(),
+        })
+        if (result?.ok !== true) {
+          return { kind: 'error', text: formatValidationFailure(result, { capabilityId, l3Id, outcome: outcomeRaw }) }
+        }
+        const label = outcomeRaw === 'success' ? '成功' : '失败'
+        const contextKey = result.validation?.contextKey ? String(result.validation.contextKey).slice(0, 12) : '—'
+        const noteText = result.validation?.note ? ` · 备注：${result.validation.note}` : ''
+        return {
+          kind: 'success',
+          text: `已记录操作员验证（${label}）：能力 ${result.capabilityId ?? capabilityId} · L3 ${result.l3Id ?? l3Id} · 验证后状态 ${result.status ?? '?'} · 修订 ${result.revision} · 证据 L1 ${result.evidenceDetailId ?? '—'} · 独立情境 ${contextKey}${noteText}。验证由操作员签名（模型梦境无法写入），并已生成新修订。`,
+        }
+      }
+      if (verbLower === 'pin' || verbLower === 'unpin') {
+        const wantPin = verbLower === 'pin'
+        const id = rest[0]
+        if (!id || rest.length > 1) {
+          return { kind: 'error', text: `用法：/memory ${wantPin ? 'pin' : 'unpin'} <id>（只对 active 的 L2/L3/L4 记录有效；L1 不能 pin）` }
+        }
+        const result = await setRecordPin(repoOf(), {
+          id,
+          pin: wantPin,
+          now: typeof runtime.now === 'function' ? Number(runtime.now()) : Date.now(),
+          reason: `command:${wantPin ? 'pin' : 'unpin'}`,
+        })
+        if (result.ok !== true) {
+          if (result.code === 'not-found') return { kind: 'error', text: `没有找到记录 ${id}。` }
+          return { kind: 'error', text: `${wantPin ? 'pin' : 'unpin'} 失败：${result.message ?? result.code ?? 'error'}` }
+        }
+        const layerLabel = PIN_LAYER_LABEL[result.layer] ?? result.layer ?? '记录'
+        if (result.changed === false) {
+          return { kind: 'success', text: `${result.message ?? id}（修订 ${result.revision} 未变）。` }
+        }
+        return {
+          kind: 'success',
+          text: wantPin
+            ? `已 pin ${id}（${layerLabel} · 状态 ${result.status ?? '?'} · 修订 ${result.revision}）。pin 会提升该记录在注入中的优先级并标记为受保护记录；模型梦境不能写 pin，撤销请用 /memory unpin ${id}。`
+            : `已取消 pin ${id}（${layerLabel} · 修订 ${result.revision}）。`,
+        }
+      }
+      return { kind: 'error', text: `未知参数「${raw}」。可用：status | recall <q> | get <id> | refresh | feedback … | forget … | purge … --confirm | migrate --confirm | export | import <file> [--confirm] | doctor | backfill-captures [--confirm] [--limit N] [--id <id>] | validate <capabilityId> <l3Id> <success|failure> [--note <text>] | pin <id> | unpin <id>。` }
     } catch (error) {
       return { kind: 'error', text: `记忆命令失败：${error instanceof Error ? error.message : String(error)}` }
     }
