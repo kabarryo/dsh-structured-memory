@@ -198,11 +198,16 @@ test('v3 consistency: readCurrent retries when retention prunes the generation i
       const errors = []
       let done = false
       const writeAll = (async () => {
-        for (let i = 0; i < total; i++) await appendDetail(writer, `read-race-${i}`)
-        done = true
+        try {
+          for (let i = 0; i < total; i++) await appendDetail(writer, `read-race-${i}`)
+        } finally {
+          done = true
+        }
       })()
       const readAll = (async () => {
-        while (!done) {
+        let iterations = 0
+        while (!done && iterations < 2000) {
+          iterations += 1
           try {
             const cur = await reader.readCurrent()
             assert(Number.isInteger(cur.revision), 'revision must be an integer')
