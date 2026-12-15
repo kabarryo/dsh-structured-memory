@@ -278,6 +278,70 @@ function negationMismatch(statement, evidence) {
   return negationCount(statement) !== negationCount(evidence)
 }
 
+// Clause/sentence boundaries used for polarity-scope matching. Colons are
+// deliberately NOT boundaries: "Note: do not ..." / "请记住：不要 ..." are a
+// single assertion whose negation sits on the right of the label. Commas are
+// boundaries so "Store plaintext passwords in backups, prohibit weak
+// passwords" cannot borrow the negation from its second clause, and English
+// sentence punctuation is matched only before whitespace/end (decimal points
+// and "3.14" stay intact).
+const POLARITY_CLAUSE_BOUNDARY = /[。；，、！？,;\n]|[.!?](?=\s|$)/
+
+function polarityClauses(normalizedText) {
+  return String(normalizedText ?? '')
+    .split(POLARITY_CLAUSE_BOUNDARY)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+}
+
+function sharedUnitCount(left, right) {
+  let shared = 0
+  for (const unit of left) if (right.has(unit)) shared += 1
+  return shared
+}
+
+/**
+ * Polarity is a per-clause property, not a per-text total. Counting total
+ * negation markers let a statement add an unrelated prohibition to balance an
+ * evidence prohibition: 禁止在备份中使用明文密码 supported 在备份中使用明文密码，
+ * 禁止使用弱口令 (1 marker each). Here every statement clause must find at
+ * least one evidence clause that (a) has the same number of negation markers
+ * (so double negation 不是不喜欢 != 不喜欢 and an exact prohibition self-match)
+ * and (b) is actually about the same content (containment or >=2 shared
+ * meaningful units, or >=1 when the clause is a short list item). A clause
+ * whose polarity has no matching evidence clause rejects the whole statement;
+ * it never silently counts as covered.
+ *
+ * This check is additive to the total-count guard and the coverage thresholds
+ * below: both must pass, which keeps the earlier negation-only rejection while
+ * closing the clause-scope bypass.
+ */
+function polarityScopeMatches(statement, evidence) {
+  const statementClauses = polarityClauses(statement)
+  const evidenceClauses = polarityClauses(evidence)
+  if (statementClauses.length === 0 || evidenceClauses.length === 0) return false
+  const evidenceInfo = evidenceClauses.map((clause) => ({
+    clause,
+    negations: negationCount(clause),
+    units: meaningfulUnits(clause),
+  }))
+  for (const clause of statementClauses) {
+    const negations = negationCount(clause)
+    const units = meaningfulUnits(clause)
+    const samePolarity = evidenceInfo.filter((item) => item.negations === negations)
+    if (samePolarity.length === 0) return false
+    const matched = samePolarity.some((item) => {
+      if (clause.length >= 2 && item.clause.includes(clause)) return true
+      if (item.clause.length >= 2 && clause.includes(item.clause)) return true
+      const shared = sharedUnitCount(units, item.units)
+      if (shared === 0) return false
+      return units.size <= 2 || shared >= 2
+    })
+    if (!matched) return false
+  }
+  return true
+}
+
 /** Meaningful (stopword-filtered) ASCII tokens + CJK bigrams of a text. */
 export function meaningfulUnits(text) {
   const units = new Set()
@@ -318,6 +382,7 @@ export function textSubstantivelySupports(statementText, evidenceText) {
   const evidence = normalizeMemoryText(evidenceText)
   if (statement.length === 0 || evidence.length === 0) return false
   if (negationMismatch(statement, evidence)) return false
+  if (!polarityScopeMatches(statement, evidence)) return false
   const statementUnits = meaningfulUnits(statement)
   const evidenceUnits = meaningfulUnits(evidence)
   if (statementUnits.size < 2 || evidenceUnits.size < 2) return false

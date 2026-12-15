@@ -85,16 +85,25 @@ const CJK_NEGATION_CHARS = /[不没非勿别未无]/
 const CJK_NEGATION_PHRASES = [
   '禁止', '严禁', '禁用', '拒绝', '避免', '取消', '杜绝', '停用', '切勿',
   '莫要', '莫想', '休要', '休想', '甭想', '甭要',
+  '防止', '阻止', '抵制', '制止', '劝阻', '抗拒', '反对', '摒弃', '规避', '谢绝',
 ]
 const EN_NEGATION_WORDS = new Set([
   'not', 'no', 'never', 'none', 'nobody', 'nothing', 'nowhere', 'neither', 'nor',
-  'cannot', 'without', 'impossible', 'unable', 'disallow', 'disallows', 'forbid',
-  'forbids', 'forbidden', 'avoid', 'avoids', 'refuse', 'refuses', 'deny', 'denies',
+  'cannot', 'without', 'impossible', 'unable', 'disallow', 'disallows', 'disallowed',
+  'disallowing', 'forbid', 'forbids', 'forbidden', 'forbidding', 'forbade',
+  'avoid', 'avoids', 'avoided', 'avoiding', 'refuse', 'refuses', 'refused', 'refusing',
+  'deny', 'denies', 'denied', 'denying',
   'prohibit', 'prohibits', 'prohibited', 'prohibiting', 'ban', 'bans', 'banned',
   'banning', 'prevent', 'prevents', 'prevented', 'preventing', 'stop', 'stops',
   'stopped', 'stopping', 'reject', 'rejects', 'rejected', 'rejecting', 'decline',
   'declines', 'declined', 'declining', 'exclude', 'excludes', 'excluded', 'excluding',
+  'block', 'blocks', 'blocked', 'blocking',
 ])
+// Hyphenated/compound prohibitions the ASCII word scan would otherwise split
+// into two non-matching tokens ("non-use" -> "non" + "use").
+const EN_NEGATION_PATTERNS = [
+  /\bnon[- ]?(?:use|using|usage)\b/g,
+]
 
 function maskedCjkText(normalizedText) {
   let masked = String(normalizedText ?? '')
@@ -116,6 +125,10 @@ export function negationCount(normalizedText) {
   const words = text.match(/[a-z]+(?:['’][a-z]+)?/g) ?? []
   for (const word of words) {
     if (word.endsWith("n't") || word.endsWith('n’t') || EN_NEGATION_WORDS.has(word)) count += 1
+  }
+  for (const pattern of EN_NEGATION_PATTERNS) {
+    const matches = text.match(pattern)
+    if (matches !== null) count += matches.length
   }
   const masked = maskedCjkText(text)
   for (const phrase of CJK_NEGATION_PHRASES) {

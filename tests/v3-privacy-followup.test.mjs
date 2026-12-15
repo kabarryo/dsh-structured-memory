@@ -12,8 +12,11 @@ import { normalizeConfig } from '../src/config.js'
 import { openRepository } from '../src/store/repository.js'
 import {
   makeDetail, makeKey, makeExperience, makeCapability, computeContextKey, checkVerbatimGrounding,
+  negationCount,
 } from '../src/schema/layers.js'
 import { validateStore, textSubstantivelySupports } from '../src/schema/invariants.js'
+import { validateDreamPatch } from '../src/dream/validators.js'
+import { PATCH_SCHEMA } from '../src/dream/patch.js'
 import {
   forgetObject, hiddenRecordIds, recordCapabilityValidation, purgeText,
 } from '../src/lifecycle.js'
@@ -23,6 +26,7 @@ import { contentGroundedInBoundMessage } from '../src/tools.js'
 import {
   extractCompactionEvents, splitShadowedMessages, captureCompaction,
 } from '../src/adapters/compaction-capture.js'
+import { CAPTURE_SCHEMA } from '../src/dream/capture-prompt.js'
 import { migrateV2Store } from '../src/store/migration-v2.js'
 import { createCommandHandlers, formatValidationFailure } from '../src/commands.js'
 
@@ -107,6 +111,128 @@ test('privacy-followup P1-1: prohibition/avoidance verbs block support but ident
   for (const [evidence, statement] of pairs) {
     assertEqual(textSubstantivelySupports(statement, evidence), false, `must not support: ${evidence} -> ${statement}`)
     assertEqual(textSubstantivelySupports(evidence, evidence), true, `identical negated sentence must support itself: ${evidence}`)
+  }
+})
+
+test('privacy-followup P1-1b: negation scope is compared per clause, not by total count', () => {
+  const cfg = normalizeConfig({ memoryDir: join(tmpdir(), 'dsm-privacy-followup-unused') })
+  const bypassPairs = [
+    ['禁止在备份中使用明文密码', '在备份中使用明文密码，禁止使用弱口令'],
+    ['Prohibit storing plaintext passwords in backups', 'Store plaintext passwords in backups, prohibit weak passwords'],
+    ['Do not use the legacy port for deployment', 'Use the legacy port, not the new port'],
+    ['不要使用旧端口进行部署', '使用旧端口进行部署，不要使用新端口'],
+  ]
+  for (const [evidence, statement] of bypassPairs) {
+    assertEqual(textSubstantivelySupports(statement, evidence), false, `must not support across clauses: ${evidence} -> ${statement}`)
+    assertEqual(textSubstantivelySupports(evidence, evidence), true, `identical prohibition must still support itself: ${evidence}`)
+
+    const d = detail('d_scope', evidence, 'sess-scope', { quote: evidence })
+    const store = { details: [d], keys: [], experiences: [], capabilities: [], suppressions: [] }
+    const patch = {
+      schema: PATCH_SCHEMA, stage: 'integrate', baseRevision: 1, summary: 'scope probe',
+      ops: [{ op: 'create_key', tmpId: 'n1', statement, kind: 'fact', derivedFrom: [d.id] }],
+    }
+    const res = validateDreamPatch({ store, revision: 1, patch, stage: 'integrate', config: cfg })
+    assert(res.ops?.[0]?.decision !== 'accept', `dream must not accept scope bypass: ${statement} -> ${JSON.stringify(res.ops?.[0])}`)
+    assert(res.ops?.[0]?.status !== 'active', `dream must not activate scope bypass: ${statement}`)
+
+    const activeKey = makeKey({
+      title: 'k_scope', statement, kind: 'fact', status: 'active', derivedFrom: [d.id],
+      scope: { level: 'global' }, tags: [], importance: 3,
+    }, { id: 'k_scope', now: T0, revision: 1 })
+    const check = validateStore({ ...store, keys: [activeKey] }, { config: cfg })
+    assertEqual(check.ok, false, `validateStore must reject a scope-bypass statement: ${statement}`)
+    assert(
+      check.errors.some((item) => item.code === 'key-primary-evidence-not-supporting'),
+      JSON.stringify(check.errors),
+    )
+  }
+})
+
+test('privacy-followup P1-1c: inflected and synonym prohibitions are recognised and block contrary support', () => {
+  const pairs = [
+    ['Store plaintext passwords in backups', 'Avoided storing plaintext passwords in backups'],
+    ['Store plaintext passwords in backups', 'Avoiding storing plaintext passwords in backups'],
+    ['Use the legacy port for deployment', 'Forbidding using the legacy port for deployment'],
+    ['Use the legacy port for deployment', 'Denied using the legacy port for deployment'],
+    ['Use the legacy port for deployment', 'Refused using the legacy port for deployment'],
+    ['Use the legacy port for deployment', 'Disallowed using the legacy port for deployment'],
+    ['Use the legacy port for deployment', 'Blocked using the legacy port for deployment'],
+    ['Use the legacy port for deployment', 'Non-use of the legacy port for deployment'],
+    ['在备份中使用明文密码', '防止在备份中使用明文密码'],
+    ['使用旧端口进行部署', '阻止使用旧端口进行部署'],
+    ['使用旧端口进行部署', '抵制使用旧端口进行部署'],
+  ]
+  for (const [statement, evidence] of pairs) {
+    assert(negationCount(evidence.toLowerCase()) > 0, `negation marker must be detected: ${evidence}`)
+    assertEqual(textSubstantivelySupports(statement, evidence), false, `must not support contrary statement: ${evidence} -> ${statement}`)
+    assertEqual(textSubstantivelySupports(evidence, evidence), true, `identical negated sentence must support itself: ${evidence}`)
+  }
+  // Non-negating compounds containing 非/未/无 must stay affirmative.
+  assertEqual(negationCount('用户非常喜欢蓝色主题'), 0, '非常 is not a negation')
+  assertEqual(negationCount('未来的备份策略保留每日快照'), 0, '未来 is not a negation')
+  assertEqual(textSubstantivelySupports('用户非常喜欢蓝色主题', '用户非常喜欢蓝色主题'), true)
+})
+
+test('privacy-followup P1-1d: double negation stays rejected while full verbatim negated clauses remain grounded', () => {
+  assertEqual(textSubstantivelySupports('他不喜欢吃辣的食物', '他不是不喜欢吃辣的食物'), false, 'double negation must not support the single negation')
+  assertEqual(checkVerbatimGrounding('不喜欢吃辣的食物', '他不是不喜欢吃辣的食物').ok, false, 'grounding rejects dropping one of two negations')
+
+  const msg = '请记住：防止在备份中使用明文密码'
+  assertEqual(checkVerbatimGrounding('在备份中使用明文密码', msg).ok, false, 'capture rejects a fragment that drops 防止')
+  assertEqual(checkVerbatimGrounding('防止在备份中使用明文密码', msg).ok, true, 'full verbatim negated capture clause is admitted')
+  assertEqual(contentGroundedInBoundMessage('在备份中使用明文密码', msg, {}), false, 'remember rejects the dropped-prohibition fragment')
+  assertEqual(contentGroundedInBoundMessage('防止在备份中使用明文密码', msg, {}), true, 'remember accepts the full verbatim negated clause')
+  const doubleMsg = '请记住：他不是不喜欢吃辣的食物'
+  assertEqual(contentGroundedInBoundMessage('他不喜欢吃辣的食物', doubleMsg, {}), false, 'remember rejects dropping one negation of a double negative')
+  assertEqual(contentGroundedInBoundMessage('他不是不喜欢吃辣的食物', doubleMsg, {}), true, 'full double-negative clause is admitted verbatim')
+})
+
+test('privacy-followup P1-1e: capture downgrades a dropped-prohibition candidate and accepts the full negated clause', async () => {
+  const BASE = Date.UTC(2026, 11, 14, 4, 0, 0)
+  const NOW = BASE + 2 * 60 * 60 * 1000
+  const MSG = '请记住：防止在备份中使用明文密码'
+  const dir = await mkdtemp(join(tmpdir(), 'dsm-followup-capneg-'))
+  let repo = null
+  try {
+    const config = normalizeConfig({ memoryDir: dir, captureModelProvider: 'test-provider', captureModel: 'capture-model' })
+    repo = await openRepository({ config, now: () => NOW })
+    const events = [
+      { seq: 0, type: 'user/message', time: BASE, data: { id: 'u0', role: 'user', content: [{ type: 'text', text: MSG }], source: { kind: 'user' } } },
+      { seq: 1, type: 'compaction/summary', time: BASE + 1000, data: { compactionId: 'cmp_1', summary: [{ type: 'text', text: 'summary text' }], shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0], shadowedTokenCount: 10, provider: 'p', model: 'm', usage: { inputTokens: 1, outputTokens: 1 } } },
+      { seq: 2, type: 'compaction/end', time: BASE + 2000, data: { compactionId: 'cmp_1', turn: null } },
+    ]
+    const candidates = [
+      { tmpId: 'c1', kind: 'constraint', content: '在备份中使用明文密码', title: 'dropped', quote: MSG, messageSeq: 0 },
+      { tmpId: 'c2', kind: 'constraint', content: '防止在备份中使用明文密码', title: 'verbatim', quote: MSG, messageSeq: 0 },
+    ]
+    const client = {
+      async complete() {
+        return {
+          text: JSON.stringify({ schema: CAPTURE_SCHEMA, candidates }),
+          usage: { inputTokens: 10, outputTokens: 10 }, provider: 'test-provider', model: 'capture-model',
+        }
+      },
+    }
+    const ext = extractCompactionEvents('cmp_1', events)
+    const shadowed = splitShadowedMessages('s_1', events, ext.shadowedSeqs)
+    const res = await captureCompaction({ repo, config, client, compaction: { ...ext, sessionId: 's_1' }, shadowedMessages: shadowed, notes: [], now: NOW })
+    assertEqual(res.ok, true, JSON.stringify(res))
+    const store = (await repo.readCurrent()).store
+    const stored = store.details.filter((item) => (res.detailIds ?? []).includes(item.id))
+    assertEqual(stored.length, 2, JSON.stringify(stored.map((item) => [item.content, item.evidenceGrade])))
+    const dropped = stored.find((item) => item.content === '在备份中使用明文密码')
+    const verbatim = stored.find((item) => item.content === '防止在备份中使用明文密码')
+    assert(dropped !== undefined && verbatim !== undefined, 'both candidates were persisted')
+    assertEqual(dropped.evidenceGrade, 'checkpoint', 'a fragment that drops 防止 must not become primary evidence')
+    assertEqual(dropped.grounding, undefined, 'the downgraded candidate carries no verbatim grounding marker')
+    assertEqual(verbatim.evidenceGrade, 'primary', 'the full verbatim negated clause remains primary')
+    assertEqual(verbatim.grounding?.kind, 'verbatim')
+    const check = validateStore(store, { config })
+    assert(check.ok, JSON.stringify(check.errors))
+  } finally {
+    try { repo?.close() } catch { /* ignore */ }
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -211,6 +337,66 @@ test('privacy-followup P2-3: v2 migration scrubs private metadata and succeeds w
     assertEqual(res.ok, true, JSON.stringify(res))
     assertEqual(res.migrated, true, 'migration must produce a revision')
     assertEqual(await rawHits(root, SECRET), [], 'v3 store and backups carry no raw private metadata')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('privacy-followup P2-3b: mixed-case <PRIVATE> spans are scrubbed from every raw v2 backup file', async () => {
+  const SECRET = 'MIGUPPER-SECRET-followup'
+  const dir = await mkdtemp(join(tmpdir(), 'dsm-followup-mig-upper-'))
+  const mem = join(dir, 'memory')
+  const root = join(dir, 'v3')
+  try {
+    await mkdir(join(mem, 'sessions'), { recursive: true })
+    const profile = JSON.stringify({
+      version: 1, updatedAt: 1700000000000,
+      sections: { technical: ['normal pref', `<PRIVATE>${SECRET}-profile</PRIVATE>`] },
+    })
+    const global = JSON.stringify([{
+      id: 'g1', sessionId: 'sess1', title: `public title <PRIVATE>${SECRET}-globaltitle</PRIVATE>`,
+      keyPoints: 'public key point', category: 'general', lastActivity: 1700000000000,
+    }])
+    const session = JSON.stringify({
+      sessionId: 'sess1', title: `Session title <PRIVATE>${SECRET}-title</PRIVATE>`,
+      memories: [{ id: 'm1', content: `public content <PRIVATE>${SECRET}-content</PRIVATE>`, category: `<PRIVATE>${SECRET}-cat</PRIVATE>`, updatedAt: 1700000000000 }],
+      updatedAt: 1700000000000,
+    })
+    const corrections = JSON.stringify([{
+      at: 1700000000000, sessionId: 'sess1', trigger: `<PRIVATE>${SECRET}-trig</PRIVATE>`,
+      evidence: `public evidence <PRIVATE>${SECRET}-ev</PRIVATE>`, supersedes: [`<PRIVATE>${SECRET}-sup</PRIVATE>`],
+    }])
+    // A marker-free session stays byte-identical, proving rollback fidelity
+    // is preserved for files the sanitizer has no reason to touch.
+    const cleanSession = JSON.stringify({
+      sessionId: 'clean', title: 'Clean session',
+      memories: [{ id: 'cm1', content: 'public clean content', category: 'general', updatedAt: 1700000000000 }],
+      updatedAt: 1700000000000,
+    })
+    await writeFile(join(mem, 'profile.json'), profile)
+    await writeFile(join(mem, 'global.json'), global)
+    await writeFile(join(mem, 'sessions', 'sess1.json'), session)
+    await writeFile(join(mem, 'sessions', 'clean.json'), cleanSession)
+    await writeFile(join(mem, 'corrections-log.json'), corrections)
+    const config = normalizeConfig({ memoryDir: mem, v3Root: root })
+    const res = await migrateV2Store({ memoryDir: mem, root, config, now: 1700000000000 })
+    assertEqual(res.ok, true, JSON.stringify(res))
+    assertEqual(res.migrated, true, 'migration must produce a revision')
+    assertEqual(await rawHits(root, SECRET), [], 'the store, generations and backup all carry no raw mixed-case secret')
+
+    const backupsRoot = join(root, 'backups')
+    const backupDirs = (await readdir(backupsRoot, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('v2-'))
+      .map((entry) => join(backupsRoot, entry.name))
+    assert(backupDirs.length >= 1, 'migration must leave a v2 backup directory')
+    const backupDir = backupDirs[0]
+    for (const file of await walk(backupDir)) {
+      const text = await readFile(file, 'utf8')
+      assert(!/<private/i.test(text), `backup file still carries a case-insensitive private marker: ${file}`)
+    }
+    const backedProfile = JSON.parse(await readFile(join(backupDir, 'profile.json'), 'utf8'))
+    assertEqual(backedProfile.sections.technical[0], 'normal pref', 'sanitized backup keeps non-private content')
+    assertEqual(await readFile(join(backupDir, 'sessions', 'clean.json'), 'utf8'), cleanSession, 'marker-free v2 bytes stay identical in the backup')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

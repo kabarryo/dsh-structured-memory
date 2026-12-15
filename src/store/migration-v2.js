@@ -752,10 +752,13 @@ async function writeV2Backup({ root, memoryDir, v2, fingerprint, now }) {
     } else {
       bytes = await readFile(file.path)
     }
-    // Never copy raw <private> spans into a v3 backup. Files without markers
-    // stay byte-identical (rollback fidelity); files carrying private spans are
-    // rewritten with those spans removed and the hash matches written bytes.
-    if (bytes.includes(Buffer.from('<private'))) {
+    // Never copy raw <private> spans into a v3 backup. Marker detection and
+    // scrubbing are case-insensitive (`<PRIVATE>`, `<Private ...>` included):
+    // a case-sensitive pre-check let mixed-case spans pass through untouched.
+    // Files without markers stay byte-identical (rollback fidelity); files
+    // carrying private spans are rewritten with those spans removed and the
+    // hash matches written bytes.
+    if (/<private/i.test(bytes.toString('utf8'))) {
       try {
         const parsed = JSON.parse(bytes.toString('utf8'))
         const cleaned = scrubValue(parsed)
