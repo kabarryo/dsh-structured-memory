@@ -1,0 +1,109 @@
+# v3 验收矩阵（功能—公开入口—可观察结果）
+
+> 日期：2026-12-15
+> 基线：`main` @ `4437886`（整改轮 B0 开始前）
+> 配套：[整改计划](../plans/2026-12-15-v3-audit-remediation.md) · [防复发策略](../plans/2026-12-15-v3-anti-regression-strategy.md)
+> 用途：这是本整改轮判断“功能可用”的唯一验收清单。**一行没通过，不算完成**；不接受“源码里有/handler 存在/单测过了”作为完成证据。
+
+## 状态图例
+
+| 状态 | 含义 |
+|---|---|
+| ✅ | 已从该公开入口实际操作并通过，记录了日期、证据（命令输出/bridge JSON/截图/测试名） |
+| ⚠️ | 入口存在但已知缺陷（附带整改任务编号与审计 F/A 编号） |
+| ❌ | 入口缺失或不可用（附带任务编号） |
+| ❓ | 尚未独立验证（旧测试可能只覆盖内部 helper/辅助路径，不能当可用） |
+
+**规则**
+
+- 只有独立验收员（非实现者）按本矩阵操作后，才能把 ❓/⚠️/❌ 改成 ✅；改动时写日期与证据位置。
+- 新增/修改任何公开入口（命令、按钮、工具、bridge 动作、设置项）时，必须在同一任务中同步这一行；没有行的入口不得合入。
+- 状态为 ❓ 的行必须逐行处理：要么在 B6 前变 ✅，要么带明确任务编号进入已知缺陷。
+- 自动验证的目标脚本：`npm test`（单元/契约）、`npm run audit:wiring`（静态入口/形状对账）、`npm run smoke`（待建立：临时 store 上走真实 `apply`/bridge/命令/工具的入口旅程）、真实 DSH smoke、真实模型 eval（用户批准）。
+
+## A. 捕获与记住 L1
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| A1 | 用命令手动记住 | `/remember <文本>` | 命令被注册；写入一条 primary L1（用户来源、剥离 `<private>`）；返回 id 与修订；空内容/超长有明确错误。 | 命令注册测试 + handler 调用 + store/get 断言；smoke | ❌ 命令未注册（F12 / U1）；`audit:wiring` 命中 7 处文案 |
+| A2 | 用面板手动记住 | 面板“记住此条”按钮 | 点击后调用 bridge `remember`，刷新列表可见新 L1；错误可见；`<private>` 剥离。 | client 渲染真实 bridge 响应 + 点击触发 post + 刷新断言；smoke | ❌ 无按钮、无 `post('remember')`；bridge `remember` 是孤儿（F12 / U1） |
+| A3 | 自然语言“请记住…” | 对话说“请记住：…”→ `captureRequestId` → `remember` 工具 | 明确请求签发 token，模型可凭 quote/messageSeq 写 primary L1；普通陈述/疑问/否定不签 token。 | 真实 `handleUserMessage` + tools.execute；`capture-intent` 负例 | ⚠️ 路径存在；`"I can't remember this"`、`"帮我确认一下他记住这个没有"` 误签 token（F12 / U1）；primary 正文可信度问题（F6 / E2） |
+| A4 | remember 工具的门与证据 | `remember` 工具（`captureRequestId`、`quote`/`messageSeq`） | 缺失/过期/重放/跨会话/错 quote 一律 `not-user-request`；合法调用写入 primary L1；正文由用户原话支撑。 | 真实 tools.execute 负例 + 正向；内容 grounding 断言 | ⚠️ 令牌门已有测试；primary 正文与 quote 关系未校验、弱支撑 `statementSupported` 可被单 token/bigram 通过（F6 / E2） |
+| A5 | 作用域 remember | `remember` 工具 / bridge，`scope: workspace` 或 `project` | 记录带上当前 workspace/project 的 path，同一 scope 的会话能注入/检索到；无法解析时明确报错。 | tools.execute + 注入路径断言 | ❌ 不补 path，记录永不匹配默认 scope（A4 / R2） |
+| A6 | 压缩成功自动捕获 | DSH 压缩 → `capture-extract` → L1 | 成功压缩产生 primary L1（quote 对回 shadowed 用户/工具消息）；普通/失败压缩不写；捕获不阻塞压缩；模型超时/截断有重试或 checkpoint 兜底。 | 真实 compact 载荷/事件 + 真实模型边界响应（`stop_reason=max_tokens`/超时/坏 JSON）+ temp store | ⚠️ 已有 2 个 captured 产出 10 条 primary；真实模型截断曾失败（旧 8k cap，`741bb8a`）；F6/E2、C2 |
+| A7 | 无模型/失败的兜底与重试 | 压缩 + 模型未配置/超预算/失败 | 保存 checkpoint 兜底（不是 primary）；配置模型/预算恢复后能重试成功补齐 primary；失败原因在 health/doctor 可见；旧 checkpoint 保留。 | 模拟无模型 → 配置 → 重试；job 状态断言 | ❌ `capture_pending` 是终态、不重试；live 有 10 条 pending（A1 / C2） |
+| A8 | 同一压缩捕获幂等 | 同一 `(sessionId, compactionId)` 重复/并发触发 | 只产生一条 L1、一个修订、一次 ledger；重复方返回 duplicate；ledger 指向获胜 detail；token/预算不重复消耗。 | 顺序重复 + 并发/staggered capture 测试 | ❌ 并发/staggered 可写两条 L1、两个修订；ledger upsert 非事务（F11a / C1） |
+
+## B. 检索、注入与会话 pin
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| B1 | 新会话首轮注入 | 新开会话，`systemPrompt.context` / 注入预览 | 首轮即包含 global + 当前 cwd 对应的 workspace/project 项；pin 为当前修订；不出现旧快照。 | 真实 `apply()` 注册的 context → `adapter.text()` → `plugin.getSnapshot` 测试 | ❌ 无缓存回退 `runtime.latest`；初值用 `{}` 计算；新会话先 pin 旧修订（F9 / R1） |
+| B2 | 外部提交后新会话 | 另一进程/路径提交新修订后开新会话 | 新会话看到当前修订（新内容）并 pin 当前修订；不是上一次缓存。 | 两个 Repository/子进程写 + 真实注入路径 | ❌ 外部提交不可见；`getSnapshot` 回退旧 `latest`（F9 / R1） |
+| B3 | 会话内 pin 稳定 | 同一会话多轮注入 | 运行中注入文本不因后台 dream/外部提交变化；下一会话或显式 refresh 切新修订；pin 变化可观察。 | 真实注入路径 + 外部提交；pin 断言 | ⚠️ 旧测试只覆盖纯函数/假 adapter；真实路径 pin 过旧修订与 late scope（F9 / R1） |
+| B4 | recall / get 检索与过滤 | `recall_memory` / `get_memory` 工具；`/memory recall`、`/memory get` | 按层/scope/sessionId/status 过滤正确；总能读到最新修订并标注 `newerThanPin`；默认不返回已忘/已抑制对象；证据链可追溯。 | 真实工具 execute + 命令 handler + 与 FTS 一致性测试 | ⚠️ 基础过滤有测试；tombstoned/suppressed L1 仍可被 recall/get 返回（F10c / P3）；实际 live 入口待验 |
+| B5 | 手动刷新注入 | `/memory refresh`、面板刷新 | 重新解析当前 scope（cwd/workspace/project）并生成当前修订快照；更新 pin/缓存。 | 命令 handler + 真实 adapter 路径断言 | ⚠️ 命令丢弃 scopeCtx；bridge 同样丢 scope（F9/A4 / R1） |
+| B6 | 注入预算与计数 | 面板注入配额卡；上下文实际文本 | 12 KiB 总预算 + 每层上下限/空层出借/完整对象截断；shown/total 与真实文本一致；中文 token 估算口径可见；真实 tokenMeter 偏差记录。 | 检索预算测试 + 真实 DSH tokenMeter 对照 | ⚠️ live 观测 45/46、usedBytes 11,561；真实 tokenMeter 未验证（M0） |
+| B7 | 遗忘/擦除后不再注入 | forget / suppress / purge 后，已 pin 的旧会话再次注入 | 不手动 refresh 也不再出现被忘/被擦内容；缓存与 pin 失效（隐私例外）；其他实例同样生效。 | 真实注入路径 + 缓存失效测试 + raw-byte 扫描 | ❌ purge/forget 不清 `snapshotCache`/adapter 快照，旧会话继续注入（F10d / P4） |
+
+## C. 梦境与复核
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| C1 | 手动运行梦境 | `/dream now`、面板“立即运行梦境”、保存后运行 | 有可处理输入时创建作业/修订；阶段状态、跳过原因、错误可见；无新内容不调用模型；有 pending 时提示确认。 | 命令 handler + bridge + runner 集成；smoke | ⚠️ 流程存在；证据门控与复核状态有阻断缺陷（F4–F8、E1–E6）；真实模型边界未验 |
+| C2 | 查看复核与用量 | 面板复核页、`/dream review <id>` | 显示 ops、validator verdict/原因码、模型/usage/baseRevision；usage 显示真实 `in/out`，不是 `—`；stale 明确标注。 | 真实 runner artifact → bridge → client 渲染；命令 handler 输出 | ❌ 客户端与命令读 `patch.usage`，生产永远没有 → 恒 `—`（A5 / U2）；fixture 用了不可能字段 |
+| C3 | 复核接受/拒绝/部分处理 | 面板按钮、`/dream apply`、`/dream reject` | 只提交待确认 ops；全部接受/部分接受/拒绝/关闭 stale 都能走通；低置信候选给出明确不可接受原因；混合批次不被同 cycle 下游提交弄 stale；输入不丢失。 | 真实 runner 混合批次 + 真实 bridge 路由 + UI 点击；负例 | ❌ 混合批次 pending 立即 stale；低置信 L3 进复核却 `nothing-acceptable`；接受 L3 不写 `userAccepted`（F8/A8 / E4、E5） |
+| C4 | 回滚 | `/dream rollback <id>`、面板回滚 | 回滚生成新修订（不复用旧号）；后续写入不撞号；旧 baseRevision 提案全部 stale/不可接受。 | 命令/bridge + store 断言 | ❓ 有 runner/store 测试；需真实入口独立验证 |
+| C5 | 用户反馈与传播 | 面板反馈按钮、`/memory feedback`、`feedback` bridge | `useful` 标 verified；`useless/expired/corrected` 使目标降级并把下游 active L3/L4 标 contested/不可注入；有审计；不物理删。 | 真实 bridge/命令 + store/注入断言 | ⚠️ feedback 不向下游传播，L3 仍 active；现有测试把该行为写成预期（F7 / E6） |
+| C6 | L4 泛化与验证 | `/dream now generalize`、复核页 | 自动 active 仅当 ≥2 个真实不同情境的 active/primary-rooted L3，或插件/operator 签发的成功验证；模型自填 validation 不计；context 身份不可由模型伪造。 | runner + validators 反例；真实 artifact 审查 | ❌ 模型自填 validation + 自填 contextKey 可自动 active；候选 L4 update→transition 可 promotion；generalize 门可被候选 validation 解锁（F4/A2 / E3） |
+| C7 | 证据门槛诊断 | 面板“为什么 L3/L4 还是 0”卡、概览告警、运行 toast | 显示 primary/checkpoint、primary-rooted L2、来源族、L3/L4 门槛与跳过原因；与实际 store 一致。 | 真实 bridge → client 渲染；与 `evidence` 诊断断言 | ❓ 88e4ada 新增，需真机/真实数据验证；live 已从 0 primary 变 10 primary（2 族），需确认文案/数字更新 |
+
+## D. 自动调度与补录
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| D1 | 空闲自动梦境门控 | 自动（无手动入口），`/dream status`、面板状态卡 | 空闲 ≥10 分钟、无 running agent/lease、无排队阻塞、冷却/日上限/预算生效；一个空闲期最多一个 cycle；只有新捕获 L1 或显式反馈才重新武装。 | 模拟时钟 + 真实 scheduler + 真实 runner；状态断言 | ⚠️ 门控/冷却存在；任意活动都 re-arm 过宽（A6 / C4）；真实宿主 `agent/turn-stopping` 未 live 验证（M0） |
+| D2 | 梦境崩溃后自动继续 | 作业 running 时进程退出 → 重启/下一 tick | 过期或 dead worker 的作业被回收为可执行并被自动 claim；不重复应用；不永久停在 `active-jobs`；live worker 不被抢。 | 模拟崩溃/failpoint + 子进程/pid 测试 | ❌ 恢复出的 queued job 永久挡自动调度；workerId 格式识别错误；lease 不续期（F11c/d / C4） |
+| D3 | 离线期间压缩补录 | 启动时 `startupCatchUp`（sessionQuery/sessionPersistence） | 离线期间成功压缩能在重启后按 compactionId 补录；不重复；服务缺失时 doctor 标 `catchup-unavailable`；会话多于此前的 100 也能补。 | 假 sessionQuery + 真实 capture 模块；>100 会话测试；真实 DSH 服务形状 | ❌ 默认只扫最新 100 个会话、无持久游标，更旧压缩永久漏（F11b / C3） |
+| D4 | 模型恢复后的捕获补齐 | 无模型/超预算/失败时写入 checkpoint，之后配置模型或预算恢复 | 失败可重试（有次数/预算/退避）；成功后追加 primary L1 并关联旧 checkpoint；不重复；suppression/private 不复活。 | 失败→重试集成测试；operator backfill 入口测试 | ❌ `capture_pending` 不重试、无 backfill；live 10 条 pending（A1 / C2） |
+
+## E. 命令、遗忘与隐私
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| E1 | 状态与诊断 | `/memory status`、`/memory doctor`、`/dream status` | 返回当前修订、层计数、迁移/健康状态、可操作建议；不泄漏未审阅 L1；损坏/缺服务有明确诊断。 | 真实命令 handler 输出断言 | ❓ 命令存在；handler 层输出未独立验证（旧测试主要测桥/内部） |
+| E2 | 普通归档/忘记 | `/memory forget <id>`、面板归档、`forget_memory` 工具 | 从默认检索/注入/recall 中消失；按定稿语义写抑制（计划 §4.6 默认 tombstone+suppression）或明确 archive 仅保留审计；仍可 operator 查看审计，不物理删。 | 命令/tool/bridge + 检索 + 捕获重抽 + 注入断言 | ⚠️ 默认 archive 不写 suppression；L1 tombstone 默认 recall 仍返回；规范与 BUILD-CONTRACT 冲突待定稿（F10c / P3） |
+| E3 | 抑制重抽取 | `/memory forget <id> suppress`、面板“抑制重抽取”、工具 `suppress` | 写 suppression（hash/sourceRefs，不存敏感正文）；后续 capture/dream 不复活；默认检索中 L1 root 也不出现。 | 检索/捕获/dream 负例 + 命令入口 | ⚠️ suppression 写入存在；L1 root 仍可被 search/recall/get 返回（F10c / P3） |
+| E4 | 按文本隐私硬擦除 | `/memory purge <文本> --confirm` | 按正文匹配删除相关对象/候选/索引/缓存/草稿/备份；返回真实 removed/residue；找不到时明确 not-found；历史代同样清除。 | 真实命令 handler + raw-byte 全扫 + 历史代/备份/草稿断言 | ❌ 命令同时传 objectId 与 text，总走 objectId → 永远 `not-found`（F10b / P2） |
+| E5 | 按对象隐私硬擦除 | `/memory purge <id> --confirm`、面板两步确认 | 删除对象及下游、历史代、索引、dream/capture 产物、备份；清空 pin/snapshot 缓存；`residue:[]` 只在无残留时返回；审计只留哈希。 | bridge/命令/UI + raw-byte 全扫 + 缓存失效断言 | ⚠️ 基本擦除有测试；不清 pin/adapter 缓存（P4）；`rawOutputSummary` 截断草稿可能漏（F10d / P2、P4） |
+| E6 | 说“不要记这个” | 对话自然语言 | 写 suppression / 给出下一步提示；绝不签发 remember token 或写入 L1。 | 真实 `handleUserMessage` 断言（无 token、有 suppression） | ❌ 无任何抑制分支，仅返回 null（F10c / P3） |
+| E7 | `<private>` 全程剔除 | 所有写入/检索/导出/提示/备份路径 | `<private>…</private>` 原文与其派生敏感哈希不进入 store/FTS/导出/提示/工具返回/token 账本/备份；纯私密内容拒存。 | 各入口 + raw bytes（coordination.db、备份）扫描 | ❌ 原始 `<private>` 文本与哈希进入 token 账本，并随备份保存（F10a/A7 / P1）；其他路径已有测试 |
+
+## F. 迁移、设置与数据管理
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| F1 | 保存设置（每类字段） | 面板设置卡 → “保存设置”；配置文件 | 只提交 diff；每个可编辑字段经 DSH `settings.mutate` 真正保存；重开/重启后保持；非法值有提示。 | 真实宿主 settings.mutate + bridge/UI 测试；live DSH smoke | ❓ 字段 `.volatile()` 修复（`7cf48ff`）需真实宿主验证；之前保存不可用属同类低级 bug |
+| F2 | v2 迁移（向导/命令） | 面板迁移向导、`/memory migrate --confirm` | 迁移前备份 v2；迁移不改 v2 原文件；L1/L2 全量对账；迁移元数据与内容同一事务；崩溃后可恢复；完成后立即看到四层数据与注入。 | 真实 v2 fixture（22 会话/33 画像点）+ 崩溃/重试 + 真实入口 | ⚠️ 主路径可用；元数据在 commit 外写、崩溃后不可修复；备份/提交前不重校验 fingerprint；迁移可能 heal 冲突（F13 / S4、S2） |
+| F3 | v2 变更后重新导入 | 面板“重新导入 v2 差异”、`/memory migrate --confirm`/reimport | dirty 检测正确；仅 title/category/files/updatedAt 变化也能导入（不能被 content-derived ID 丢弃）；未完整表示时保持 dirty:true；当前 fingerprint 与记录一致。 | 仅元数据变化 reimport 测试 + dirty 断言 + 存储断言 | ⚠️ metadata-only 更新被丢并清 dirty；`reconcileV2Migration` 未接线且 private-only 误报（F13 / S4） |
+| F4 | 导出/导入 | 面板导出/导入（预览→确认）、bridge `export`/`import.preview`/`import` | 导出含校验和；篡改拒绝；导入先预览、确认后应用；trust 降级为候选而不是自动 active；`<private>` 再脱敏；合并/替换等模式结果正确。 | bridge 真实 HTTP + client 点击 + store 断言 | ❓ 有桥接测试；真实入口/UI 待独立验证 |
+| F5 | 七区面板渲染与交互 | 桌面版面板各页签 | 真实数据下各页签正常渲染，无控制台错误；点击/筛选/分页/详情/证据链/时间线/迁移向导可用；窄屏/主题/键盘基本可用（视觉由用户确认）。 | 真实 bridge 响应 → client 渲染；独立验收员操作；用户视觉确认 | ❓ 只用手写夹具测过；注入卡不展示实际 pinned 快照、diff 不展示旧值、usage 缺失（A5、M6 / U2） |
+| F6 | 故障/健康可见 | 面板 doctor、`/memory doctor`、overview 告警 | 备份失败、索引重建、捕获补录不可用、模型缺失、锁超时、捕获漏项都出现在 health/doctor，不静默吞掉；`backupsOnStartup` 只在成功时为真。 | 故障注入 + doctor 断言 + 真实 DSH | ⚠️ 启动自动备份失败被 `.catch(()=>{})` 吞掉且不计入 health（F3 / S3） |
+
+## G. 入口通用项
+
+| ID | 功能 | 公开入口 | 期望可观察结果 | 验收方式（目标） | 当前状态 / 已知问题 |
+|---|---|---|---|---|---|
+| G1 | 所有界面动作可达 | 面板全部按钮/动作 | 每个按钮调用 bridge 中存在且路由的动作；无孤儿 handler；点击后有成功/错误反馈并刷新状态。 | `npm run audit:wiring` + client 点击测试 + 独立验收 | ❌ `remember` 无 UI 调用（F12 / U1）；用法字段形状问题（U2）；`audit:wiring` 11 条违规 |
+| G2 | 所有宣称命令存在 | README/help/tool prompt/skill/空态文案 | 文案中出现的每个 slash 命令都已注册且可执行；不再宣传不存在的入口；工具失败提示指向真实可用入口。 | `npm run audit:wiring` + 命令注册测试 + 独立验收 | ❌ `/remember` 被多处宣传但未注册（F12 / U1） |
+| G3 | 键盘/窄屏/主题体验 | 面板（视觉/交互） | 窄屏不横向溢出；键盘可 focus/操作；浅/深色可读；复核/迁移关键流可完成。 | 用户视觉确认 + 独立验收员基础操作 | ❓ 仅 CSS/静态测试；需用户视觉验收（M6） |
+
+## 更新记录
+
+| 日期 | 变更 | 执行人 |
+|---|---|---|
+| 2026-12-15 | 初始基线建立（HEAD `4437886`）；状态来自 2026-12-15 复核与 live 只读检查；未开始整改实现。 | B0 基线 |
+
+---
+
+**B6 出口条件：** 本表不存在 ❓ 行；所有 ❌/⚠️ 行已带验收证据变为 ✅ 或明确不发布；每行有至少一种自动化/可复验验证；纯视觉行有用户确认记录；`npm run audit:wiring` 为 0；`npm run smoke` 与真实 DSH/模型 smoke 通过。

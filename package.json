@@ -15,7 +15,9 @@
   "type": "module",
   "scripts": {
     "test": "node --import ./tests/lib/register.mjs ./tests/run.mjs",
-    "eval": "node scripts/eval-v3.mjs"
+    "eval": "node scripts/eval-v3.mjs",
+    "audit:wiring": "node scripts/wiring-audit.mjs",
+    "audit:wiring:report": "node scripts/wiring-audit.mjs --report"
   },
   "main": "index.js",
   "exports": {
