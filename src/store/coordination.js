@@ -124,6 +124,26 @@ export class TokenError extends CoordinationError {
   }
 }
 
+/**
+ * Raised when a `(sessionId, compactionId)` capture ledger claim is already
+ * held by another (possibly concurrent) capture. The typed error is thrown
+ * inside the Repository commit transaction so the losing commit rolls back
+ * completely (staging cleaned, no new revision, no token consumed) and the
+ * capture adapter can map it to `{ok:true, status:'duplicate'}`.
+ */
+export class DuplicateCompactionError extends CoordinationError {
+  constructor(sessionId, compactionId, details = {}) {
+    super('duplicate-compaction', `compaction ${compactionId} for session ${sessionId} was already captured`, {
+      sessionId,
+      compactionId,
+      ...details,
+    })
+    this.name = 'DuplicateCompactionError'
+    this.sessionId = sessionId
+    this.compactionId = compactionId
+  }
+}
+
 export class Coordination {
   constructor(path, { now = () => Date.now(), DatabaseSyncImpl, readOnly = false } = {}) {
     this.path = path
@@ -489,7 +509,71 @@ export class Coordination {
     return row !== undefined
   }
 
+  /** Return the ledger row for one capture, or null. */
+  getCompaction(sessionId, compactionId) {
+    const row = this.db.prepare('SELECT * FROM compactions WHERE sessionId = ? AND compactionId = ?').get(sessionId, compactionId)
+    return row === undefined ? null : { ...row }
+  }
+
+  /** All capture ledger rows (operator backfill / diagnostics). */
+  listAllCompactions() {
+    return this.db.prepare('SELECT * FROM compactions ORDER BY capturedAt ASC, sessionId ASC, compactionId ASC').all().map((row) => ({ ...row }))
+  }
+
+  /**
+   * Atomically claim a capture ledger row. `INSERT ... ON CONFLICT DO NOTHING`
+   * never overwrites an existing row, so the winner's `detailId` stays
+   * authoritative. Returns true when this caller inserted the row, false when
+   * the compaction was already claimed.
+   *
+   * Capture commits call this from inside `Repository._commit`'s transaction
+   * (through the `coordinationWrite` hook) so the claim and the generation
+   * publish are one atomic unit.
+   */
+  claimCompaction(sessionId, compactionId, detailId = null, { summarySeq = null, capturedAt = this.now() } = {}) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof compactionId !== 'string' || compactionId.length === 0) {
+      throw new CoordinationError('schema', 'claimCompaction requires sessionId and compactionId')
+    }
+    const info = this.db.prepare(`INSERT INTO compactions (sessionId, compactionId, summarySeq, detailId, capturedAt)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(sessionId, compactionId) DO NOTHING`)
+      .run(sessionId, compactionId, summarySeq, detailId, Number(capturedAt))
+    return Number(info.changes) > 0
+  }
+
+  /** Like claimCompaction, but throws a typed duplicate error when already held. */
+  claimCompactionOrThrow(sessionId, compactionId, detailId = null, options = {}) {
+    const claimed = this.claimCompaction(sessionId, compactionId, detailId, options)
+    if (!claimed) throw new DuplicateCompactionError(sessionId, compactionId)
+    return true
+  }
+
+  /**
+   * Move an existing ledger row's detailId to a newly appended detail (C2
+   * backfill). When `expectedDetailId` is supplied the update is a compare-and-
+   * swap (`detailId IS expected`; NULL-safe) and returns false when another
+   * writer already changed it. Used inside the same commit transaction as the
+   * appended primary L1 so a concurrent retry cannot append twice.
+   */
+  updateCompactionDetail(sessionId, compactionId, detailId, { expectedDetailId, summarySeq, capturedAt = this.now() } = {}) {
+    const hasExpected = expectedDetailId !== undefined
+    const sql = hasExpected
+      ? `UPDATE compactions SET detailId = ?, capturedAt = ? WHERE sessionId = ? AND compactionId = ? AND detailId IS ?`
+      : `UPDATE compactions SET detailId = ?, capturedAt = ? WHERE sessionId = ? AND compactionId = ?`
+    const params = [detailId, Number(capturedAt), sessionId, compactionId]
+    if (hasExpected) params.push(expectedDetailId === null ? null : expectedDetailId)
+    const info = this.db.prepare(sql).run(...params)
+    if (Number(info.changes) === 0) return false
+    if (summarySeq !== undefined && summarySeq !== null) {
+      this.db.prepare('UPDATE compactions SET summarySeq = ? WHERE sessionId = ? AND compactionId = ?').run(summarySeq, sessionId, compactionId)
+    }
+    return true
+  }
+
   recordCompaction({ sessionId, compactionId, summarySeq = null, detailId = null, capturedAt = this.now() }) {
+    // Legacy upsert kept for migration/tests. Capture commits must use
+    // `claimCompaction` (fresh) or `updateCompactionDetail` (backfill) so they
+    // never overwrite a winning detailId.
     this.db.prepare(`INSERT INTO compactions (sessionId, compactionId, summarySeq, detailId, capturedAt)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(sessionId, compactionId) DO UPDATE SET summarySeq = excluded.summarySeq, detailId = excluded.detailId`)
@@ -507,6 +591,21 @@ export class Coordination {
 
   setCaptureCursor(sessionId, cursor) {
     this.setMeta(`capture_cursor:${sessionId}`, cursor)
+  }
+
+  /**
+   * Persistent catch-up pass cursor (C3). Stored separately per listing source
+   * (`sessionQuery` / `sessionPersistence`) so paging with an explicit
+   * session limit resumes across calls/restarts and an unordered listing never
+   * loses an older session. Shape: `{version, scannedIds, complete, total, updatedAt}`.
+   */
+  getCatchUpCursor(source = 'default') {
+    const cursor = this.getMeta(`capture_cursor:catchup:${source}`, null)
+    return cursor !== null && typeof cursor === 'object' ? cursor : { version: 1, scannedIds: [], complete: true, total: 0, updatedAt: null }
+  }
+
+  setCatchUpCursor(source, cursor) {
+    this.setMeta(`capture_cursor:catchup:${source}`, cursor)
   }
 
   getDreamCursor() {

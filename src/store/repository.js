@@ -23,7 +23,7 @@ import { clone, deepEqual, nowIso } from '../util.js'
 import { ensureConfig } from '../config.js'
 import { emptyStore, validateStore, isAllowedDetailEdit } from '../schema/invariants.js'
 import { hashNormalizedText, normalizeMemoryText, sha256Hex, quoteHashesForText, stripPrivateSpans } from '../schema/privacy.js'
-import { Coordination, CoordinationError, TokenError } from './coordination.js'
+import { Coordination, CoordinationError, DuplicateCompactionError, TokenError } from './coordination.js'
 import {
   readGeneration, writeStagingGeneration, publishGeneration, publishGenerationSync, quarantineDirectory,
   cleanupOrphans, cleanupOrphansSync, createBackup, listBackups, restoreBackup, pruneBackups,
@@ -153,6 +153,15 @@ export class Repository {
    * @param {number} [options.revertedTo] target revision for rollbacks
    * @param {string} [options.createdBy]
    * @param {number} [options.now]
+   * @param {(coordination: Coordination, ctx: {revision:number, baseRevision:number, now:number, store:object}) => void} [options.coordinationWrite]
+   *        Synchronous hook executed inside the same SQLite transaction as the
+   *        CAS check and generation publish, after the CAS check and before
+   *        publish/setCurrent. Throwing aborts the commit: the SQLite
+   *        transaction rolls back (token not consumed, ledger write undone),
+   *        the staged generation is removed and no revision is produced. Used
+   *        by C1 capture to claim the `(sessionId, compactionId)` ledger row
+   *        atomically with the generation that contains its L1 detail. Only
+   *        invoked when a new revision is actually committed.
    */
   async commit(mutate, options = {}) {
     return this._withWriteLock(() => this._commit(mutate, options))
@@ -194,6 +203,9 @@ export class Repository {
       for (const key of Object.keys(options.coordinationMeta)) {
         if (typeof key !== 'string' || key.length === 0) throw new RepositoryError('schema', 'coordination meta key must be a non-empty string')
       }
+    }
+    if (options.coordinationWrite !== undefined && options.coordinationWrite !== null && typeof options.coordinationWrite !== 'function') {
+      throw new RepositoryError('schema', 'coordinationWrite must be a function')
     }
     const current = await this.readCurrent()
     const baseRevision = options.baseRevision === undefined ? current.revision : Number(options.baseRevision)
@@ -295,6 +307,22 @@ export class Repository {
         const live = this.coordination.getCurrent()
         if (Number(live.revision) !== current.revision) {
           throw new StaleRevisionError(baseRevision, Number(live.revision))
+        }
+        if (typeof options.coordinationWrite === 'function') {
+          // Must be synchronous: the transaction is held on this connection
+          // and no `await` may yield to another writer between publish and
+          // COMMIT. A callback that throws (e.g. DuplicateCompactionError)
+          // aborts everything below, including token consumption and publish.
+          const hookResult = options.coordinationWrite(this.coordination, {
+            revision: newRevision,
+            baseRevision: current.revision,
+            now,
+            store: draft,
+          })
+          if (hookResult !== null && typeof hookResult === 'object' && typeof hookResult.then === 'function') {
+            Promise.resolve(hookResult).catch(() => {})
+            throw new RepositoryError('schema', 'coordinationWrite must be synchronous (no await inside the commit transaction)')
+          }
         }
         if (options.token !== undefined && options.token !== null) {
           this.coordination.consumeToken(options.token.id, {
@@ -629,6 +657,6 @@ export async function openRepository({ root, config, now = () => Date.now(), hea
 }
 
 export {
-  Coordination, CoordinationError, TokenError, GenerationError,
+  Coordination, CoordinationError, DuplicateCompactionError, TokenError, GenerationError,
   generationDirOf, generationsDirOf, indexDirOf, indexFileOf, manifestDigest, quarantineDirectory,
 }

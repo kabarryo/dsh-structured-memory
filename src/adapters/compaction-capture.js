@@ -47,6 +47,7 @@ import {
 import {
   DETAIL_KINDS, makeDetail, normalizeScope, validateRecord, checkVerbatimGrounding,
 } from '../schema/layers.js'
+import { DuplicateCompactionError } from '../store/coordination.js'
 import {
   startOfLocalDay,
   estimateTokensCjkAware,
@@ -69,6 +70,9 @@ export const CAPTURE_JOB_KIND = 'capture'
 // compaction summary + shadowed messages before emitting JSON. The capture runs
 // asynchronously after compaction, so allow a longer bound than the old 120s.
 export const CAPTURE_MODEL_TIMEOUT_MS = 180 * 1000
+
+/** Retryable capture jobs start with this many operator/auto attempts (C2). */
+export const CAPTURE_JOB_MAX_ATTEMPTS = 3
 
 const MAX_DETAIL_CONTENT_CHARS = 200000
 const MAX_QUOTE_MATCH_ATTEMPTS = 3
@@ -717,7 +721,7 @@ function assessCandidateGrounding(candidate, matched) {
   return { ok: true }
 }
 
-function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessionId, cfg, nowMs, revision }) {
+function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessionId, cfg, nowMs, revision, backfillId = null }) {
   const at = matched !== null && matched !== undefined && Number.isFinite(Number(matched.time)) && matched.time !== null
     ? nowIso(Number(matched.time))
     : nowIso(nowMs)
@@ -739,6 +743,13 @@ function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessio
   if (matched !== null && matched !== undefined && typeof matched.messageId === 'string' && matched.messageId.length > 0) {
     source.messageId = matched.messageId
   }
+  if (typeof backfillId === 'string' && backfillId.length > 0) {
+    // C2 backfill: the old checkpoint L1 is immutable and stays in place; the
+    // new primary points back at it through both schema-allowed fields.
+    source.replacesDetailId = backfillId
+    source.capturedFrom = backfillId
+    source.backfill = true
+  }
 
   const maxContent = Math.min(MAX_DETAIL_CONTENT_CHARS, Math.max(100, Number(cfg?.validation?.maxRecordChars) || 8000))
   const content = truncateChars(candidate.content, maxContent)
@@ -757,6 +768,7 @@ function buildCandidateDetail({ candidate, matched, primary, actor, comp, sessio
   if (typeof candidate.quote === 'string' && candidate.quote.length > 0) fields.quote = candidate.quote
   if (candidate.files !== undefined) fields.files = candidate.files
   if (candidate.externalRefs !== undefined) fields.externalRefs = candidate.externalRefs
+  if (typeof backfillId === 'string' && backfillId.length > 0) fields.corrects = [backfillId]
   if (primary) {
     // Grounding marker: the store validator re-checks content ⊆ quote and the
     // quote hash on every commit for newly captured primaries. Legacy captured
@@ -980,7 +992,7 @@ function writeCaptureJob(coord, { jobId, sessionId, compactionId, status, nowMs,
         status,
         baseRevision,
         payload: fullPayload,
-        maxAttempts: 1,
+        maxAttempts: CAPTURE_JOB_MAX_ATTEMPTS,
         now: nowMs,
       })
       if (error !== null && error !== undefined && typeof coord.updateJob === 'function') {
@@ -993,18 +1005,24 @@ function writeCaptureJob(coord, { jobId, sessionId, compactionId, status, nowMs,
   }
 }
 
-function recordCompactionSafe(coord, { sessionId, compactionId, summarySeq, detailId, capturedAt }) {
-  if (coord === null || coord === undefined || typeof coord.recordCompaction !== 'function') return false
-  try {
-    coord.recordCompaction({ sessionId, compactionId, summarySeq, detailId, capturedAt })
-    return true
-  } catch {
-    return false
-  }
+/**
+ * Claim the ledger outside a generation commit (outcomes with no L1 detail,
+ * e.g. "model found nothing durable" or a suppressed summary). A single
+ * `INSERT ... ON CONFLICT DO NOTHING` is atomic; unlike the old upsert it never
+ * overwrites a winning row. Returns false when another capture won.
+ */
+function claimCompactionDirect(coord, { sessionId, compactionId, summarySeq, detailId = null, capturedAt }) {
+  if (coord === null || coord === undefined || typeof coord.claimCompaction !== 'function') return false
+  const run = () => coord.claimCompaction(sessionId, compactionId, detailId, { summarySeq, capturedAt }) === true
+  return typeof coord.transaction === 'function' ? coord.transaction(run) : run()
 }
 
 function isStaleError(error) {
   return error !== null && error !== undefined && (error.code === 'stale-revision' || error.name === 'StaleRevisionError')
+}
+
+function isDuplicateCompactionError(error) {
+  return error !== null && error !== undefined && (error.code === 'duplicate-compaction' || error.name === 'DuplicateCompactionError')
 }
 
 /**
@@ -1012,10 +1030,29 @@ function isStaleError(error) {
  * another writer (remember/dream) may advance the revision meanwhile. Each
  * attempt rebuilds the records from the current revision so `createdRevision`
  * and baseRevision stay exact.
+ *
+ * `claim` makes the capture ledger claim authoritative inside the generation
+ * commit transaction:
+ *   - `{kind:'capture', sessionId, compactionId, summarySeq}` inserts
+ *     `(sessionId, compactionId, detailId)` with ON CONFLICT DO NOTHING; a
+ *     duplicate throws DuplicateCompactionError inside the commit, which rolls
+ *     the commit back and is reported as `duplicate:true` (no revision, no
+ *     staging, no ledger overwrite).
+ *   - `{kind:'backfill', ...expectedDetailId}` swaps ledger.detailId from the
+ *     old checkpoint to the newly appended primary with a NULL-safe CAS; a
+ *     losing concurrent retry likewise returns `duplicate:true`.
+ *
+ * `hasCompaction` is rechecked at the top of every retry attempt, so a stale
+ * loser of a concurrent capture becomes a duplicate instead of a fallback
+ * checkpoint.
  */
-async function commitDetailsWithRetry(repo, buildFn, { nowMs, reason, extra, attempts = MAX_QUOTE_MATCH_ATTEMPTS }) {
+async function commitDetailsWithRetry(repo, buildFn, { nowMs, reason, extra, attempts = MAX_QUOTE_MATCH_ATTEMPTS, claim = null }) {
   let lastError = null
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (claim !== null && claim.kind !== 'backfill' && typeof repo.coordination.hasCompaction === 'function'
+      && repo.coordination.hasCompaction(claim.sessionId, claim.compactionId)) {
+      return { committed: false, duplicate: true, revision: (await repo.readCurrent()).revision, built: null }
+    }
     const current = await repo.readCurrent()
     const revision = current.revision + 1
     const built = await buildFn(current.store ?? {}, revision)
@@ -1031,9 +1068,35 @@ async function commitDetailsWithRetry(repo, buildFn, { nowMs, reason, extra, att
         createdBy: 'capture',
         now: nowMs,
         extra,
+        ...(claim === null ? {} : {
+          coordinationWrite: (coord) => {
+            if (claim.kind === 'backfill') {
+              const moved = coord.updateCompactionDetail(claim.sessionId, claim.compactionId, built.details[0].id, {
+                expectedDetailId: claim.expectedDetailId === undefined ? null : claim.expectedDetailId,
+                summarySeq: claim.summarySeq,
+                capturedAt: nowMs,
+              })
+              if (!moved) {
+                throw new DuplicateCompactionError(claim.sessionId, claim.compactionId, {
+                  expectedDetailId: claim.expectedDetailId ?? null,
+                  reason: 'ledger detailId changed during backfill retry',
+                })
+              }
+              return
+            }
+            const inserted = coord.claimCompaction(claim.sessionId, claim.compactionId, built.details[0].id, {
+              summarySeq: claim.summarySeq,
+              capturedAt: nowMs,
+            })
+            if (!inserted) throw new DuplicateCompactionError(claim.sessionId, claim.compactionId)
+          },
+        }),
       })
       return { committed: true, revision: result.revision ?? revision, built, commitResult: result }
     } catch (error) {
+      if (isDuplicateCompactionError(error)) {
+        return { committed: false, duplicate: true, revision: (await repo.readCurrent()).revision, built: null }
+      }
       if (isStaleError(error) && attempt < attempts - 1) {
         lastError = error
         continue
@@ -1120,8 +1183,15 @@ function normalizeUsage(completion, fallbackInput, fallbackOutput) {
  *
  * @param {{repo:object, config?:object, client?:object|null, compaction:object,
  *   shadowedMessages?:Array, notes?:string[], now?:number|Function,
- *   timeoutMs?:number, sessionId?:string|null}} input
- * @returns {Promise<{ok:boolean, status:'captured'|'checkpoint'|'duplicate'|'failed-compaction'|'no-summary'|'error',
+ *   timeoutMs?:number, sessionId?:string|null,
+ *   backfill?:{expectedDetailId:string|null, jobId?:string, attempt?:number}}} input
+ *   `backfill` is the C2 retry mode: the ledger row already exists with a
+ *   checkpoint detail, so the extraction is re-run and the new primary L1 is
+ *   APPENDED in a new revision (the old checkpoint is never mutated), linked
+ *   with `corrects:[oldDetailId]` + `source.replacesDetailId`, while the same
+ *   commit swaps ledger.detailId with a CAS. On any extraction failure no new
+ *   checkpoint is written and the old ledger row is left untouched.
+ * @returns {Promise<{ok:boolean, status:'captured'|'checkpoint'|'duplicate'|'failed-compaction'|'no-summary'|'error'|'retry-pending',
  *   detailIds:string[], revision?:number, error?:string, model?:string|null,
  *   fallbackReason?:string, jobId?:string|null, suppressedCount?:number}>}
  */
@@ -1129,6 +1199,10 @@ export async function captureCompaction(input = {}) {
   const opts = input !== null && typeof input === 'object' ? input : {}
   const nowMs = toMillis(opts.now)
   const repo = opts.repo ?? null
+  const backfill = opts.backfill !== null && opts.backfill !== undefined && typeof opts.backfill === 'object' ? opts.backfill : null
+  const backfillId = backfill !== null && typeof backfill.expectedDetailId === 'string' && backfill.expectedDetailId.length > 0
+    ? backfill.expectedDetailId
+    : null
   let cfg = null
 
   try {
@@ -1136,7 +1210,7 @@ export async function captureCompaction(input = {}) {
       return { ok: false, status: 'error', detailIds: [], error: 'captureCompaction requires a repository' }
     }
     const coord = repo.coordination
-    if (coord === null || coord === undefined || typeof coord.hasCompaction !== 'function' || typeof coord.recordCompaction !== 'function') {
+    if (coord === null || coord === undefined || typeof coord.hasCompaction !== 'function' || typeof coord.claimCompaction !== 'function') {
       return { ok: false, status: 'error', detailIds: [], error: 'captureCompaction requires repository.coordination' }
     }
     cfg = ensureConfig(opts.config ?? repo.config ?? {})
@@ -1166,8 +1240,26 @@ export async function captureCompaction(input = {}) {
     }
 
     // --- idempotency: one capture per (sessionId, compactionId) ---
-    if (coord.hasCompaction(sessionId, compactionId)) {
-      return { ok: true, status: 'duplicate', detailIds: [], revision: current0.revision, compactionId }
+    // The optimistic pre-check avoids a model call for sequential duplicates;
+    // the authoritative check is the atomic claim inside the commit tx below.
+    if (backfill === null) {
+      if (coord.hasCompaction(sessionId, compactionId)) {
+        return { ok: true, status: 'duplicate', detailIds: [], revision: current0.revision, compactionId, jobId }
+      }
+    } else {
+      if (typeof coord.getCompaction !== 'function' || typeof coord.updateCompactionDetail !== 'function') {
+        return { ok: false, status: 'error', detailIds: [], revision: current0.revision, compactionId, error: 'backfill requires repository.coordination ledger helpers' }
+      }
+      const ledgerRow = coord.getCompaction(sessionId, compactionId)
+      if (ledgerRow === null) {
+        return { ok: false, status: 'error', detailIds: [], revision: current0.revision, compactionId, error: 'backfill target has no capture ledger row' }
+      }
+      const expected = backfill.expectedDetailId === undefined ? null : backfill.expectedDetailId
+      if ((ledgerRow.detailId ?? null) !== (expected ?? null)) {
+        // Another retry already moved the ledger to the new primary (or the
+        // target is no longer the checkpoint this retry started from).
+        return { ok: true, status: 'duplicate', detailIds: [], revision: current0.revision, compactionId, jobId, alreadyBackfilled: true }
+      }
     }
 
     // --- summary is the minimal input; scrub <private> before anything else ---
@@ -1175,8 +1267,17 @@ export async function captureCompaction(input = {}) {
     const summaryText = stripPrivateSpans(summaryRaw).text
     if (summaryText.length === 0) {
       const reason = summaryRaw.trim().length > 0 ? 'summary-empty-after-private-scrub' : 'no-summary'
+      if (backfill !== null) {
+        return {
+          ok: false, status: 'retry-pending', detailIds: [], revision: current0.revision, compactionId,
+          error: reason, fallbackReason: reason, jobId,
+        }
+      }
       if (summaryRaw.trim().length > 0) {
-        recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        if (!claimed) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
         writeCaptureJob(coord, {
           ...baseCtx, status: 'capture_pending', nowMs, baseRevision: current0.revision, payload: {
             reason,
@@ -1286,13 +1387,62 @@ export async function captureCompaction(input = {}) {
 
     const model = captureModelOf(cfg)
 
+    // Scrubbed extraction inputs persisted with a pending capture job so an
+    // operator retry/backfill (C2) can re-run extraction after the model/config
+    // recovers. Only public (private-stripped) summary/messages/notes are kept;
+    // no rawOutput and no <private> spans.
+    const buildRetryInputs = () => ({
+      summary: summaryText,
+      summarySeq: comp.summarySeq,
+      summaryModel: comp.summaryModel,
+      provider: comp.provider,
+      summaryTime: comp.summaryTime,
+      endSeq: comp.endSeq,
+      shadowedSeqs: [...comp.shadowedSeqs],
+      shadowedRange: comp.shadowedRange !== null && comp.shadowedRange !== undefined ? { ...comp.shadowedRange } : null,
+      shadowedMessages: selectedMessages.map((message) => ({
+        seq: message.seq,
+        role: message.role,
+        text: message.text,
+        source: message.source ?? null,
+        ...(typeof message.toolCallId === 'string' && message.toolCallId.length > 0 ? { toolCallId: message.toolCallId } : {}),
+        ...(message.isError === true ? { isError: true } : {}),
+        ...(typeof message.messageId === 'string' && message.messageId.length > 0 ? { messageId: message.messageId } : {}),
+        ...(message.time !== undefined && message.time !== null && Number.isFinite(Number(message.time)) ? { time: Number(message.time) } : {}),
+      })),
+      notes: [...selectedNotes],
+    })
+
     // ---------- fallback: single checkpoint detail from the scrubbed summary ----------
     const writeFallback = async ({ reason, jobStatus = 'capture_pending', error = null, modelUsed = null, extra = {}, usageRecorded = null }) => {
+      // C2 retry mode: the old checkpoint is already in the store and the
+      // ledger points at it. A failed retry MUST NOT write another checkpoint,
+      // overwrite the ledger, or create a revision; the retry wrapper records
+      // attempts/error on the existing job and leaves it pending.
+      if (backfill !== null) {
+        return {
+          ok: false,
+          status: 'retry-pending',
+          detailIds: [],
+          revision: (await repo.readCurrent()).revision,
+          compactionId,
+          model: modelUsed?.model ?? null,
+          provider: modelUsed?.provider ?? null,
+          fallbackReason: reason,
+          jobId,
+          ...(extra?.paused_budget === true
+            ? { pausedBudget: true, budgetReason: extra.budgetReason ?? null, budget: extra.budget ?? null }
+            : {}),
+          ...(error !== null && error !== undefined ? { error } : {}),
+          ...(usageRecorded !== null ? { usage: usageRecorded } : {}),
+        }
+      }
       // Another worker may have completed the same compaction while we modeled.
       if (coord.hasCompaction(sessionId, compactionId)) {
-        return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId }
+        return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
       }
       const lifecycle = await loadLifecycle()
+      const retryInputs = buildRetryInputs()
       let fallback
       try {
         fallback = await commitDetailsWithRetry(repo, (store, revision) => {
@@ -1309,15 +1459,20 @@ export async function captureCompaction(input = {}) {
           nowMs,
           reason: `capture:checkpoint:${compactionId}`,
           extra: { capture: 'compaction', compactionId, sessionId, fallback: reason },
+          claim: { kind: 'capture', sessionId, compactionId, summarySeq: comp.summarySeq },
         })
       } catch (commitError) {
         try {
           writeCaptureJob(coord, {
             ...baseCtx, status: 'capture_pending', nowMs, baseRevision: null, error: shortError(commitError),
-            payload: { ...truncationInfo, ...extra, reason, fallback: true, model: modelUsed?.model ?? null },
+            payload: { ...truncationInfo, retryInputs, ...extra, reason, fallback: true, model: modelUsed?.model ?? null },
           })
         } catch { /* ignore */ }
         return { ok: false, status: 'error', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, error: shortError(commitError), fallbackReason: reason }
+      }
+
+      if (fallback.duplicate === true) {
+        return { ok: true, status: 'duplicate', detailIds: [], revision: fallback.revision ?? (await repo.readCurrent()).revision, compactionId, jobId }
       }
 
       const built = fallback.built ?? {}
@@ -1325,7 +1480,7 @@ export async function captureCompaction(input = {}) {
         try {
           writeCaptureJob(coord, {
             ...baseCtx, status: 'capture_pending', nowMs, baseRevision: fallback.revision, error: `checkpoint detail invalid: ${built.detailError}`,
-            payload: { ...truncationInfo, ...extra, reason, fallback: true, model: modelUsed?.model ?? null },
+            payload: { ...truncationInfo, retryInputs, ...extra, reason, fallback: true, model: modelUsed?.model ?? null },
           })
         } catch { /* ignore */ }
         return { ok: false, status: 'error', detailIds: [], revision: fallback.revision, compactionId, error: `checkpoint detail invalid: ${built.detailError}`, fallbackReason: reason }
@@ -1334,7 +1489,10 @@ export async function captureCompaction(input = {}) {
       const detailIds = Array.isArray(built.details) ? built.details.map((detail) => detail.id) : []
 
       if (built.suppressedSummary === true) {
-        recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        if (!claimed) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
         try {
           writeCaptureJob(coord, {
             ...baseCtx, status: jobStatus, nowMs, baseRevision: fallback.revision, error,
@@ -1361,12 +1519,13 @@ export async function captureCompaction(input = {}) {
         }
       }
 
-      recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: detailIds[0] ?? null, capturedAt: nowMs })
+      // The ledger row was claimed atomically inside the commit above; never
+      // upsert it afterwards (a concurrent winner must not be overwritten).
       try {
         writeCaptureJob(coord, {
           ...baseCtx, status: jobStatus, nowMs, baseRevision: fallback.revision, error,
           payload: {
-            ...truncationInfo, ...extra, reason, fallback: true, detailIds,
+            ...truncationInfo, retryInputs, ...extra, reason, fallback: true, detailIds,
             summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
             model: modelUsed?.model ?? null, provider: modelUsed?.provider ?? null,
             ...(usageRecorded !== null ? { usage: usageRecorded } : {}),
@@ -1598,16 +1757,22 @@ export async function captureCompaction(input = {}) {
         })
       }
       // A valid "nothing durable" answer: consume the compaction without writing L1.
-      if (coord.hasCompaction(sessionId, compactionId)) {
-        return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId }
+      if (backfill === null) {
+        if (coord.hasCompaction(sessionId, compactionId)) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
+        const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        if (!claimed) {
+          return { ok: true, status: 'duplicate', detailIds: [], revision: (await repo.readCurrent()).revision, compactionId, jobId }
+        }
       }
       const current = await repo.readCurrent()
-      recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
       writeCaptureJob(coord, {
         ...baseCtx, status: 'captured', nowMs, baseRevision: current.revision, payload: {
           ...truncationInfo, candidateCount: 0, detailIds: [], reason: 'no-candidates', fallback: false,
           summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
           model: usedModel.model, provider: usedModel.provider,
+          ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
           ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
         },
       })
@@ -1694,6 +1859,7 @@ export async function captureCompaction(input = {}) {
               cfg,
               nowMs,
               revision,
+              backfillId,
             })
           } catch {
             dropped.push({ tmpId: candidate.tmpId, reason: 'build-failed' })
@@ -1711,17 +1877,22 @@ export async function captureCompaction(input = {}) {
         nowMs,
         reason: `capture:compaction:${compactionId}`,
         extra: { capture: 'compaction', compactionId, sessionId },
+        claim: backfill === null
+          ? { kind: 'capture', sessionId, compactionId, summarySeq: comp.summarySeq }
+          : { kind: 'backfill', sessionId, compactionId, summarySeq: comp.summarySeq, expectedDetailId: backfillId },
       })
     } catch (commitError) {
-      try {
-        writeCaptureJob(coord, {
-          ...baseCtx, status: 'capture_pending', nowMs, baseRevision: null, error: shortError(commitError),
-          payload: {
-            ...truncationInfo, candidateCount: rawCandidates.length, fallback: false, reason: 'commit-error',
-            model: usedModel.model, provider: usedModel.provider,
-          },
-        })
-      } catch { /* ignore */ }
+      if (backfill === null) {
+        try {
+          writeCaptureJob(coord, {
+            ...baseCtx, status: 'capture_pending', nowMs, baseRevision: null, error: shortError(commitError),
+            payload: {
+              ...truncationInfo, retryInputs: buildRetryInputs(), candidateCount: rawCandidates.length, fallback: false, reason: 'commit-error',
+              model: usedModel.model, provider: usedModel.provider,
+            },
+          })
+        } catch { /* ignore */ }
+      }
       return {
         ok: false,
         status: 'error',
@@ -1729,6 +1900,17 @@ export async function captureCompaction(input = {}) {
         revision: (await repo.readCurrent()).revision,
         compactionId,
         error: shortError(commitError),
+        jobId,
+      }
+    }
+
+    if (committed.duplicate === true) {
+      return {
+        ok: true,
+        status: 'duplicate',
+        detailIds: [],
+        revision: committed.revision ?? (await repo.readCurrent()).revision,
+        compactionId,
         jobId,
       }
     }
@@ -1743,7 +1925,12 @@ export async function captureCompaction(input = {}) {
       // Suppressed candidates must NEVER be reintroduced through the summary fallback.
       if (suppressedCount > 0) {
         const current = await repo.readCurrent()
-        recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+        if (backfill === null) {
+          const claimed = claimCompactionDirect(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: null, capturedAt: nowMs })
+          if (!claimed) {
+            return { ok: true, status: 'duplicate', detailIds: [], revision: current.revision, compactionId, jobId }
+          }
+        }
         writeCaptureJob(coord, {
           ...baseCtx, status: 'captured', nowMs, baseRevision: current.revision, payload: {
             ...truncationInfo, candidateCount: rawCandidates.length, detailIds: [], fallback: false,
@@ -1751,6 +1938,7 @@ export async function captureCompaction(input = {}) {
             suppressionAudit: suppressedAudit.slice(0, 20), droppedCandidates: dropped.slice(0, 20),
             summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
             model: usedModel.model, provider: usedModel.provider,
+            ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
             ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
           },
         })
@@ -1783,7 +1971,6 @@ export async function captureCompaction(input = {}) {
     const details = built.details
     const detailIds = details.map((detail) => detail.id)
     const revision = committed.revision
-    recordCompactionSafe(coord, { sessionId, compactionId, summarySeq: comp.summarySeq, detailId: detailIds[0] ?? null, capturedAt: nowMs })
     writeCaptureJob(coord, {
       ...baseCtx, status: 'captured', nowMs, baseRevision: revision, payload: {
         ...truncationInfo, candidateCount: rawCandidates.length, detailIds,
@@ -1795,6 +1982,7 @@ export async function captureCompaction(input = {}) {
         reason: suppressedCount > 0 ? 'captured-with-suppression' : (downgraded.length > 0 ? 'captured-with-downgrades' : 'captured'),
         summarySeq: comp.summarySeq, summaryModel: comp.summaryModel,
         model: usedModel.model, provider: usedModel.provider,
+        ...(backfill !== null ? { backfill: true, previousDetailIds: backfillId === null ? [] : [backfillId] } : {}),
         ...(usageRecorded !== null ? { usage: usageRecorded } : {}), budget: budgetInfo,
       },
     })
@@ -1810,34 +1998,800 @@ export async function captureCompaction(input = {}) {
       suppressedCount,
       downgradedCount: downgraded.length,
       downgradedCandidates: downgraded.slice(0, 20),
+      droppedCandidates: dropped.slice(0, 20),
     }
   } catch (error) {
     // Never throw to the caller: live compaction must not be blocked by capture.
     const message = shortError(error)
-    try {
-      if (cfg !== null && repo !== null && repo.coordination !== undefined && opts.compaction !== undefined) {
-        const comp = normalizeCompaction(opts.compaction, opts.sessionId ?? null)
-        if (comp.compactionId.length > 0 && comp.sessionId !== null) {
-          writeCaptureJob(repo.coordination, {
-            jobId: jobIdFor(comp.sessionId, comp.compactionId),
-            sessionId: comp.sessionId,
-            compactionId: comp.compactionId,
-            status: 'capture_pending',
-            nowMs,
-            baseRevision: null,
-            error: message,
-            payload: { reason: 'error', fallback: false },
-          })
+    if (backfill === null) {
+      try {
+        if (cfg !== null && repo !== null && repo.coordination !== undefined && opts.compaction !== undefined) {
+          const comp = normalizeCompaction(opts.compaction, opts.sessionId ?? null)
+          if (comp.compactionId.length > 0 && comp.sessionId !== null) {
+            writeCaptureJob(repo.coordination, {
+              jobId: jobIdFor(comp.sessionId, comp.compactionId),
+              sessionId: comp.sessionId,
+              compactionId: comp.compactionId,
+              status: 'capture_pending',
+              nowMs,
+              baseRevision: null,
+              error: message,
+              payload: { reason: 'error', fallback: false },
+            })
+          }
         }
-      }
-    } catch { /* ignore */ }
+      } catch { /* ignore */ }
+    }
     return { ok: false, status: 'error', detailIds: [], error: message, jobId: null }
   }
 }
 
 // ===========================================================================
-// 8. catchUpCompactions
+// 7b. capture_pending retry / operator backfill (C2)
 // ===========================================================================
+
+const RETRYABLE_JOB_STATUSES = ['capture_pending', 'retry_pending', 'failed']
+const PENDING_JOB_STATUSES = ['capture_pending', 'retry_pending']
+
+function captureRetryBackoffMs(attempt) {
+  const base = 60 * 1000
+  return Math.min(24 * 60 * 60 * 1000, base * Math.pow(2, Math.max(0, Number(attempt) - 1)))
+}
+
+function normalizeRetryBudget(rawBudget) {
+  let maxCalls = Infinity
+  let maxTokens = Infinity
+  if (typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget >= 0) {
+    maxCalls = Math.floor(rawBudget)
+  } else if (rawBudget !== null && rawBudget !== undefined && typeof rawBudget === 'object') {
+    for (const key of ['maxCalls', 'maxJobs', 'maxAttempts', 'calls', 'jobs']) {
+      if (Number.isFinite(Number(rawBudget[key])) && Number(rawBudget[key]) >= 0) {
+        maxCalls = Math.floor(Number(rawBudget[key]))
+        break
+      }
+    }
+    for (const key of ['maxTokens', 'maxInputTokens', 'maxEstimatedInputTokens', 'tokens', 'inputTokens']) {
+      if (Number.isFinite(Number(rawBudget[key])) && Number(rawBudget[key]) >= 0) {
+        maxTokens = Math.floor(Number(rawBudget[key]))
+        break
+      }
+    }
+  }
+  return { maxCalls, maxTokens }
+}
+
+function extractStoredRetryInputs(job) {
+  const payload = job !== null && job !== undefined && typeof job.payload === 'object' && job.payload !== null ? job.payload : null
+  if (payload === null) return null
+  for (const raw of [payload.retryInputs, payload.captureInputs, payload.retry, payload.inputs, payload.extractionInputs, payload.retryInput]) {
+    if (raw !== null && raw !== undefined && typeof raw === 'object'
+      && (typeof raw.summary === 'string' || Array.isArray(raw.shadowedMessages) || Array.isArray(raw.messages))) {
+      if (!Array.isArray(raw.shadowedMessages) && Array.isArray(raw.messages)) return { ...raw, shadowedMessages: raw.messages }
+      return raw
+    }
+  }
+  if (typeof payload.summary === 'string' || Array.isArray(payload.shadowedMessages) || Array.isArray(payload.messages)) {
+    return {
+      summary: payload.summary,
+      shadowedMessages: Array.isArray(payload.shadowedMessages) ? payload.shadowedMessages : payload.messages,
+      notes: payload.notes,
+      summarySeq: payload.summarySeq,
+      summaryModel: payload.summaryModel,
+      provider: payload.provider,
+      shadowedSeqs: payload.shadowedSeqs,
+    }
+  }
+  return null
+}
+
+function storeRetryInputs(inputs) {
+  if (inputs === null || inputs === undefined || typeof inputs !== 'object') return null
+  const c = inputs.compaction !== null && typeof inputs.compaction === 'object' ? inputs.compaction : {}
+  const summary = stripPrivateSpans(typeof c.summary === 'string' ? c.summary : '').text
+  const messages = []
+  for (const raw of Array.isArray(inputs.shadowedMessages) ? inputs.shadowedMessages : []) {
+    if (raw === null || raw === undefined || typeof raw !== 'object') continue
+    const text = stripPrivateSpans(typeof raw.text === 'string' ? raw.text : '').text
+    if (text.trim().length === 0) continue
+    const message = {
+      seq: toIntOrNull(raw.seq),
+      role: typeof raw.role === 'string' ? raw.role : 'unknown',
+      text,
+      source: raw.source !== null && typeof raw.source === 'object' ? scrubDeep(raw.source) : null,
+    }
+    if (typeof raw.toolCallId === 'string' && raw.toolCallId.length > 0) message.toolCallId = raw.toolCallId
+    if (typeof raw.messageId === 'string' && raw.messageId.length > 0) message.messageId = raw.messageId
+    if (raw.isError === true) message.isError = true
+    if (raw.time !== null && raw.time !== undefined && Number.isFinite(Number(raw.time))) message.time = Number(raw.time)
+    messages.push(message)
+  }
+  const seqs = normalizeShadowedSeqs(c.shadowedSeqs)
+  return {
+    summary,
+    summarySeq: toIntOrNull(c.summarySeq) ?? 0,
+    summaryModel: firstNonEmpty(c.summaryModel, 'unknown'),
+    provider: firstNonEmpty(c.provider, ''),
+    summaryTime: toIntOrNull(c.summaryTime),
+    endSeq: toIntOrNull(c.endSeq),
+    shadowedSeqs: seqs.length > 0 ? seqs : normalizeShadowedSeqs(messages.map((message) => message.seq)),
+    shadowedRange: c.shadowedRange !== null && c.shadowedRange !== undefined && typeof c.shadowedRange === 'object' ? { ...c.shadowedRange } : null,
+    shadowedMessages: messages,
+    notes: (Array.isArray(inputs.notes) ? inputs.notes : [])
+      .map((note) => scrubText(typeof note === 'string' ? note : (note?.text ?? note?.content ?? note?.note ?? '')).trim())
+      .filter((note) => note.length > 0),
+  }
+}
+
+async function loadSessionEventsForRetry(sessionId, opts) {
+  try {
+    if (typeof opts.loadSessionEvents === 'function') {
+      const loaded = eventsFromSnapshot(await opts.loadSessionEvents(sessionId))
+      if (loaded.length > 0) return loaded
+    }
+    const query = opts.sessionQuery
+    if (query !== null && query !== undefined && typeof query === 'object' && typeof query.readSession === 'function') {
+      const loaded = eventsFromSnapshot(await query.readSession(sessionId))
+      if (loaded.length > 0) return loaded
+    }
+    const persistence = opts.sessionPersistence
+    if (persistence !== null && persistence !== undefined && typeof persistence === 'object' && typeof persistence.open === 'function') {
+      let handle = null
+      try {
+        handle = await persistence.open(sessionId, 'read')
+        let result = handle
+        if (handle !== null && handle !== undefined && typeof handle.read === 'function') result = await handle.read()
+        const loaded = eventsFromSnapshot(result)
+        if (loaded.length > 0) return loaded
+      } finally {
+        if (handle !== null && handle !== undefined) {
+          try {
+            if (typeof handle.close === 'function') await handle.close()
+            else if (typeof handle[Symbol.asyncDispose] === 'function') await handle[Symbol.asyncDispose]()
+          } catch { /* ignore */ }
+        }
+      }
+    }
+  } catch { /* session log fallback is best effort */ }
+  return null
+}
+
+function baseCompactionFromPayload({ sessionId, compactionId, payload, stored }) {
+  const source = stored !== null && stored !== undefined && typeof stored === 'object' ? stored : {}
+  const body = payload !== null && payload !== undefined && typeof payload === 'object' ? payload : {}
+  return {
+    compactionId,
+    sessionId,
+    summary: typeof source.summary === 'string' ? source.summary : captureSummaryText(source),
+    summarySeq: toIntOrNull(source.summarySeq) ?? toIntOrNull(body.summarySeq) ?? 0,
+    shadowedSeqs: normalizeShadowedSeqs(source.shadowedSeqs ?? body.shadowedSeqs ?? []),
+    shadowedRange: normalizeShadowedRange(source.shadowedRange ?? body.shadowedRange),
+    summaryModel: firstNonEmpty(source.summaryModel, body.summaryModel, 'unknown'),
+    provider: firstNonEmpty(source.provider, body.provider, ''),
+    summaryTime: toIntOrNull(source.summaryTime),
+    endSeq: toIntOrNull(source.endSeq),
+    endedOk: true,
+  }
+}
+
+/**
+ * Resolve extraction inputs for a pending capture, in priority order:
+ *   1. explicit caller overrides (`compaction`/`summary` + `shadowedMessages` + `notes`);
+ *   2. scrubbed `retryInputs` persisted on the capture job at failure time;
+ *   3. the session's own log via `sessionQuery.readSession` /
+ *      `sessionPersistence.open(id,'read')` / `loadSessionEvents(sessionId)`.
+ * Old legacy pending jobs without stored inputs and without an available
+ * session log are reported `retryable:false, reason:'missing-retry-inputs'`.
+ */
+async function resolveRetryInputs({ sessionId, compactionId, job, opts }) {
+  const payload = job !== null && job !== undefined && typeof job.payload === 'object' && job.payload !== null ? job.payload : {}
+  const explicit = opts.compaction !== null && opts.compaction !== undefined && typeof opts.compaction === 'object' ? opts.compaction : null
+  if (explicit !== null) {
+    const explicitId = explicit.compactionId !== undefined && explicit.compactionId !== null ? String(explicit.compactionId) : compactionId
+    const explicitSession = typeof explicit.sessionId === 'string' && explicit.sessionId.length > 0 ? explicit.sessionId : sessionId
+    const summaryRaw = typeof explicit.summary === 'string' ? explicit.summary : captureSummaryText(explicit)
+    if (explicitId === compactionId && explicitSession === sessionId && summaryRaw.length > 0) {
+      return {
+        source: 'explicit',
+        inputs: {
+          compaction: {
+            compactionId,
+            sessionId,
+            summary: summaryRaw,
+            summarySeq: toIntOrNull(explicit.summarySeq) ?? toIntOrNull(payload.summarySeq) ?? 0,
+            shadowedSeqs: normalizeShadowedSeqs(explicit.shadowedSeqs ?? payload.shadowedSeqs ?? []),
+            shadowedRange: normalizeShadowedRange(explicit.shadowedRange ?? payload.shadowedRange),
+            summaryModel: firstNonEmpty(explicit.summaryModel, payload.summaryModel, 'unknown'),
+            provider: firstNonEmpty(explicit.provider, payload.provider, ''),
+            summaryTime: toIntOrNull(explicit.summaryTime),
+            endSeq: toIntOrNull(explicit.endSeq),
+            endedOk: true,
+          },
+          shadowedMessages: Array.isArray(opts.shadowedMessages) ? opts.shadowedMessages : (Array.isArray(explicit.shadowedMessages) ? explicit.shadowedMessages : []),
+          notes: Array.isArray(opts.notes) ? opts.notes : [],
+        },
+      }
+    }
+  }
+  const stored = extractStoredRetryInputs(job)
+  if (stored !== null) {
+    const rawMessages = Array.isArray(stored.shadowedMessages) ? stored.shadowedMessages : []
+    const compaction = baseCompactionFromPayload({ sessionId, compactionId, payload, stored })
+    if (compaction.shadowedSeqs.length === 0 && rawMessages.length > 0) {
+      compaction.shadowedSeqs = normalizeShadowedSeqs(rawMessages.map((message) => message?.seq))
+    }
+    return {
+      source: 'job-payload',
+      inputs: {
+        compaction,
+        shadowedMessages: rawMessages,
+        notes: Array.isArray(stored.notes) ? stored.notes : (Array.isArray(payload.notes) ? payload.notes : []),
+      },
+    }
+  }
+  // Optional shorthand: `{summary, shadowedMessages, notes}` without a full compaction object.
+  if (typeof opts.summary === 'string' || Array.isArray(opts.shadowedMessages)) {
+    const summaryRaw = typeof opts.summary === 'string' ? opts.summary : ''
+    if (summaryRaw.length > 0) {
+      return {
+        source: 'explicit',
+        inputs: {
+          compaction: {
+            compactionId,
+            sessionId,
+            summary: summaryRaw,
+            summarySeq: toIntOrNull(opts.summarySeq) ?? toIntOrNull(payload.summarySeq) ?? 0,
+            shadowedSeqs: normalizeShadowedSeqs(opts.shadowedSeqs ?? payload.shadowedSeqs ?? []),
+            shadowedRange: normalizeShadowedRange(opts.shadowedRange ?? payload.shadowedRange),
+            summaryModel: firstNonEmpty(opts.summaryModel, payload.summaryModel, 'unknown'),
+            provider: firstNonEmpty(opts.provider, payload.provider, ''),
+            summaryTime: toIntOrNull(opts.summaryTime),
+            endSeq: toIntOrNull(opts.endSeq),
+            endedOk: true,
+          },
+          shadowedMessages: Array.isArray(opts.shadowedMessages) ? opts.shadowedMessages : [],
+          notes: Array.isArray(opts.notes) ? opts.notes : [],
+        },
+      }
+    }
+  }
+  const events = await loadSessionEventsForRetry(sessionId, opts)
+  if (events !== null) {
+    const extracted = extractCompactionEvents(compactionId, events)
+    if (extracted !== null && extracted.endedOk === true) {
+      const shadowedMessages = splitShadowedMessages(sessionId, events, extracted.shadowedSeqs ?? [])
+      return {
+        source: 'session-log',
+        inputs: {
+          compaction: { ...extracted, sessionId },
+          shadowedMessages,
+          notes: Array.isArray(opts.notes) ? opts.notes : [],
+        },
+      }
+    }
+  }
+  return { source: null, inputs: null, reason: 'missing-retry-inputs' }
+}
+
+function publicRetryTarget(target) {
+  return {
+    jobId: target.jobId,
+    sessionId: target.sessionId,
+    compactionId: target.compactionId,
+    jobStatus: target.jobStatus,
+    attempts: target.attempts,
+    maxAttempts: target.maxAttempts,
+    oldDetailId: target.oldDetailId ?? null,
+    oldDetailKind: target.oldDetail?.kind ?? null,
+    oldEvidenceGrade: target.oldDetail?.evidenceGrade ?? null,
+    mode: target.mode,
+    retryable: target.retryable === true,
+    reason: target.reason ?? null,
+    inputSource: target.inputSource ?? null,
+    shadowedMessageCount: target.inputs?.shadowedMessages?.length ?? 0,
+    estimatedInputTokens: target.estimatedInputTokens ?? null,
+    nextRunAt: Number(target.job?.payload?.nextRunAt) || null,
+  }
+}
+
+function updateCaptureJobState(coord, { job, jobId, sessionId, compactionId, status, attempts, error, payload, nowMs, baseRevision = null }) {
+  if (coord === null || coord === undefined || typeof coord.updateJob !== 'function') return null
+  const existing = typeof coord.getJob === 'function' ? coord.getJob(jobId) : null
+  const mergedPayload = payload !== null && payload !== undefined
+    ? payload
+    : { ...(existing?.payload ?? job?.payload ?? {}), kind: CAPTURE_JOB_KIND, sessionId, compactionId }
+  if (existing === null || existing === undefined) {
+    if (typeof coord.insertJob === 'function') {
+      try {
+        coord.insertJob({
+          id: jobId,
+          kind: CAPTURE_JOB_KIND,
+          stage: 'capture-extract',
+          status,
+          baseRevision,
+          payload: mergedPayload,
+          maxAttempts: Number(job?.maxAttempts) > 0 ? Number(job.maxAttempts) : CAPTURE_JOB_MAX_ATTEMPTS,
+          now: nowMs,
+        })
+      } catch { return null }
+    }
+  }
+  try {
+    return coord.updateJob(jobId, {
+      status,
+      stage: 'capture-extract',
+      baseRevision,
+      attempts,
+      payload: mergedPayload,
+      error: error ?? null,
+      workerId: null,
+      leaseUntil: null,
+      updatedAt: nowMs,
+    })
+  } catch {
+    return null
+  }
+}
+
+function countPendingCaptureJobs(coord) {
+  if (coord === null || coord === undefined || typeof coord.listJobs !== 'function') return 0
+  try {
+    return coord.listJobs({ kind: CAPTURE_JOB_KIND, limit: 100000 })
+      .filter((job) => PENDING_JOB_STATUSES.includes(job.status)).length
+  } catch {
+    return 0
+  }
+}
+
+async function buildRetryTargets({ repo, coord, opts, cfg, nowMs, lifecycle, store, jobs, ledgerRows }) {
+  const detailsById = new Map((Array.isArray(store.details) ? store.details : []).map((detail) => [detail.id, detail]))
+  const targets = []
+  const seen = new Set()
+
+  const pushTarget = async (job, ledgerRowHint, hint = null) => {
+    const payload = job !== null && job !== undefined && typeof job.payload === 'object' && job.payload !== null ? job.payload : {}
+    const storedHint = extractStoredRetryInputs(job) ?? {}
+    const rawSessionId = hint?.sessionId ?? payload.sessionId ?? storedHint.sessionId
+    const rawCompactionId = hint?.compactionId ?? payload.compactionId ?? storedHint.compactionId
+    const sessionId = rawSessionId === undefined || rawSessionId === null ? null : String(rawSessionId)
+    const compactionId = rawCompactionId === undefined || rawCompactionId === null ? null : String(rawCompactionId)
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof compactionId !== 'string' || compactionId.length === 0) return
+    const key = `${sessionId}\u0000${compactionId}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const ledgerRow = ledgerRowHint !== undefined
+      ? ledgerRowHint
+      : (typeof coord.getCompaction === 'function' ? coord.getCompaction(sessionId, compactionId) : null)
+    const oldDetailId = ledgerRow?.detailId ?? payload.detailIds?.[0] ?? payload.previousDetailIds?.[0] ?? null
+    const oldDetail = oldDetailId !== null && oldDetailId !== undefined ? (detailsById.get(oldDetailId) ?? null) : null
+    const jobId = job?.id ?? jobIdFor(sessionId, compactionId)
+    const attempts = Number(job?.attempts ?? 0) || 0
+    const maxAttempts = Number(job?.maxAttempts) > 0 ? Math.floor(Number(job.maxAttempts)) : CAPTURE_JOB_MAX_ATTEMPTS
+    const target = {
+      job: job ?? null,
+      jobId,
+      sessionId,
+      compactionId,
+      jobStatus: job?.status ?? 'missing',
+      attempts,
+      maxAttempts,
+      ledgerRow,
+      oldDetailId: oldDetailId ?? null,
+      oldDetail,
+      mode: ledgerRow === null ? 'claim' : 'backfill',
+      retryable: false,
+      reason: null,
+      inputs: null,
+      inputSource: null,
+      estimatedInputTokens: null,
+    }
+    const finish = () => targets.push(target)
+
+    if (ledgerRow !== null && ledgerRow !== undefined && ledgerRow.detailId !== null && ledgerRow.detailId !== undefined) {
+      if (oldDetail === null) { target.reason = 'checkpoint-missing'; return finish() }
+      if (oldDetail.evidenceGrade !== 'checkpoint') { target.reason = 'already-primary'; return finish() }
+    }
+    // Never resurrect a forgotten / suppressed / tombstoned checkpoint.
+    if (oldDetail !== null) {
+      let suppressed = oldDetail.tombstoned === true || oldDetail.status === 'archived'
+      if (!suppressed && lifecycle !== null && lifecycle !== undefined && typeof lifecycle.isSuppressed === 'function') {
+        try { suppressed = lifecycle.isSuppressed(store, oldDetail) === true } catch { /* fall through */ }
+      }
+      if (!suppressed) suppressed = textHashSuppressed(store.suppressions, oldDetail.content)
+      if (!suppressed && lifecycle !== null && lifecycle !== undefined && typeof lifecycle.hiddenRecordIds === 'function') {
+        try { suppressed = lifecycle.hiddenRecordIds(store).has(oldDetail.id) === true } catch { /* ignore */ }
+      }
+      if (suppressed) { target.reason = 'suppressed'; return finish() }
+    }
+    if (attempts >= maxAttempts) { target.reason = 'max-attempts'; return finish() }
+    const respectBackoff = opts.respectBackoff === true || opts.auto === true
+    const nextRunAt = Number(job?.payload?.nextRunAt)
+    if (respectBackoff && Number.isFinite(nextRunAt) && nextRunAt > nowMs) { target.reason = 'backoff'; return finish() }
+
+    const resolved = await resolveRetryInputs({ sessionId, compactionId, job, opts })
+    if (resolved === null || resolved.inputs === null || resolved.inputs === undefined) {
+      target.reason = resolved?.reason ?? 'missing-retry-inputs'
+      return finish()
+    }
+    const summaryRaw = typeof resolved.inputs.compaction?.summary === 'string' ? resolved.inputs.compaction.summary : ''
+    const summaryText = stripPrivateSpans(summaryRaw).text
+    if (summaryText.trim().length === 0) { target.reason = 'missing-summary'; return finish() }
+    resolved.inputs.compaction.summary = summaryText
+    const shadowedMessages = Array.isArray(resolved.inputs.shadowedMessages) ? resolved.inputs.shadowedMessages : []
+    if (shadowedMessages.length === 0) { target.reason = 'missing-shadowed-messages'; return finish() }
+    if (summaryIsSuppressed(store, lifecycle, {
+      sessionId,
+      summaryText,
+      shadowedSeqs: resolved.inputs.compaction.shadowedSeqs ?? [],
+    })) {
+      target.reason = 'summary-suppressed'
+      return finish()
+    }
+    try {
+      const prompt = buildCapturePrompt({
+        sessionId,
+        compaction: resolved.inputs.compaction,
+        shadowedMessages,
+        notes: Array.isArray(resolved.inputs.notes) ? resolved.inputs.notes : [],
+        config: cfg,
+      })
+      const promptText = `${prompt?.system ?? ''}\n${prompt?.messages?.[0]?.content?.[0]?.text ?? ''}`
+      target.estimatedInputTokens = estimateTokensCjkAware(promptText)
+    } catch { target.estimatedInputTokens = null }
+    target.inputs = resolved.inputs
+    target.inputSource = resolved.source ?? null
+    target.retryable = true
+    target.reason = null
+    return finish()
+  }
+
+  for (const job of jobs) {
+    if (!RETRYABLE_JOB_STATUSES.includes(job.status)) continue
+    await pushTarget(job, undefined)
+  }
+  // Ledger rows whose detail is a checkpoint but whose pending job row is
+  // missing (legacy captures / manual cleanups) are still operator-backfillable.
+  for (const row of ledgerRows) {
+    if (row.detailId === null || row.detailId === undefined) continue
+    const key = `${row.sessionId}\u0000${row.compactionId}`
+    if (seen.has(key)) continue
+    const detail = detailsById.get(row.detailId)
+    if (detail === undefined || detail.evidenceGrade !== 'checkpoint') continue
+    const job = typeof coord.getJob === 'function' ? coord.getJob(jobIdFor(row.sessionId, row.compactionId)) : null
+    if (job !== null && job !== undefined && !RETRYABLE_JOB_STATUSES.includes(job.status)) continue
+    await pushTarget(job, row, { sessionId: row.sessionId, compactionId: row.compactionId })
+  }
+  return targets
+}
+
+/**
+ * C2 operator backfill/retry for `capture_pending` jobs (and ledger rows whose
+ * detail is a checkpoint).
+ *
+ * Default is a DRY RUN: nothing is written and the pending list is returned
+ * with `retryable`, `reason`, `estimatedInputTokens` and input provenance.
+ * Pass `confirm:true` to actually retry (optionally with `ids`, `limit`,
+ * `budget:{maxCalls,maxTokens}`, explicit `compaction`/`summary` +
+ * `shadowedMessages` + `notes` overrides, or `sessionQuery` /
+ * `sessionPersistence` to recover inputs from session logs).
+ *
+ * On success the new primary L1 is APPENDED in a new revision (the old
+ * checkpoint L1 is immutable and retained), linked via `corrects:[oldDetailId]`
+ * and `source.replacesDetailId`, while the same commit moves ledger.detailId
+ * with a CAS (concurrent retries: one wins, the other returns duplicate). On
+ * failure no new revision is written: attempts/error/nextRunAt are recorded and
+ * the job becomes `retry_pending` (or `failed` once maxAttempts is reached);
+ * budget pauses leave attempts untouched and the job pending.
+ *
+ * @returns {Promise<object>} dry-run list or confirmed batch summary
+ */
+export async function retryPendingCaptures(input = {}) {
+  const opts = input !== null && typeof input === 'object' ? input : {}
+  const nowMs = toMillis(opts.now)
+  const dryRun = opts.confirm !== true || opts.dryRun === true
+  try {
+    const repo = opts.repo ?? null
+    if (repo === null || typeof repo !== 'object' || typeof repo.readCurrent !== 'function' || repo.coordination === null || repo.coordination === undefined) {
+      return { ok: false, dryRun, confirmed: false, error: 'retryPendingCaptures requires a repository', pending: [], targets: [], results: [] }
+    }
+    const coord = repo.coordination
+    const cfg = ensureConfig(opts.config ?? repo.config ?? {})
+    const lifecycle = await loadLifecycle()
+    const current = await repo.readCurrent()
+    const store = current.store ?? {}
+    const jobs = typeof coord.listJobs === 'function' ? coord.listJobs({ kind: CAPTURE_JOB_KIND, limit: 100000 }) : []
+    const ledgerRows = typeof coord.listAllCompactions === 'function' ? coord.listAllCompactions() : []
+    let targets = await buildRetryTargets({ repo, coord, opts, cfg, nowMs, lifecycle, store, jobs, ledgerRows })
+
+    const rawIds = opts.ids !== undefined && opts.ids !== null ? (Array.isArray(opts.ids) ? opts.ids : [opts.ids]) : null
+    if (rawIds !== null && rawIds.length > 0) {
+      const idSet = new Set(rawIds.map(String))
+      targets = targets.filter((target) => idSet.has(target.jobId)
+        || (target.oldDetailId !== null && target.oldDetailId !== undefined && idSet.has(target.oldDetailId))
+        || idSet.has(target.compactionId)
+        || idSet.has(`${target.sessionId}:${target.compactionId}`)
+        || idSet.has(`${target.sessionId}/${target.compactionId}`)
+        || idSet.has(`${target.sessionId}\u0000${target.compactionId}`))
+    }
+    const limitNumber = Number(opts.limit ?? opts.maxSessions)
+    const limit = Number.isFinite(limitNumber) && limitNumber > 0 ? Math.floor(limitNumber) : Infinity
+    if (Number.isFinite(limit)) targets = targets.slice(0, limit)
+
+    const budget = normalizeRetryBudget(opts.budget)
+    const retryableTargets = targets.filter((target) => target.retryable === true)
+    const totalEstimated = retryableTargets.reduce((sum, target) => sum + (Number(target.estimatedInputTokens) || 0), 0)
+    const pendingPublic = targets.map(publicRetryTarget)
+    const remainingNow = countPendingCaptureJobs(coord)
+
+    if (dryRun) {
+      return {
+        ok: true,
+        dryRun: true,
+        confirm: false,
+        confirmed: false,
+        total: targets.length,
+        retryableCount: retryableTargets.length,
+        wouldRetry: retryableTargets.length,
+        estimatedInputTokens: totalEstimated,
+        estimatedTokens: totalEstimated,
+        pending: pendingPublic,
+        targets: pendingPublic,
+        items: pendingPublic,
+        jobs: pendingPublic,
+        remaining: remainingNow,
+        budget: { maxCalls: budget.maxCalls, maxTokens: budget.maxTokens },
+      }
+    }
+
+    let captured = 0
+    let failed = 0
+    let skipped = 0
+    let duplicate = 0
+    let budgetPaused = 0
+    let detailsAppended = 0
+    let callsUsed = 0
+    let tokensUsed = 0
+    let budgetStop = null
+    const results = []
+
+    for (const target of targets) {
+      const summary = publicRetryTarget(target)
+      if (!target.retryable) {
+        skipped += 1
+        results.push({ ...summary, status: 'skipped', reason: target.reason ?? 'not-retryable' })
+        continue
+      }
+      if (budgetStop === null) {
+        if (callsUsed >= budget.maxCalls) budgetStop = 'budget-calls'
+        else if (tokensUsed + (Number(target.estimatedInputTokens) || 0) > budget.maxTokens) budgetStop = 'budget-tokens'
+      }
+      if (budgetStop !== null) {
+        skipped += 1
+        results.push({ ...summary, status: 'skipped', reason: budgetStop, attempts: target.attempts })
+        continue
+      }
+      let freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : null
+      if (freshJob !== null && freshJob !== undefined && freshJob.status === 'captured') {
+        skipped += 1
+        results.push({ ...summary, status: 'skipped', reason: 'already-captured' })
+        continue
+      }
+      const freshLedger = typeof coord.getCompaction === 'function' ? coord.getCompaction(target.sessionId, target.compactionId) : target.ledgerRow
+      const freshDetailId = freshLedger?.detailId ?? null
+      const expectedDetailId = target.mode === 'backfill' ? (target.oldDetailId ?? null) : null
+      if (target.mode === 'backfill' && freshLedger !== null && freshLedger !== undefined && freshDetailId !== expectedDetailId) {
+        duplicate += 1
+        skipped += 1
+        results.push({ ...summary, status: 'duplicate', reason: 'ledger-changed' })
+        continue
+      }
+      const prevAttempts = Number(freshJob?.attempts ?? target.attempts ?? 0) || 0
+      const maxAttempts = Number(freshJob?.maxAttempts) > 0 ? Math.floor(Number(freshJob.maxAttempts)) : target.maxAttempts
+      if (prevAttempts >= maxAttempts) {
+        skipped += 1
+        results.push({ ...summary, status: 'skipped', reason: 'max-attempts', attempts: prevAttempts, maxAttempts })
+        continue
+      }
+      const attempt = prevAttempts + 1
+      callsUsed += 1
+      tokensUsed += Number(target.estimatedInputTokens) || 0
+      let result = null
+      try {
+        result = await captureCompaction({
+          repo,
+          config: cfg,
+          client: opts.client ?? null,
+          compaction: target.inputs.compaction,
+          shadowedMessages: target.inputs.shadowedMessages,
+          notes: Array.isArray(target.inputs.notes) ? target.inputs.notes : [],
+          now: nowMs,
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(target.mode === 'backfill' ? { backfill: { expectedDetailId, jobId: target.jobId, attempt } } : {}),
+        })
+      } catch (error) {
+        result = { ok: false, status: 'error', detailIds: [], error: shortError(error), revision: null }
+      }
+      const resultStatus = result?.status ?? 'error'
+
+      if (resultStatus === 'captured') {
+        const detailIds = Array.isArray(result.detailIds) ? result.detailIds : []
+        detailsAppended += detailIds.length
+        freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : freshJob
+        const existingPayload = freshJob?.payload ?? target.job?.payload ?? {}
+        const nextPayload = {
+          ...existingPayload,
+          kind: CAPTURE_JOB_KIND,
+          sessionId: target.sessionId,
+          compactionId: target.compactionId,
+          detailIds,
+          fallback: false,
+          backfill: target.mode === 'backfill',
+          previousDetailIds: target.oldDetailId ? [target.oldDetailId] : (existingPayload.previousDetailIds ?? []),
+          nextRunAt: null,
+        }
+        if (target.inputSource !== 'job-payload' && !nextPayload.retryInputs) {
+          const storedInputs = storeRetryInputs(target.inputs)
+          if (storedInputs !== null) nextPayload.retryInputs = storedInputs
+        }
+        updateCaptureJobState(coord, {
+          job: target.job,
+          jobId: target.jobId,
+          sessionId: target.sessionId,
+          compactionId: target.compactionId,
+          status: 'captured',
+          attempts: attempt,
+          error: null,
+          payload: nextPayload,
+          nowMs,
+          baseRevision: result.revision ?? null,
+        })
+        captured += 1
+        results.push({
+          ...summary,
+          status: 'captured',
+          attempts: attempt,
+          detailIds,
+          revision: result.revision ?? null,
+          mode: target.mode,
+        })
+        continue
+      }
+
+      if (resultStatus === 'duplicate' || result?.alreadyBackfilled === true) {
+        duplicate += 1
+        skipped += 1
+        freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : freshJob
+        const ledgerNow = typeof coord.getCompaction === 'function' ? coord.getCompaction(target.sessionId, target.compactionId) : null
+        if (freshJob !== null && freshJob !== undefined && freshJob.status !== 'captured' && ledgerNow !== null && ledgerNow.detailId !== null && (ledgerNow.detailId ?? null) !== expectedDetailId) {
+          try {
+            coord.updateJob(target.jobId, { status: 'captured', error: null, updatedAt: nowMs, workerId: null, leaseUntil: null })
+          } catch { /* ignore */ }
+        }
+        results.push({ ...summary, status: 'duplicate', attempts: prevAttempts, reason: 'already-captured-concurrently' })
+        continue
+      }
+
+      const fullError = result?.error ?? result?.fallbackReason ?? resultStatus
+      const errorText = scrubText(fullError).slice(0, 500)
+      const errorPayloadPatch = {
+        lastError: errorText,
+        lastAttemptAt: nowMs,
+        lastResult: resultStatus,
+        ...(result?.fallbackReason !== undefined && result?.fallbackReason !== null ? { lastFallbackReason: result.fallbackReason } : {}),
+      }
+
+      if (result?.pausedBudget === true || result?.fallbackReason === 'budget') {
+        budgetPaused += 1
+        freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : freshJob
+        const existingPayload = freshJob?.payload ?? target.job?.payload ?? {}
+        const nextPayload = {
+          ...existingPayload,
+          kind: CAPTURE_JOB_KIND,
+          sessionId: target.sessionId,
+          compactionId: target.compactionId,
+          ...errorPayloadPatch,
+          paused_budget: true,
+          budgetReason: result?.budgetReason ?? null,
+          ...(result?.budget !== undefined && result?.budget !== null ? { budget: result.budget } : {}),
+        }
+        if (!nextPayload.retryInputs && target.inputSource !== 'job-payload') {
+          const storedInputs = storeRetryInputs(target.inputs)
+          if (storedInputs !== null) nextPayload.retryInputs = storedInputs
+        }
+        updateCaptureJobState(coord, {
+          job: target.job,
+          jobId: target.jobId,
+          sessionId: target.sessionId,
+          compactionId: target.compactionId,
+          status: 'retry_pending',
+          attempts: prevAttempts,
+          error: errorText,
+          payload: nextPayload,
+          nowMs,
+          baseRevision: null,
+        })
+        results.push({
+          ...summary,
+          status: 'pending',
+          attempts: prevAttempts,
+          maxAttempts,
+          reason: 'budget',
+          error: errorText,
+          pausedBudget: true,
+        })
+        continue
+      }
+
+      const newAttempts = attempt
+      const nextStatus = newAttempts >= maxAttempts ? 'failed' : 'retry_pending'
+      const nextRunAt = nowMs + captureRetryBackoffMs(newAttempts)
+      freshJob = typeof coord.getJob === 'function' ? coord.getJob(target.jobId) : freshJob
+      const existingPayload = freshJob?.payload ?? target.job?.payload ?? {}
+      const nextPayload = {
+        ...existingPayload,
+        kind: CAPTURE_JOB_KIND,
+        sessionId: target.sessionId,
+        compactionId: target.compactionId,
+        ...errorPayloadPatch,
+        nextRunAt,
+        backfill: target.mode === 'backfill' ? true : existingPayload.backfill,
+        previousDetailIds: target.oldDetailId ? [target.oldDetailId] : (existingPayload.previousDetailIds ?? []),
+      }
+      if (!nextPayload.retryInputs && target.inputSource !== 'job-payload') {
+        const storedInputs = storeRetryInputs(target.inputs)
+        if (storedInputs !== null) nextPayload.retryInputs = storedInputs
+      }
+      updateCaptureJobState(coord, {
+        job: target.job,
+        jobId: target.jobId,
+        sessionId: target.sessionId,
+        compactionId: target.compactionId,
+        status: nextStatus,
+        attempts: newAttempts,
+        error: errorText,
+        payload: nextPayload,
+        nowMs,
+        baseRevision: null,
+      })
+      failed += 1
+      results.push({
+        ...summary,
+        status: nextStatus === 'failed' ? 'failed' : 'pending',
+        attempts: newAttempts,
+        maxAttempts,
+        nextRunAt,
+        reason: result?.fallbackReason ?? resultStatus,
+        error: errorText,
+      })
+    }
+
+    return {
+      ok: true,
+      dryRun: false,
+      confirm: true,
+      confirmed: true,
+      total: targets.length,
+      processed: results.length,
+      captured,
+      detailsAppended,
+      failed,
+      skipped,
+      duplicate,
+      budgetPaused,
+      remaining: countPendingCaptureJobs(coord),
+      budget: {
+        maxCalls: budget.maxCalls,
+        maxTokens: budget.maxTokens,
+        callsUsed,
+        estimatedTokensUsed: tokensUsed,
+        exhausted: budgetStop !== null,
+        reason: budgetStop,
+      },
+      results,
+    }
+  } catch (error) {
+    return { ok: false, dryRun, confirmed: opts.confirm === true, error: shortError(error), pending: [], targets: [], results: [] }
+  }
+}
 
 function eventsFromSnapshot(snapshot) {
   if (Array.isArray(snapshot)) return snapshot
@@ -1864,6 +2818,10 @@ function sessionIdsFromListing(records) {
   }
   return out
 }
+
+// ===========================================================================
+// 8. catchUpCompactions
+// ===========================================================================
 
 /**
  * Catch up on successful compactions that are not yet in the (sessionId,
@@ -1916,9 +2874,64 @@ export async function catchUpCompactions(input = {}) {
       return { recovered: 0, scanned: 0, unavailable: true, errors: [], details: [] }
     }
 
-    const maxSessions = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0 ? Math.floor(Number(opts.limit)) : 100
+    // C3: no implicit 100-session cap. `maxSessions` (or legacy `limit`) is an
+    // explicit page size; when omitted every listed session is scanned (still
+    // cheaply skipping sessions without a compaction/end via listEvents).
+    // Repeated full scans are idempotent because the compaction ledger is the
+    // authority. With an explicit page size a persistent pass cursor (scanned
+    // session ids per source, in coordination meta) makes consecutive calls /
+    // restarts continue where they stopped, even when list order is unstable
+    // (sessionPersistence is unordered).
+    const limitInput = opts.maxSessions !== undefined ? opts.maxSessions : opts.limit
+    const maxSessions = Number.isFinite(Number(limitInput)) && Number(limitInput) > 0 ? Math.floor(Number(limitInput)) : Infinity
     const attempted = new Set()
     const onCompaction = typeof opts.onCompaction === 'function' ? opts.onCompaction : null
+    const hasCursor = typeof coord.getCatchUpCursor === 'function' && typeof coord.setCatchUpCursor === 'function'
+
+    const beginPass = (sourceName) => {
+      if (!hasCursor || opts.resetCursor === true) return new Set()
+      const cursor = coord.getCatchUpCursor(sourceName)
+      if (cursor !== null && typeof cursor === 'object' && cursor.complete === false && Array.isArray(cursor.scannedIds)) {
+        return new Set(cursor.scannedIds.filter((id) => typeof id === 'string' && id.length > 0))
+      }
+      return new Set()
+    }
+    const persistPass = (sourceName, ids, scannedSet) => {
+      if (!hasCursor) return
+      const current = new Set(ids)
+      for (const id of [...scannedSet]) {
+        if (!current.has(id)) scannedSet.delete(id)
+      }
+      const complete = ids.length === 0 ? true : ids.every((id) => scannedSet.has(id))
+      try {
+        coord.setCatchUpCursor(sourceName, {
+          version: 1,
+          scannedIds: complete ? [] : [...scannedSet],
+          complete,
+          total: ids.length,
+          updatedAt: nowMs,
+        })
+      } catch { /* cursor persistence is best effort; the ledger stays authoritative */ }
+    }
+    const recordSessionCursor = (sessionId, events, sourceName) => {
+      if (typeof coord.setCaptureCursor !== 'function') return
+      try {
+        const list = eventsFromSnapshot(events)
+        let lastSeq = 0
+        let lastCompactionId = null
+        for (const event of list) {
+          if (event === null || event === undefined || typeof event !== 'object') continue
+          const seq = toIntOrNull(event.seq)
+          if (seq !== null && seq >= lastSeq) lastSeq = seq
+          if (eventTypeOf(event) === 'compaction/end') {
+            const data = eventDataOf(event)
+            const cid = data?.compactionId ?? event.compactionId
+            if (cid !== undefined && cid !== null) lastCompactionId = String(cid)
+          }
+        }
+        coord.setCaptureCursor(sessionId, { lastSeq, lastCompactionId, scannedAt: nowMs, source: sourceName })
+      } catch { /* best effort */ }
+    }
 
     const processFullEvents = async (sessionId, events) => {
       const list = eventsFromSnapshot(events)
@@ -2006,31 +3019,45 @@ export async function catchUpCompactions(input = {}) {
       if (usedQuery) {
         source = 'sessionQuery'
         const ids = sessionIdsFromListing(records)
+        const scannedSet = beginPass('sessionQuery')
+        const idSet = new Set(ids)
+        for (const id of [...scannedSet]) {
+          if (!idSet.has(id)) scannedSet.delete(id)
+        }
         for (const sessionId of ids) {
           if (scanned >= maxSessions) break
+          if (scannedSet.has(sessionId)) continue
           scanned += 1
-          let eventRecords = null
+          scannedSet.add(sessionId)
           try {
-            eventRecords = await query.listEvents(sessionId)
-          } catch (eventsError) {
-            errors.push({ sessionId, stage: 'sessionQuery.listEvents', error: shortError(eventsError) })
-            continue
+            let eventRecords = null
+            try {
+              eventRecords = await query.listEvents(sessionId)
+            } catch (eventsError) {
+              errors.push({ sessionId, stage: 'sessionQuery.listEvents', error: shortError(eventsError) })
+              continue
+            }
+            recordSessionCursor(sessionId, eventRecords, 'sessionQuery')
+            // Lightweight type scan only: read the full log only when a
+            // compaction/end exists (failed ones are filtered after read).
+            const hasCompactionEnd = Array.isArray(eventRecords) && eventRecords.some((record) => record !== null && typeof record === 'object' && record.type === 'compaction/end')
+            if (!hasCompactionEnd) continue
+            let snapshot = null
+            try {
+              snapshot = await query.readSession(sessionId)
+            } catch (readError) {
+              errors.push({ sessionId, stage: 'sessionQuery.readSession', error: shortError(readError) })
+              continue
+            }
+            const events = eventsFromSnapshot(snapshot)
+            if (events.length === 0) continue
+            recordSessionCursor(sessionId, events, 'sessionQuery')
+            await processFullEvents(sessionId, events)
+          } finally {
+            persistPass('sessionQuery', ids, scannedSet)
           }
-          // Lightweight type scan only: read the full log only when a
-          // compaction/end exists (failed ones are filtered after read).
-          const hasCompactionEnd = Array.isArray(eventRecords) && eventRecords.some((record) => record !== null && typeof record === 'object' && record.type === 'compaction/end')
-          if (!hasCompactionEnd) continue
-          let snapshot = null
-          try {
-            snapshot = await query.readSession(sessionId)
-          } catch (readError) {
-            errors.push({ sessionId, stage: 'sessionQuery.readSession', error: shortError(readError) })
-            continue
-          }
-          const events = eventsFromSnapshot(snapshot)
-          if (events.length === 0) continue
-          await processFullEvents(sessionId, events)
         }
+        persistPass('sessionQuery', ids, scannedSet)
       }
     }
 
@@ -2044,9 +3071,16 @@ export async function catchUpCompactions(input = {}) {
       if (Array.isArray(snapshots)) {
         source = 'sessionPersistence'
         const ids = sessionIdsFromListing(snapshots)
+        const scannedSet = beginPass('sessionPersistence')
+        const idSet = new Set(ids)
+        for (const id of [...scannedSet]) {
+          if (!idSet.has(id)) scannedSet.delete(id)
+        }
         for (const sessionId of ids) {
           if (scanned >= maxSessions) break
+          if (scannedSet.has(sessionId)) continue
           scanned += 1
+          scannedSet.add(sessionId)
           let handle = null
           try {
             handle = await persistence.open(sessionId, 'read')
@@ -2057,6 +3091,7 @@ export async function catchUpCompactions(input = {}) {
               readResult = handle
             }
             const events = eventsFromSnapshot(readResult)
+            recordSessionCursor(sessionId, events, 'sessionPersistence')
             if (events.length === 0) continue
             // Persistence listing carries no event types; do not capture from
             // logs without a compaction/end, and never store ordinary chat.
@@ -2072,8 +3107,10 @@ export async function catchUpCompactions(input = {}) {
                 else if (typeof handle[Symbol.asyncDispose] === 'function') await handle[Symbol.asyncDispose]()
               } catch { /* ignore */ }
             }
+            persistPass('sessionPersistence', ids, scannedSet)
           }
         }
+        persistPass('sessionPersistence', ids, scannedSet)
       }
     }
 

@@ -28,7 +28,7 @@ import { runDreamCycle, acceptProposal, rejectProposal, rollbackDream, createMod
 import { setupV3Tools, writeRememberEntry } from './tools.js'
 import { installBridge } from './adapters/bridge.js'
 import { installSessionEventAdapter, registerSessionInjectionContext, startupCatchUp, collectRunningAgents } from './adapters/dsh-events.js'
-import { captureCompaction } from './adapters/compaction-capture.js'
+import { captureCompaction, retryPendingCaptures } from './adapters/compaction-capture.js'
 import { detectExplicitMemoryRequest, detectForgetRequest, issueCaptureIntentToken } from './capture-intent.js'
 import { migrateV2Store, checkV2Dirty, isV2StorePresent } from './store/migration-v2.js'
 import {
@@ -968,6 +968,29 @@ export function createRuntime(ctx, rawConfig = {}) {
     try { await runtime.refreshSnapshot() } catch { /* best effort */ }
     return result
   }
+
+  /**
+   * C2 operator backfill: retry capture_pending / checkpoint-only compactions.
+   * Dry-run by default (returns the list with retryable/reason/estimate); pass
+   * `{confirm:true}` to write. Exposed for a future `/memory backfill-captures`
+   * command or bridge action; it never runs automatically from dream/scheduler.
+   */
+  runtime.backfillCaptures = async (options = {}) => {
+    await runtime.ensureReady()
+    const opts = options !== null && typeof options === 'object' ? options : {}
+    const result = await retryPendingCaptures({
+      ...opts,
+      repo: runtime.repo,
+      config: opts.config ?? config,
+      client: opts.client !== undefined ? opts.client : runtime.getModelClient(),
+      now: opts.now !== undefined ? opts.now : runtime.now(),
+    })
+    if (result.ok === true && result.captured > 0) {
+      try { await runtime.refreshSnapshot() } catch { /* best effort */ }
+    }
+    return result
+  }
+  runtime.retryPendingCaptures = runtime.backfillCaptures
 
   async function initialize() {
     try {
