@@ -107,7 +107,7 @@ export function applyV4(ctx, rawConfig = {}, opts = {}) {
 
   const disposers = []
   const runtime = {
-    version: '4.0.0',
+    version: '4.0.1',
     config,
     coordinator,
     injector,

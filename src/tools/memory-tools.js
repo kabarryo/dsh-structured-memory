@@ -67,7 +67,7 @@ export async function rememberCurated({
   const id = `${topic ? 'top' : 'sec'}_${randomBytes(4).toString('hex')}`
   const commit = await coordinator.commitWrite({
     actor,
-    summary: `Remember (${effectiveScope}${topic ? `/${topic}` : ''}): ${cleaned.text.slice(0, 60)}`,
+    summary: `Remember (${effectiveScope}${topic ? `/${topic}` : ''}) [${id}]: ${cleaned.text.slice(0, 60)}`,
     now,
   }, (tx) => {
     if (topic) {

@@ -108,19 +108,21 @@ function walkFiles(dir, out = []) {
   return out
 }
 
-function matchesTarget(text, { needleLower, normNeedle, id }) {
+function matchesTarget(text, { needleLower, normNeedle, id, payloadNeedles = [] }) {
   if (!text) return false
   if (id && text.includes(id)) return true
   if (needleLower && text.toLowerCase().includes(needleLower)) return true
   if (normNeedle && normalizeForHash(text).includes(normNeedle)) return true
-  return false
+  return payloadNeedles.some((p) => {
+    const np = normalizeForHash(p)
+    return text.toLowerCase().includes(p.toLowerCase()) || (np.length > 0 && normalizeForHash(text).includes(np))
+  })
 }
 
 /** Remove matching sections or lines from a Markdown file while keeping unrelated text intact. */
 function scrubMarkdownForPurge(raw, matcher) {
   const lines = raw.split(/\r?\n/)
   const out = []
-  let skippingSection = false
   let removed = 0
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -134,12 +136,9 @@ function scrubMarkdownForPurge(raw, matcher) {
       if (!isBulletMap && matchesTarget(sectionLines.join('\n'), matcher)) {
         removed += 1
         i = j - 1
-        skippingSection = false
         continue
       }
-      skippingSection = false
     }
-    if (skippingSection) continue
     if (matchesTarget(line, matcher)) {
       removed += 1
       continue
@@ -194,6 +193,13 @@ export async function purgeMemory(coordinator, { query = '', id = '', confirm = 
     let removedCount = 0
     let snapshotsTouched = 0
 
+    const secRow = cleanId && db.prepare('SELECT heading, body FROM sections WHERE id = ?').get(cleanId)
+    const epRow = cleanId && db.prepare('SELECT title, content FROM episodes_idx WHERE id = ?').get(cleanId)
+    const rawPayloads = [secRow?.body || secRow?.heading, epRow?.content || epRow?.title]
+      .map((s) => String(s ?? '').trim()).filter((s) => normalizeForHash(s).length > 0)
+    const payloadNeedles = [...new Set(rawPayloads.flatMap((s) => (s.length > 60 ? [s, s.slice(0, 60)] : [s])))]
+    const historyMatcher = { ...matcher, payloadNeedles }
+
     // 1. Rewrite all curated Markdown files under global/ and projects/
     for (const sub of ['global', 'projects']) {
       for (const file of walkFiles(join(root, sub))) {
@@ -229,9 +235,7 @@ export async function purgeMemory(coordinator, { query = '', id = '', confirm = 
       for (const entry of readdirSync(snapRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue
         const snapDir = join(snapRoot, entry.name)
-        const files = walkFiles(snapDir)
-        const hit = files.some((f) => matchesTarget(readFileSync(f, 'utf8'), matcher))
-        if (hit) {
+        if (walkFiles(snapDir).some((f) => matchesTarget(readFileSync(f, 'utf8'), historyMatcher))) {
           rmSync(snapDir, { recursive: true, force: true })
           snapshotsTouched += 1
         }
@@ -245,9 +249,8 @@ export async function purgeMemory(coordinator, { query = '', id = '', confirm = 
       coordinator._rebuildAllIndexesLocked()
       // Remove matching conflict / suggestion / dream summary rows
       for (const table of ['conflicts', 'suggestions', 'dream_runs']) {
-        const rows = db.prepare(`SELECT * FROM ${table}`).all()
-        for (const row of rows) {
-          if (matchesTarget(JSON.stringify(row), matcher)) {
+        for (const row of db.prepare(`SELECT * FROM ${table}`).all()) {
+          if (matchesTarget(JSON.stringify(row), historyMatcher)) {
             db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(row.id)
             removedCount += 1
           }
@@ -255,9 +258,8 @@ export async function purgeMemory(coordinator, { query = '', id = '', confirm = 
       }
       nextRev = coordinator._bumpMetaIntLocked('current_revision')
       nextEpoch = coordinator._bumpMetaIntLocked('privacy_epoch')
-      if (cleanQuery) {
-        addSuppression(db, { text: cleanQuery, scope: 'all', rev: nextRev })
-      }
+      const supText = cleanQuery || rawPayloads[0] || ''
+      if (supText) addSuppression(db, { text: supText, scope: 'all', rev: nextRev })
     })
 
     // 5. Compact SQLite file & truncate WAL so raw bytes are physically zeroed/reclaimed
@@ -265,9 +267,8 @@ export async function purgeMemory(coordinator, { query = '', id = '', confirm = 
     db.exec('VACUUM;')
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
 
-    const residue = cleanQuery ? scanRawResidue(root, cleanQuery) : []
-    const idResidue = cleanId ? scanRawResidue(root, cleanId) : []
-    const allResidue = [...new Set([...residue, ...idResidue])]
+    const scanNeedles = [...new Set([cleanQuery, cleanId, ...payloadNeedles].filter(Boolean))]
+    const allResidue = [...new Set(scanNeedles.flatMap((n) => scanRawResidue(root, n)))]
 
     return {
       ok: allResidue.length === 0,

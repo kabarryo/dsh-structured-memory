@@ -41,10 +41,12 @@
 npm test                                    # 运行全量测试（含 legacy v2 兼容 + v4 核心套件）
 npm run audit:wiring                        # 静态接线闭环与 §8 行数红线审计
 node scripts/eval-v4.mjs --fake-model       # 离线确定性 Dream 评测门控
+npm run eval:efficacy                       # 离线多会话有效性评测（7 场景 / 67 门禁，0 网络）
 ```
 
 更多文档：
 - 使用说明与最佳实践（含图文）：[USER_GUIDE.md](docs/v4/USER_GUIDE.md)
+- 有效性与效果评测方案：[EVALUATION.md](docs/v4/EVALUATION.md)
 - 架构设计与开发计划：[2026-12-15-v4-markdown-memory.md](docs/plans/2026-12-15-v4-markdown-memory.md)
 - DSH 0.3.0-rc.2 宿主探针报告：[M0-host-probe.md](docs/v4/M0-host-probe.md)
 - M2 真实模型评测基线：[eval-baseline.md](docs/v4/eval-baseline.md)

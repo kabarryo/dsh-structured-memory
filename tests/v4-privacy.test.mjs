@@ -248,3 +248,87 @@ test('v4 purgeMemory leaves 0 raw-byte residue across Markdown, episodes, snapsh
     dispose()
   }
 })
+
+test('v4 purgeMemory by ID also erases the record text copied into snapshot manifest summaries', async () => {
+  const { coord, dispose } = makeTempV4()
+  try {
+    const secret = 'ID_PURGE_SUMMARY_SECRET_7741'
+    await coord.commitWrite({ actor: 'user', summary: `Remember (project): ${secret}` }, (tx) => {
+      tx.writeFile('global/MEMORY.md', [
+        '# Global Memory',
+        '',
+        '## Core Facts & Constraints',
+        `- ${secret} <!-- dsm:id=sec_idleak1 -->`,
+        '- Safe fact about pnpm stays <!-- dsm:id=sec_safe7741 -->',
+        '',
+      ].join('\n'))
+    })
+
+    const before = scanRawResidue(coord.root, secret)
+    assert(before.some((p) => p.includes('manifest.json')), `snapshot manifest copy expected: ${before.join(',')}`)
+    assert(before.some((p) => p.endsWith('MEMORY.md')), `curated markdown copy expected: ${before.join(',')}`)
+
+    // ID purges used to match the id only. The snapshot manifest summary carries the
+    // same text without the id, so it survived and residue=0 was falsely reported.
+    const res = await purgeMemory(coord, { id: 'sec_idleak1', confirm: true })
+    assertEqual(res.ok, true)
+    assertEqual(res.residue, [])
+    assertEqual(scanRawResidue(coord.root, secret), [])
+    assert(res.snapshotsTouched >= 1, 'the manifest-only snapshot copy must be removed')
+    const memDisk = readFileSync(join(coord.root, 'global/MEMORY.md'), 'utf8')
+    assert(!memDisk.includes(secret))
+    assert(memDisk.includes('Safe fact about pnpm stays'), 'unrelated memory must survive an ID purge')
+    assertEqual(isSuppressed(coord.db, { text: secret, scope: 'all' }), true, 'ID purge must record suppression hash')
+  } finally {
+    dispose()
+  }
+})
+
+test('v4 purgeMemory by ID erases >60-char truncated snapshot summaries and spares generic/punctuation peers', async () => {
+  const { coord, dispose } = makeTempV4()
+  try {
+    const longSecret = 'LONG_CANARY_PREFIX_8842_THIS_RULE_IS_LONGER_THAN_SIXTY_CHARACTERS_TO_TEST_TRUNCATION_TAIL_9911'
+    const prefix60 = longSecret.slice(0, 60)
+    await coord.commitWrite({ actor: 'user', summary: `Remember (project): ${prefix60}` }, (tx) => {
+      tx.writeFile('global/MEMORY.md', [
+        '# Global Memory',
+        '',
+        '## Core Facts & Constraints',
+        `- ${longSecret} <!-- dsm:id=sec_long60 -->`,
+        '- Notes about pnpm lockfile stay intact <!-- dsm:id=sec_keep_notes -->',
+        '- --- <!-- dsm:id=sec_punct_only -->',
+        '',
+      ].join('\n'))
+      tx.writeFile('global/topics/arch.md', [
+        '# Arch',
+        '',
+        '## Notes',
+        '<!-- dsm:meta {"id":"top_generic1","updated":"2026-12-16","pinned":false,"files":[],"keywords":[],"sources":[],"trust":"user"} -->',
+        '',
+        'Disposable note body ALPHA_9191',
+        '',
+      ].join('\n'))
+    })
+
+    // 1. Purging >60-char record by ID must remove the 60-char truncated manifest copy too
+    const res1 = await purgeMemory(coord, { id: 'sec_long60', confirm: true })
+    assertEqual(res1.ok, true)
+    assertEqual(res1.residue, [])
+    assertEqual(scanRawResidue(coord.root, prefix60), [])
+    assertEqual(isSuppressed(coord.db, { text: longSecret, scope: 'all' }), true)
+
+    // 2. Purging a section with generic heading "Notes" must not delete unrelated lines containing "Notes"
+    const res2 = await purgeMemory(coord, { id: 'top_generic1', confirm: true })
+    assertEqual(res2.ok, true)
+    assert(readFileSync(join(coord.root, 'global/MEMORY.md'), 'utf8').includes('Notes about pnpm lockfile stay intact'))
+
+    // 3. Purging a punctuation-only entry ("---") must not wipe the store via empty normalized needle
+    const res3 = await purgeMemory(coord, { id: 'sec_punct_only', confirm: true })
+    assertEqual(res3.ok, true)
+    const finalMem = readFileSync(join(coord.root, 'global/MEMORY.md'), 'utf8')
+    assert(finalMem.includes('Notes about pnpm lockfile stay intact'), 'unrelated memory must survive punctuation-only ID purge')
+    assert(!finalMem.includes('sec_punct_only'))
+  } finally {
+    dispose()
+  }
+})

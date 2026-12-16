@@ -1,6 +1,6 @@
 {
   "name": "dsh-structured-memory",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Markdown-first cross-session memory for DSH (MEMORY.md + topics/*.md + episodes): zero-dependency node:sqlite locking & FTS5 search, zero-IO 10 KiB pre-warmed injection, non-blocking snapshot Auto Dream, privacy scrub & hard purge, and a 3-tab workbench.",
   "license": "MIT",
   "author": "kabarryo",
@@ -18,7 +18,8 @@
     "eval": "node scripts/eval-v4.mjs --fake-model",
     "test:runner": "node tests/runner-self-test.mjs",
     "audit:wiring": "node scripts/wiring-audit.mjs",
-    "audit:wiring:report": "node scripts/wiring-audit.mjs --report"
+    "audit:wiring:report": "node scripts/wiring-audit.mjs --report",
+    "eval:efficacy": "node --import ./tests/lib/register.mjs scripts/eval-v4-efficacy.mjs"
   },
   "main": "index.js",
   "exports": {

@@ -1,5 +1,7 @@
 # tests/
 
+> **2026-12-16 v4 重构后**：v3 测试文件已随 v4 提交移除；当前 `npm test` 为 **143 条**（v4 主套件 `v4-store` / `v4-privacy` / `v4-injection` / `v4-dream` / `v4-harvest-promote` / `v4-tools-commands` / `v4-migrate-bridge-ui`，以及 legacy v2 兼容与旧回归文件）。下文「v3.0.0 新增」整节保留为历史记录，**不代表**当前文件清单与计数。v4 的跨会话评测见 [`docs/v4/EVALUATION.md`](../docs/v4/EVALUATION.md)。
+
 2026-10-21 目录迁移时发现：此前维护的十二套回归测试（约 289 项断言）只存在于 `/tmp`，随系统清理丢失。
 
 2026-10-23 起，本目录以最小脚手架重建（**不是**原 289 断言的替代品）：

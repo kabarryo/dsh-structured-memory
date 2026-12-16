@@ -23,3 +23,4 @@ jobs:
       - run: npm test
       - run: npm run audit:wiring
       - run: node scripts/eval-v4.mjs --fake-model
+      - run: npm run eval:efficacy
