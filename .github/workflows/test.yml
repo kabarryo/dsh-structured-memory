@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         # zero runtime dependencies; tests need Node >= 22.15 (module.registerHooks)
-        # and the v3 store needs the built-in node:sqlite (>= 22.5).
+        # and the v4 store uses built-in node:sqlite (>= 22.5).
         node-version: [22.x, 24.x]
     steps:
       - uses: actions/checkout@v4
@@ -21,3 +21,5 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - run: node --version
       - run: npm test
+      - run: npm run audit:wiring
+      - run: node scripts/eval-v4.mjs --fake-model

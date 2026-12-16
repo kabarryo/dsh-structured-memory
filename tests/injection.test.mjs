@@ -166,7 +166,7 @@ test('apply registers one runtime context with order 130 and a synchronous text(
       on: () => {},
       effect: () => {},
     }
-    apply(ctx, store.config)
+    apply(ctx, { engine: 'legacy', ...store.config })
     assertEqual(captured.length, 1, 'exactly one registration')
     assertEqual(captured[0].name, 'dsh-structured-memory')
     assertEqual(captured[0].order, 130, 'after DSH policy contexts')
@@ -189,7 +189,7 @@ test('text() reflects file changes and never throws on a corrupt store', async (
       on: () => {},
       effect: () => {},
     }
-    apply(ctx, store.config)
+    apply(ctx, { engine: 'legacy', ...store.config })
     const text = captured[0].text
 
     assertEqual(text(), '', 'an empty store injects nothing')

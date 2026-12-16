@@ -1,43 +1,27 @@
 /**
- * Root entry for dsh-structured-memory.
+ * Root entry for dsh-structured-memory (v4 default, legacy v2 rollback preserved).
  *
- * v3 lives in `src/` (four-layer store, versioned generations, dreams, bridge).
- * The previous v2.22 implementation is kept intact in `legacy/v2.js` for
- * rollback and for the 109 v2 behaviour tests; every v2 export is re-exported
- * here so existing imports keep working.
- *
- * `apply()` dispatches between the two:
- *   - `v3Enabled === false` → v2;
- *   - `v3Enabled === true` → v3, unless an unmigrated v2 store exists (then v2
- *     stays active so the user's memory never goes blank before migration);
- *   - unset → v3 only when a migrated v3 store already exists, else v2.
+ * Dispatch rules (§7):
+ * - Default (`engine: 'v4'`): mounts v4 Markdown memory (`$DSH_HOME/memory/v4/`);
+ * - `engine: 'legacy'` or `v4Enabled: false`: mounts `legacy/v2.js` untouched.
  */
 
 export * from './legacy/v2.js'
 import { apply as applyLegacyV2 } from './legacy/v2.js'
-import { apply as applyV3, shouldUseV3, v3StorePresent, v2DataPresent, installV2MigrationHelper } from './src/plugin.js'
+import { applyV4, Config, shouldUseV4 } from './src/plugin.js'
 
-export { Config, shouldUseV3, v3StorePresent, v2DataPresent } from './src/plugin.js'
+export { Config, applyV4, shouldUseV4 }
 export const name = 'dsh-structured-memory'
 export const inject = ['agents', 'tools', 'systemPrompt']
 
-/**
- * Mount the configured memory implementation. Both implementations register
- * asynchronously-safe and never throw into the host.
- */
+/** Mount the configured memory engine without throwing into the host. */
 export function apply(ctx, config = {}) {
-  let useV3 = false
+  let useV4 = true
   try {
-    useV3 = shouldUseV3(config)
+    useV4 = shouldUseV4(config)
   } catch {
-    useV3 = false
+    useV4 = true
   }
-  if (useV3) return applyV3(ctx, config)
-  // v2 fallback: if the operator enabled v3 but the v2 store is not migrated
-  // yet, expose `/memory migrate` so the switch is reachable without the v3
-  // entry being active on top of an empty store.
-  try {
-    installV2MigrationHelper(ctx, config)
-  } catch { /* migration helper is optional */ }
+  if (useV4) return applyV4(ctx, config)
   return applyLegacyV2(ctx, config)
 }

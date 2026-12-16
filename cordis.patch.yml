@@ -1,29 +1,22 @@
-# dsh-structured-memory bundle patch: mounts the memory plugin into any profile that
-# lists this bundle.
+# dsh-structured-memory v4 bundle patch: mounts the Markdown-first memory plugin
+# into any DSH profile that includes this bundle.
 - insert:
     - id: dsh-structured-memory
       name: dsh-structured-memory
       config:
-        # v3 four-layer store. `true` mounts v3 immediately; if an unmigrated
-        # v2 store is detected the v3 panel shows a migration wizard (v2 files
-        # stay untouched until you confirm; `/memory migrate --confirm` works
-        # too). Set `false` to pin the legacy v2 UI/implementation.
-        v3Enabled: true
-        # The memory model is ALWAYS chosen by the user (no default):
+        # Engine: 'v4' (default, isolated in $DSH_HOME/memory/v4/) or 'legacy' (v2 rollback).
+        engine: v4
+        # Memory model is ALWAYS chosen by the user (never defaulted, never borrows session model):
         # memoryModelProvider: ""
         # memoryModel: ""
-        # memoryModelReasoningEffort: high
-        # Autonomy: conservative | balanced (default) | autonomous
-        autoMode: balanced
-        maxMemoriesPerSession: 1000
-        injectLimit: 20
-        maxInjectBytes: 8192
-        maxProfilePoints: 100
-        autoBackupMin: 1440
-        backupRetainDays: 7
-        migration: true
-        # Non-user-request saves must cite an evidence anchor (v2.4).
-        saveRequireEvidence: true
-        # Delegated subagents may read memories (recall/load) but not save or
-        # delete them; set false to give subagents full write access.
-        subagentMemoryReadOnly: true
+        # memoryModelReasoningEffort: medium
+        autoDream: true
+        idleMinutes: 15
+        cooldownMinutes: 120
+        maxDailyInputTokens: 300000
+        maxDailyOutputTokens: 100000
+        # Opt-in idle short-session transcript harvesting (strictly false by default):
+        harvestIdleTranscripts: false
+        harvestIdleMinutes: 30
+        maxHarvestsPerDay: 10
+        legacyToolAliases: true

@@ -37,7 +37,7 @@
 每个 Phase 开始前跑一次快照（Phase 1 前是 `v2.19.6`，Phase 3 起是 `v2.20.0`，Phase 5 起是 `v2.21.0`）：
 
 ```sh
-cd /Users/ryo/vibing/dsh_plugin_dev/dsh-structured-memory
+cd /path/to/dsh-structured-memory
 cp index.js index.js.bak-v2.19.6     # Phase 1、2 之前
 cp index.js index.js.bak-v2.20.0     # Phase 3、4 之前
 cp index.js index.js.bak-v2.21.0     # Phase 5、6 之前

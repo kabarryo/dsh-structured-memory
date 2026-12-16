@@ -77,7 +77,7 @@ export async function bridgeRoutes(config, services = {}) {
     on: () => {},
     effect: (fn) => fn(),
   }
-  apply(ctx, config)
+  apply(ctx, { engine: 'legacy', ...config })
   return routes
 }
 

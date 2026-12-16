@@ -1,7 +1,7 @@
 {
   "name": "dsh-structured-memory",
-  "version": "3.0.0",
-  "description": "Four-layer cross-session memory for DSH (详细情报 L1 / 关键信息 L2 / 持续经验 L3 / 泛化能力 L4): compaction/explicit capture, deterministic evidence-gated dreams with human review, versioned JSON generations + node:sqlite coordination, revisioned FTS5 index, session-pinned 12 KiB layered injection, and a seven-tab editor.",
+  "version": "4.0.0",
+  "description": "Markdown-first cross-session memory for DSH (MEMORY.md + topics/*.md + episodes): zero-dependency node:sqlite locking & FTS5 search, zero-IO 10 KiB pre-warmed injection, non-blocking snapshot Auto Dream, privacy scrub & hard purge, and a 3-tab workbench.",
   "license": "MIT",
   "author": "kabarryo",
   "homepage": "https://github.com/kabarryo/dsh-structured-memory#readme",
@@ -15,8 +15,7 @@
   "type": "module",
   "scripts": {
     "test": "node --import ./tests/lib/register.mjs ./tests/run.mjs",
-    "eval": "node scripts/eval-v3.mjs",
-    "eval:v3": "node scripts/eval/run.mjs",
+    "eval": "node scripts/eval-v4.mjs --fake-model",
     "test:runner": "node tests/runner-self-test.mjs",
     "audit:wiring": "node scripts/wiring-audit.mjs",
     "audit:wiring:report": "node scripts/wiring-audit.mjs --report"
@@ -25,7 +24,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./v3": "./src/plugin.js",
+    "./v4": "./src/plugin.js",
     "./package.json": "./package.json"
   },
   "files": [

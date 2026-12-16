@@ -152,7 +152,7 @@ test('keyPoint is capped at 50 chars, or 100 when it carries a critical token', 
 })
 
 test('keyPoint drops document pointers instead of spending its budget on them', () => {
-  assertEqual(stripPointersFromKeyPoint('结论见 /Users/ryo/docs/plan.md'), '结论')
+  assertEqual(stripPointersFromKeyPoint('结论见 /Users/alice/docs/plan.md'), '结论')
   assertEqual(stripPointersFromKeyPoint('细节见 UPGRADE.md'), '')
   assert(!stripPointersFromKeyPoint('记忆不足以解决问题时读取 /Users/x/过程文档').includes('/Users/'))
 })

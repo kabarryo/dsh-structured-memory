@@ -2,6 +2,13 @@ node_modules/
 *.log
 *.bak*
 .DS_Store
-memory.db
-memory.db-journal
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+bridge-token
 memory-backup/
