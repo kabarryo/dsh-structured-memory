@@ -1,6 +1,6 @@
 # dsh-structured-memory v4
 
-面向 **DeepSeek Harness (DSH `>=0.3.0-rc.1`)** 的跨会话 Markdown 记忆插件：**零外部 npm 运行时依赖**，仅依赖 Node `>=22.5` 内置 `node:sqlite`。
+面向 **DeepSeek Harness (DSH `>=0.3.0-rc.1`，已适配并验证 `0.3.x` / `0.4.x`)** 的跨会话 Markdown 记忆插件：**零外部 npm 运行时依赖**，仅依赖 Node `>=22.5` 内置 `node:sqlite`。
 
 > 核心公式：**人类可读可改的 Markdown（`MEMORY.md` + `topics/*.md`）做真相 + `node:sqlite` 做跨进程写锁与 FTS5 检索 + 双区信任隔离 + 内存预热零 IO 首轮注入 + 非阻塞快照式 Auto Dream。**
 
@@ -32,6 +32,13 @@
 - `/forget <关键词或ID> [--all]` — 移除并写入零明文哈希抑制表（可 `/memory undo` 撤销）
 - `/memory status | search <词> | refresh | undo [rev] | purge <词> --confirm | promote [ID] [--confirm] | import-legacy [--from v2|v3] [--confirm] | doctor`
 - `/dream status | now [--project|--all] | history`
+
+---
+
+## 兼容性与验证记录
+
+- **运行环境**：Node `>=22.5`（内置 `node:sqlite`），DSH `>=0.3.0-rc.1`（`0.3.x` / `0.4.x`）。
+- **DSH `0.4.x` 升级适配（2026-12-28）**：已在 `package.json` 的 3 个客户端 UI `peerDependencies`（`@deepseek-ai/dsh-client-ui-plugin-manager`、`@deepseek-ai/dsh-client-ui-slots`、`@deepseek-ai/dsh-client-ui-renderer`）中补齐 `|| ^0.4.0-0`。已验证：`npm test`（143/143）与 `audit:wiring` 通过；候选槽位 B 确认 6/6 插件全部在 HTML 与客户端 bundle 中加载（112/112 HTTP 200），`accept.mjs` 23/23 通过，`--dump-config` 零警告。
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-structured-memory",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "description": "Markdown-first cross-session memory for DSH (MEMORY.md + topics/*.md + episodes): zero-dependency node:sqlite locking & FTS5 search, zero-IO 10 KiB pre-warmed injection, non-blocking snapshot Auto Dream, privacy scrub & hard purge, and a 3-tab workbench.",
   "license": "MIT",
   "author": "kabarryo",
@@ -76,9 +76,9 @@
     "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-slots": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0 || ^0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0 || ^0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0 || ^0.4.0-0",
     "@deepseek-ai/schemastery": "*",
     "react": "^18.2.0"
   },

@@ -1,4 +1,12 @@
-# dsh-structured-memory v4 迁移指南与真机 Smoke 清单
+# dsh-structured-memory v4 迁移指南、宿主兼容性与真机 Smoke 清单
+
+## 0. 宿主兼容性（DSH `0.3.x` / `0.4.x`）
+
+- **运行要求**：Node `>=22.5`（内置 `node:sqlite`），DSH `>=0.3.0-rc.1`。
+- **DSH `0.4.x` 适配（2026-12-28）**：`package.json` 中 3 个 UI `peerDependencies`（`@deepseek-ai/dsh-client-ui-plugin-manager`、`@deepseek-ai/dsh-client-ui-slots`、`@deepseek-ai/dsh-client-ui-renderer`）已补齐 `|| ^0.4.0-0`。
+- **验证结果**：`npm test` 143/143 与 `npm run audit:wiring` 通过；候选槽位 B 确认 6/6 插件在 HTML 与客户端 bundle 中全部加载（112/112 HTTP 200），`accept.mjs` 23/23 通过，`--dump-config` 零警告。
+
+---
 
 ## 1. 目录隔离与零风险回退
 

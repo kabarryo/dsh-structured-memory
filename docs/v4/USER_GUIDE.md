@@ -1,6 +1,8 @@
 # dsh-structured-memory v4 使用说明与最佳实践
 
 > **一句话定位**：让 DeepSeek Harness（DSH）拥有**人类可读、可手改、可回滚、默认零额外模型开销**的跨会话长期记忆。
+>
+> **运行环境要求**：Node `>=22.5`（内置 `node:sqlite`，零外部 npm 运行时依赖）、DeepSeek Harness `>=0.3.0-rc.1`（已适配并验证 DSH `0.3.x` 与 `0.4.x` 客户端 UI 槽位与插件加载）。
 
 ---
 
